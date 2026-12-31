@@ -19,6 +19,7 @@
 
 <p>
   <a href="#highlights">Highlights</a> ·
+  <a href="#install">Install</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
@@ -38,7 +39,7 @@
   <tr>
     <td width="33%" valign="top">
       <h3>Pure Blood &amp; <code>caps: []</code></h3>
-      Zero C, C++, or Rust FFI shortcuts. Every core package runs with zero OS capabilities — safe for sandboxes, edge workers, and deterministic testing.
+      Zero C, C++, or Rust FFI. Every core package runs with zero OS capabilities — safe for sandboxes, edge runtimes, and deterministic testing.
     </td>
     <td width="33%" valign="top">
       <h3>Native LLVM 23 Speed</h3>
@@ -51,38 +52,70 @@
   </tr>
 </table>
 
-> **Honest Blood `v0.0.29` boundary:** Blood ships a first-party `http` catalog package (`1,800` signatures: HTTP/1.1 + HTTP/2 sockets, routing, OpenAPI, SSE, WebSockets, `caps: [Clock, Fs, Net, Process, Random, Scheduler]`). `heme` intentionally occupies the **100% `caps: []`, zero-OS-dependency, Wasm-ready** core layer that plugs cleanly into Blood's runtime packages when live I/O is needed.
+> **Design scope:** Blood `v0.0.29` ships a first-party `http` package (`1,800` signatures: HTTP/1.1 + HTTP/2 sockets, routing, OpenAPI, SSE, WebSockets, `caps: [Clock, Fs, Net, Process, Random, Scheduler]`). `heme` focuses strictly on the **100% `caps: []`, zero-OS-dependency, Wasm-ready** core layers that compose with Blood's runtime packages whenever live I/O is needed.
+
+---
+
+## Install
+
+```bash
+git clone https://github.com/MuhammadSadiyev/heme.git
+cd heme
+blood check
+blood test
+```
+
+Declare only the packages you need in your `package.blood`:
+
+```blood
+Package {
+    name: "my_app"
+    version: "0.1.0"
+    caps: []
+    test_deps: [
+        Dep { name: "router" },
+        Dep { name: "session" },
+        Dep { name: "kdf" },
+        Dep { name: "totp" },
+        Dep { name: "openapi" },
+    ]
+}
+```
 
 ---
 
 ## Quick Start
 
 ```blood
-// Declare only what you use in package.blood:
-// test_deps: [Dep { name: "router" }, Dep { name: "session" }, Dep { name: "kdf" }, Dep { name: "totp" }, Dep { name: "openapi" }]
+test "heme quick start" {
+    // 1. Segment-trie routing with typed params
+    let r = Router.new(.Strip)
+    r.add_grouped("/api/v1", "GET", "/courses/:slug:slug", 10, "course.show")?
+    match r.dispatch("GET", "/api/v1/courses/blood-101/") {
+        .Found { handler_id, .. } => assert(handler_id == 10)
+        _ => assert(false)
+    }
 
-let r = Router.new(.Strip)
-r.add_grouped("/api/v1", "GET", "/courses/:slug:slug", 10, "course.show")?
+    // 2. Deny-by-default RBAC with wildcard scopes
+    let rbac = RbacPolicy.new()
+    rbac.grant("teacher", "courses:*")
+    assert(rbac.is_allowed(["teacher"], "courses:edit"))
 
-let rbac = RbacPolicy.new()
-rbac.grant("teacher", "courses:*")
-assert(rbac.is_allowed(["teacher"], "courses:edit"))
+    // 3. Argon2id PHC hashing (use Argon2idConfig.owasp_19m() in production)
+    let salt: [u8] = "0123456789abcdef"
+    let phc = hash_argon2id("Cedar-Harbor-84!", salt, Argon2idConfig.insecure_test_only())?
+    assert(verify_phc("Cedar-Harbor-84!", phc)?)
 
-let phc = hash_argon2id("Cedar-Harbor-84!", salt, Argon2idConfig.owasp_19m())?
-assert(verify_phc("Cedar-Harbor-84!", phc)?)
+    // 4. RFC 6238 TOTP with replay protection
+    let totp_secret: [u8] = "12345678901234567890"
+    let code = totp_str(totp_secret, 1234567890, 30, .Sha1, 6)?
+    let step = totp_verify_no_replay(totp_secret, 1234567890, 30, .Sha1, 6, code, 1, .None)?
+    assert(step is .Some(_))
 
-let code = totp_str(totp_secret, 1234567890, 30, .Sha1, 6)?
-let step = totp_verify_no_replay(totp_secret, 1234567890, 30, .Sha1, 6, code, 1, .None)?
-
-let spec = OpenApiSpec.new("My API", "1.0.0", "https://api.example.com")
-let json = spec.to_json()
-```
-
-Verify the full workspace (**34 members: 30 packages + 4 real integration apps**):
-
-```powershell
-blood check
-blood test
+    // 5. OpenAPI 3.1.0 spec generation
+    let spec = OpenApiSpec.new("My API", "1.0.0", "https://api.example.com")
+    let _parsed = std.json.decode<std.json.Value>(spec.to_json())?
+}
 ```
 
 ---
@@ -90,7 +123,11 @@ blood test
 ## Architecture
 
 <p align="center">
-  <img src="assets/architecture.svg" alt="heme Layered Architecture" width="100%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg">
+    <img src="assets/architecture.svg" alt="heme Layered Architecture" width="100%">
+  </picture>
 </p>
 
 ---
@@ -98,7 +135,11 @@ blood test
 ## Benchmarks
 
 <p align="center">
-  <img src="assets/benchmarks.svg" alt="heme vs rustc -O pure-std benchmarks" width="100%">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/benchmarks-light.svg">
+    <img src="assets/benchmarks.svg" alt="heme vs rustc -O pure-std benchmarks" width="100%">
+  </picture>
 </p>
 
 | Package / Hot Path | Blood (`-O3`) | `rustc -O` baseline | Notes |
@@ -112,7 +153,7 @@ blood test
 | `router / dispatch_static` (50) | **574.2 ns** | `594.4 ns` | Rust baseline is linear scan |
 | `kdf / owasp_19m` (19 MiB, t=2) | **17.8 ms** | — | `23.3 MiB` peak RSS |
 
-<sub>Full per-package numbers and honest baseline notes live in each package's <code>README.md</code>.</sub>
+<sub>Methodology: zero-dependency pure-<code>std</code> Rust scripts serve as lower-bound baselines (no external crates). Full numbers and workload details live in each package <code>README.md</code>.</sub>
 
 ---
 
@@ -177,5 +218,5 @@ Four real, `blood check` + `blood test` verified integration workspace members i
     <a href="ROADMAP.md">Roadmap</a> ·
     <a href="LICENSE">MIT License</a>
   </p>
-  <p><sub>Built in pure Blood with ❤️ by <a href="https://github.com/MuhammadSadiyev">Muhammad Sadiyev</a></sub></p>
+  <p><sub>Built in pure Blood by <a href="https://github.com/MuhammadSadiyev">Muhammad Sadiyev</a></sub></p>
 </div>

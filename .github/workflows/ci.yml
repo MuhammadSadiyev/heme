@@ -12,7 +12,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Blood 0.0.29
-        run: curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.29/install.sh | sh
+        run: |
+          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.29/install.sh | sh
+          BLOOD_BIN="$(command -v blood || true)"
+          if [ -z "$BLOOD_BIN" ]; then
+            for candidate in "$HOME/.blood/bin/blood" "$HOME/.local/bin/blood" "$HOME/.local/share/blood/bin/blood" "/usr/local/bin/blood"; do
+              if [ -x "$candidate" ]; then
+                BLOOD_BIN="$candidate"
+                break
+              fi
+            done
+          fi
+          if [ -z "$BLOOD_BIN" ]; then
+            BLOOD_BIN="$(find "$HOME" -maxdepth 5 -type f -name blood -executable 2>/dev/null | head -n 1 || true)"
+          fi
+          if [ -z "$BLOOD_BIN" ]; then
+            echo "error: could not locate installed blood binary" >&2
+            exit 1
+          fi
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
+          "$BLOOD_BIN" --version
       - name: Workspace check
         run: blood check
       - name: Workspace tests
