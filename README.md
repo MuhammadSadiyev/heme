@@ -1,12 +1,14 @@
 <div align="center">
 
+<br>
+
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.png">
-  <img alt="heme" src="assets/hero-dark.png" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="assets/wordmark-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/wordmark-light.svg">
+  <img alt="heme" src="assets/wordmark-dark.svg" width="300">
 </picture>
 
-<h1>heme</h1>
+<br><br>
 
 <p><strong>Fast, sandboxed web primitives for Blood.</strong></p>
 

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="380" height="88" viewBox="0 0 380 88" fill="none">
+  <!-- Flat 2D minimal geometric monogram (Linear / Biome style, transparent background) -->
+  <g transform="translate(8, 12)">
+    <rect x="0" y="0" width="16" height="64" rx="4" fill="#09090b"/>
+    <rect x="44" y="24" width="16" height="40" rx="4" fill="#09090b"/>
+    <path d="M16 32 C16 20 26 16 36 16 C48 16 60 22 60 36 L60 40 L44 40 L44 35 C44 30 39 28 33 28 C23 28 16 34 16 42 Z" fill="#09090b"/>
+    <circle cx="52" cy="8" r="8" fill="#e11d48"/>
+  </g>
+  <!-- Crisp flat wordmark -->
+  <text x="92" y="66" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="68" font-weight="800" letter-spacing="-3" fill="#09090b">heme</text>
+</svg>
