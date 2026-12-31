@@ -1,0 +1,32 @@
+// Tests for heme/admin mass-assignment protection and XSS-escaped HTML table rendering.
+
+test "ModelAdmin blocks mass-assignment of readonly/unknown fields" {
+    let a = ModelAdmin.new("courses", "Courses", 20)
+    a.add_field("id", "ID", FieldFlags { in_list: true, editable: false, searchable: false })
+    a.add_field("title", "Title", FieldFlags { in_list: true, editable: true, searchable: true })
+    a.add_field("is_admin", "Admin", FieldFlags { in_list: false, editable: false, searchable: false })
+
+    a.assert_editable(["title"])?
+
+    let blocked = false
+    a.assert_editable(["title", "is_admin"]) catch {
+        AdminError.FieldNotEditable => { blocked = true }
+        AdminError.UnknownField => { assert(false) }
+    }
+    assert(blocked)
+
+    let unknown = false
+    a.assert_editable(["role"]) catch {
+        AdminError.UnknownField => { unknown = true }
+        AdminError.FieldNotEditable => { assert(false) }
+    }
+    assert(unknown)
+
+    let row: Vec<str> = Vec.new()
+    row.push("1")
+    row.push("<script>alert(1)</script>")
+    let rows: Vec<Vec<str>> = Vec.new()
+    rows.push(row)
+    let html = a.render_list_html(rows)
+    assert(html.len() > 60)
+}

@@ -1,0 +1,98 @@
+// Pure Blood socketless in-process HTTP `TestClient` & assertion helpers (`caps: []`, Wasm-ready).
+// Enables fast, deterministic end-to-end API tests without opening TCP ports.
+
+/// Simulated HTTP request sent through `TestClient`.
+pub struct MockRequest {
+    pub method: str
+    pub path: str
+    pub query: str
+    pub headers: Vec<str>
+    pub body: str
+}
+
+/// Simulated HTTP response returned by handlers inside `TestClient`.
+@derive(Eq, Show)
+pub struct MockResponse {
+    pub status: u16
+    pub content_type: str
+    pub body: str
+}
+
+/// Cookie jar entry carried across requests by `TestClient`.
+@derive(Eq, Show)
+pub struct JarCookie {
+    pub name: str
+    pub value: str
+}
+
+/// In-process test client maintaining a deterministic cookie jar and request history.
+pub struct TestClient {
+    pub base_url: str
+    pub cookies: Vec<JarCookie>
+    pub default_bearer: str
+    pub request_count: u64
+}
+
+/// Creates a new `TestClient`.
+pub fn TestClient.new(base_url: str) -> TestClient {
+    TestClient {
+        base_url: base_url.clone(),
+        cookies: Vec.new(),
+        default_bearer: "",
+        request_count: 0,
+    }
+}
+
+/// Sets or updates a cookie in the client's deterministic jar.
+pub fn TestClient.set_cookie(mut c: TestClient, name: str, value: str) {
+    for i in 0..c.cookies.len() {
+        if c.cookies[i].name == name {
+            c.cookies[i].value = value.clone()
+            return
+        }
+    }
+    c.cookies.push(JarCookie {
+        name: name.clone(),
+        value: value.clone(),
+    })
+}
+
+/// Serializes the jar as an incoming `Cookie` header value.
+pub fn TestClient.cookie_header(c: TestClient) -> str {
+    let out = ""
+    for i in 0..c.cookies.len() {
+        if i > 0 { out.push("; ") }
+        out.push("${c.cookies[i].name}=${c.cookies[i].value}")
+    }
+    out
+}
+
+/// Builds a `MockRequest` and increments `request_count`.
+pub fn TestClient.build_request(mut c: TestClient, method: str, path: str, body: str) -> MockRequest {
+    c.request_count += 1
+    let headers: Vec<str> = Vec.new()
+    if c.default_bearer.len() > 0 {
+        headers.push("Authorization: Bearer ${c.default_bearer}")
+    }
+    let ch = c.cookie_header()
+    if ch.len() > 0 {
+        headers.push("Cookie: ${ch}")
+    }
+    MockRequest {
+        method: method.clone(),
+        path: path.clone(),
+        query: "",
+        headers,
+        body: body.clone(),
+    }
+}
+
+/// Asserts that `resp.status == expected`.
+pub fn assert_status(resp: MockResponse, expected: u16) {
+    assert(resp.status == expected)
+}
+
+/// Asserts that `resp.body` parses as valid JSON via Blood's `std.json.decode`.
+pub fn assert_valid_json(resp: MockResponse) fails { std.json.Bad } {
+    let _v = std.json.decode<std.json.Value>(resp.body)?
+}

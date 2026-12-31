@@ -1,0 +1,19 @@
+// Tests for heme/cli argument parsing and project scaffold generation.
+
+test "Parse heme CLI commands and generate API / Full-Stack scaffolds" {
+    match parse_cli_args(["new", "lms_app", "--api"]) {
+        .NewApp { name, template } => {
+            assert(name == "lms_app")
+            assert(template == .ApiOnly)
+        }
+        _ => { assert(false) }
+    }
+    assert(parse_cli_args(["routes"]) == .Routes)
+    assert(parse_cli_args(["openapi"]) == .OpenApiExport)
+    assert(parse_cli_args(["doctor"]) == .Doctor)
+    assert(parse_cli_args([]) == .Help)
+
+    let fs_files = generate_scaffold("school_portal", .FullStack)
+    assert(fs_files.len() == 3)
+    assert(fs_files[0].path == "school_portal/package.blood")
+}

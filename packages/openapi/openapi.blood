@@ -1,0 +1,289 @@
+// Pure Blood OpenAPI 3.1.0 & JSON Schema Draft 2020-12 generator (`caps: []`, Wasm-ready).
+// Produces deterministic JSON specs with `$ref` component schemas, security schemes,
+// RFC 9457 error responses, and an offline HTML docs page.
+
+/// JSON Schema primitive type descriptor.
+@derive(Copy, Eq, Show)
+pub enum SchemaType {
+    String
+    Integer
+    Number
+    Boolean
+    Array
+    Object
+}
+
+/// Parameter location in an HTTP operation.
+@derive(Copy, Eq, Show)
+pub enum ParamIn {
+    Path
+    Query
+    Header
+    Cookie
+}
+
+/// Property definition inside an object schema.
+@derive(Eq, Show)
+pub struct SchemaProperty {
+    pub name: str
+    pub schema_type: SchemaType
+    pub format: str
+    pub required: bool
+    pub description: str
+}
+
+/// Reusable component schema (`#/components/schemas/{name}`).
+pub struct SchemaDef {
+    pub name: str
+    pub properties: Vec<SchemaProperty>
+}
+
+/// Operation parameter definition.
+@derive(Eq, Show)
+pub struct OpenApiParam {
+    pub name: str
+    pub location: ParamIn
+    pub schema_type: SchemaType
+    pub required: bool
+    pub description: str
+}
+
+/// Single HTTP operation entry under a path.
+pub struct OpenApiOperation {
+    pub method: str
+    pub path: str
+    pub operation_id: str
+    pub summary: str
+    pub tag: str
+    pub params: Vec<OpenApiParam>
+    pub request_schema: str
+    pub response_status: u16
+    pub response_schema: str
+    pub security_scheme: str
+}
+
+/// Complete OpenAPI 3.1.0 document builder.
+pub struct OpenApiSpec {
+    pub title: str
+    pub version: str
+    pub description: str
+    pub server_url: str
+    pub schemas: Vec<SchemaDef>
+    pub operations: Vec<OpenApiOperation>
+    pub has_bearer_auth: bool
+    pub has_cookie_auth: bool
+    pub has_api_key_auth: bool
+}
+
+/// Creates a new OpenAPI 3.1.0 specification builder.
+pub fn OpenApiSpec.new(title: str, version: str, server_url: str) -> OpenApiSpec {
+    OpenApiSpec {
+        title: title.clone(),
+        version: version.clone(),
+        description: "",
+        server_url: server_url.clone(),
+        schemas: Vec.new(),
+        operations: Vec.new(),
+        has_bearer_auth: false,
+        has_cookie_auth: false,
+        has_api_key_auth: false,
+    }
+}
+
+/// Adds or replaces a component schema definition (`$ref` deduplication by name).
+pub fn OpenApiSpec.add_schema(mut spec: OpenApiSpec, move schema: SchemaDef) {
+    for i in 0..spec.schemas.len() {
+        if spec.schemas[i].name == schema.name {
+            spec.schemas[i] = move schema
+            return
+        }
+    }
+    spec.schemas.push(move schema)
+}
+
+/// Adds an HTTP operation to the specification.
+pub fn OpenApiSpec.add_operation(mut spec: OpenApiSpec, move op: OpenApiOperation) {
+    spec.operations.push(move op)
+}
+
+fn oa_type_str(t: SchemaType) -> str {
+    match t {
+        .String => "string"
+        .Integer => "integer"
+        .Number => "number"
+        .Boolean => "boolean"
+        .Array => "array"
+        .Object => "object"
+    }
+}
+
+fn oa_param_in(p: ParamIn) -> str {
+    match p {
+        .Path => "path"
+        .Query => "query"
+        .Header => "header"
+        .Cookie => "cookie"
+    }
+}
+
+fn oa_esc(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b == '"' {
+            out.push_byte('\\')
+            out.push_byte('"')
+        } else if b == '\\' {
+            out.push_byte('\\')
+            out.push_byte('\\')
+        } else if b == '\n' {
+            out.push_byte('\\')
+            out.push_byte('n')
+        } else if b == '\r' {
+            out.push_byte('\\')
+            out.push_byte('r')
+        } else if b == '\t' {
+            out.push_byte('\\')
+            out.push_byte('t')
+        } else if b >= 0x20 {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+fn write_schema_json(s: SchemaDef) -> str {
+    let out = "{\"type\":\"object\",\"properties\":{"
+    let req_json = ""
+    for i in 0..s.properties.len() {
+        let p = s.properties[i]
+        if i > 0 {
+            out.push(",")
+        }
+        let pn = oa_esc(p.name)
+        let pt = oa_type_str(p.schema_type)
+        out.push("\"${pn}\":{\"type\":\"${pt}\"")
+        if p.format.len() > 0 {
+            let pf = oa_esc(p.format)
+            out.push(",\"format\":\"${pf}\"")
+        }
+        if p.description.len() > 0 {
+            let pd = oa_esc(p.description)
+            out.push(",\"description\":\"${pd}\"")
+        }
+        out.push("}")
+        if p.required {
+            if req_json.len() > 0 {
+                req_json.push(",")
+            }
+            req_json.push("\"${pn}\"")
+        }
+    }
+    out.push("}")
+    if req_json.len() > 0 {
+        out.push(",\"required\":[${req_json}]")
+    }
+    out.push("}")
+    out
+}
+
+/// Renders the complete OpenAPI 3.1.0 JSON document.
+pub fn OpenApiSpec.to_json(spec: OpenApiSpec) -> str {
+    let t = oa_esc(spec.title)
+    let v = oa_esc(spec.version)
+    let d = oa_esc(spec.description)
+    let srv = oa_esc(spec.server_url)
+    let out = "{\"openapi\":\"3.1.0\",\"jsonSchemaDialect\":\"https://json-schema.org/draft/2020-12/schema\",\"info\":{\"title\":\"${t}\",\"version\":\"${v}\""
+    if d.len() > 0 {
+        out.push(",\"description\":\"${d}\"")
+    }
+    out.push("}")
+    if srv.len() > 0 {
+        out.push(",\"servers\":[{\"url\":\"${srv}\"}]")
+    }
+    out.push(",\"paths\":{")
+    for i in 0..spec.operations.len() {
+        let op = spec.operations[i]
+        if i > 0 {
+            out.push(",")
+        }
+        let p = oa_esc(op.path)
+        let m = oa_esc(op.method)
+        let oid = oa_esc(op.operation_id)
+        let sum = oa_esc(op.summary)
+        out.push("\"${p}\":{\"${m}\":{\"operationId\":\"${oid}\",\"summary\":\"${sum}\"")
+        if op.tag.len() > 0 {
+            let tg = oa_esc(op.tag)
+            out.push(",\"tags\":[\"${tg}\"]")
+        }
+        if op.params.len() > 0 {
+            out.push(",\"parameters\":[")
+            for j in 0..op.params.len() {
+                let pr = op.params[j]
+                if j > 0 {
+                    out.push(",")
+                }
+                let prn = oa_esc(pr.name)
+                let pri = oa_param_in(pr.location)
+                let prt = oa_type_str(pr.schema_type)
+                let req_s = if pr.required { "true" } else { "false" }
+                out.push("{\"name\":\"${prn}\",\"in\":\"${pri}\",\"required\":${req_s},\"schema\":{\"type\":\"${prt}\"}}")
+            }
+            out.push("]")
+        }
+        if op.request_schema.len() > 0 {
+            let rs = oa_esc(op.request_schema)
+            out.push(",\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/${rs}\"}}}}")
+        }
+        out.push(",\"responses\":{\"${op.response_status}\":{\"description\":\"Success\"")
+        if op.response_schema.len() > 0 {
+            let rs = oa_esc(op.response_schema)
+            out.push(",\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/${rs}\"}}}")
+        }
+        out.push("},\"default\":{\"description\":\"Error\",\"content\":{\"application/problem+json\":{\"schema\":{\"$$ref\":\"#/components/schemas/ProblemDetails\"}}}}}")
+        if op.security_scheme.len() > 0 {
+            let ss = oa_esc(op.security_scheme)
+            out.push(",\"security\":[{\"${ss}\":[]}]")
+        }
+        out.push("}}")
+    }
+    out.push("},\"components\":{\"schemas\":{\"ProblemDetails\":{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"status\":{\"type\":\"integer\"},\"detail\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"request_id\":{\"type\":\"string\"}},\"required\":[\"type\",\"title\",\"status\"]}")
+    for i in 0..spec.schemas.len() {
+        let sn = oa_esc(spec.schemas[i].name)
+        let sj = write_schema_json(spec.schemas[i])
+        out.push(",\"${sn}\":${sj}")
+    }
+    out.push("}")
+    if spec.has_bearer_auth || spec.has_cookie_auth || spec.has_api_key_auth {
+        out.push(",\"securitySchemes\":{")
+        let first = true
+        if spec.has_bearer_auth {
+            out.push("\"bearerAuth\":{\"type\":\"http\",\"scheme\":\"bearer\",\"bearerFormat\":\"JWT\"}")
+            first = false
+        }
+        if spec.has_cookie_auth {
+            if !first { out.push(",") }
+            out.push("\"cookieAuth\":{\"type\":\"apiKey\",\"in\":\"cookie\",\"name\":\"session\"}")
+            first = false
+        }
+        if spec.has_api_key_auth {
+            if !first { out.push(",") }
+            out.push("\"apiKey\":{\"type\":\"apiKey\",\"in\":\"header\",\"name\":\"X-API-Key\"}")
+        }
+        out.push("}")
+    }
+    out.push("}}")
+    out
+}
+
+/// Generates a minimal, self-contained HTML documentation page pointing at `spec_url`.
+pub fn render_docs_html(title: str, spec_url: str) -> str {
+    let t = oa_esc(title)
+    let u = oa_esc(spec_url)
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>${t}</title></head><body><h1>${t}</h1><p>OpenAPI 3.1.0 specification: <a href=\"${u}\">${u}</a></p></body></html>"
+}

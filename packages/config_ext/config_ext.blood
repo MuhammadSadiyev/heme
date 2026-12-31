@@ -1,0 +1,82 @@
+// Pure Blood typed application configuration with fail-fast production validation
+// and automatic secret redaction (`caps: []`, Wasm-ready).
+
+/// Deployment environment profile.
+@derive(Copy, Eq, Show)
+pub enum AppEnv {
+    Dev
+    Staging
+    Prod
+}
+
+/// Errors returned during fail-fast boot validation.
+@derive(Copy, Eq, Show)
+pub enum ConfigError {
+    WeakSecretKey
+    InsecureCookieInProd
+    DebugEnabledInProd
+    WildcardCorsInProd
+    MissingDatabaseUrl
+    InvalidPort
+}
+
+/// Typed application settings with secret redaction helper.
+@derive(Eq, Show)
+pub struct AppConfig {
+    pub env: AppEnv
+    pub host: str
+    pub port: u16
+    pub debug: bool
+    pub secret_key: str
+    pub cookie_secure: bool
+    pub cors_origin: str
+    pub database_url: str
+}
+
+/// Safe development defaults (`debug: true`, `cookie_secure: false`).
+pub fn AppConfig.dev() -> AppConfig {
+    AppConfig {
+        env: .Dev,
+        host: "127.0.0.1",
+        port: 8080,
+        debug: true,
+        secret_key: "dev-only-insecure-secret-key-0123456789",
+        cookie_secure: false,
+        cors_origin: "http://127.0.0.1:3000",
+        database_url: "sqlite://./dev.db",
+    }
+}
+
+/// Validates application settings fail-fast at boot time.
+pub fn AppConfig.validate(cfg: AppConfig) fails { ConfigError } {
+    if cfg.port == 0 {
+        fail .InvalidPort
+    }
+    if cfg.database_url.len() == 0 {
+        fail .MissingDatabaseUrl
+    }
+    if cfg.env is .Prod {
+        if cfg.secret_key.len() < 32 {
+            fail .WeakSecretKey
+        }
+        if !cfg.cookie_secure {
+            fail .InsecureCookieInProd
+        }
+        if cfg.debug {
+            fail .DebugEnabledInProd
+        }
+        if cfg.cors_origin == "*" {
+            fail .WildcardCorsInProd
+        }
+    }
+}
+
+/// Returns a redacted summary safe for structured startup logs (never leaks secrets or DB credentials).
+pub fn AppConfig.redacted_summary(cfg: AppConfig) -> str {
+    let env_s = match cfg.env {
+        .Dev => "dev"
+        .Staging => "staging"
+        .Prod => "prod"
+    }
+    "env=${env_s} host=${cfg.host} port=${cfg.port} debug=${cfg.debug} secret_key=*** database_url=***"
+}

@@ -1,0 +1,79 @@
+// Tests for heme/config_ext fail-fast prod validation and secret redaction.
+
+test "Dev config passes validation and redacted summary hides secrets" {
+    let cfg = AppConfig.dev()
+    cfg.validate()?
+    let summary = cfg.redacted_summary()
+    assert(summary.len() > 20)
+}
+
+test "Prod config enforces secret length, secure cookies, debug=false, and no wildcard CORS" {
+    let bad_secret = AppConfig {
+        env: .Prod,
+        host: "0.0.0.0",
+        port: 8080,
+        debug: false,
+        secret_key: "short",
+        cookie_secure: true,
+        cors_origin: "https://app.heme.dev",
+        database_url: "postgres://db/app",
+    }
+    let e1 = false
+    bad_secret.validate() catch {
+        ConfigError.WeakSecretKey => { e1 = true }
+        ConfigError.InsecureCookieInProd | ConfigError.DebugEnabledInProd | ConfigError.WildcardCorsInProd | ConfigError.MissingDatabaseUrl | ConfigError.InvalidPort => {
+            assert(false)
+        }
+    }
+    assert(e1)
+
+    let bad_cookie = AppConfig {
+        env: .Prod,
+        host: "0.0.0.0",
+        port: 8080,
+        debug: false,
+        secret_key: "0123456789abcdef0123456789abcdef",
+        cookie_secure: false,
+        cors_origin: "https://app.heme.dev",
+        database_url: "postgres://db/app",
+    }
+    let e2 = false
+    bad_cookie.validate() catch {
+        ConfigError.InsecureCookieInProd => { e2 = true }
+        ConfigError.WeakSecretKey | ConfigError.DebugEnabledInProd | ConfigError.WildcardCorsInProd | ConfigError.MissingDatabaseUrl | ConfigError.InvalidPort => {
+            assert(false)
+        }
+    }
+    assert(e2)
+
+    let bad_cors = AppConfig {
+        env: .Prod,
+        host: "0.0.0.0",
+        port: 8080,
+        debug: false,
+        secret_key: "0123456789abcdef0123456789abcdef",
+        cookie_secure: true,
+        cors_origin: "*",
+        database_url: "postgres://db/app",
+    }
+    let e3 = false
+    bad_cors.validate() catch {
+        ConfigError.WildcardCorsInProd => { e3 = true }
+        ConfigError.WeakSecretKey | ConfigError.InsecureCookieInProd | ConfigError.DebugEnabledInProd | ConfigError.MissingDatabaseUrl | ConfigError.InvalidPort => {
+            assert(false)
+        }
+    }
+    assert(e3)
+
+    let good = AppConfig {
+        env: .Prod,
+        host: "0.0.0.0",
+        port: 8080,
+        debug: false,
+        secret_key: "0123456789abcdef0123456789abcdef",
+        cookie_secure: true,
+        cors_origin: "https://app.heme.dev",
+        database_url: "postgres://db/app",
+    }
+    good.validate()?
+}

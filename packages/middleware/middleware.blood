@@ -1,0 +1,357 @@
+// Pure Blood transport-agnostic HTTP middleware policies:
+// - Security headers (HSTS, CSP + nonce, XFO, nosniff, Referrer-Policy, Permissions-Policy)
+// - Strict CORS (rejects `*` + `allow_credentials: true` at boot time, Vary: Origin, preflight)
+// - CSRF double-submit token verification via `std.crypto.ct_eq`
+// - Deterministic TokenBucket rate limiter (`429 Too Many Requests` + `Retry-After`)
+// - Request limits (`413` body, `414` URI, `431` headers)
+// - RFC 9457 `application/problem+json` error envelope
+// Zero FFI, `caps: []`, Wasm-ready.
+
+/// Errors raised by middleware configuration or request policy checks.
+@derive(Copy, Eq, Show)
+pub enum MiddlewareError {
+    InvalidCorsConfig
+    OriginDenied
+    CsrfMismatch
+    RateLimited
+    BodyTooLarge
+    UriTooLong
+    HeaderTooLarge
+}
+
+/// Security header pair applied to HTTP responses.
+@derive(Eq, Show)
+pub struct PolicyHeader {
+    pub name: str
+    pub value: str
+}
+
+/// Security headers configuration (safe production defaults).
+@derive(Eq, Show)
+pub struct SecurityHeaders {
+    pub hsts_max_age: u64
+    pub include_subdomains: bool
+    pub csp: str
+    pub frame_options: str
+    pub referrer_policy: str
+    pub permissions_policy: str
+}
+
+/// Strict CORS policy configuration.
+pub struct CorsConfig {
+    pub allowed_origins: Vec<str>
+    pub allowed_methods: Vec<str>
+    pub allowed_headers: Vec<str>
+    pub expose_headers: Vec<str>
+    pub allow_credentials: bool
+    pub max_age_secs: u64
+}
+
+/// Evaluated CORS decision containing headers to attach.
+pub struct CorsResult {
+    pub allowed: bool
+    pub is_preflight: bool
+    pub status: u16
+    pub headers: Vec<PolicyHeader>
+}
+
+/// Request size limits defending against oversized payloads, URIs, and headers.
+@derive(Copy, Eq, Show)
+pub struct RequestLimits {
+    pub max_body_bytes: u64
+    pub max_uri_bytes: u64
+    pub max_header_bytes: u64
+}
+
+/// Pure deterministic token-bucket rate limiter state for a single key.
+@derive(Copy, Eq, Show)
+pub struct TokenBucket {
+    pub capacity: u64
+    pub refill_per_sec: u64
+    pub tokens_milli: u64
+    pub last_ms: u64
+}
+
+/// Decision returned by `TokenBucket.check`.
+@derive(Copy, Eq, Show)
+pub struct RateLimitDecision {
+    pub allowed: bool
+    pub remaining: u64
+    pub retry_after_secs: u64
+}
+
+/// RFC 9457 `application/problem+json` structured error response.
+@derive(Eq, Show)
+pub struct ProblemDetails {
+    pub problem_type: str
+    pub title: str
+    pub status: u16
+    pub detail: str
+    pub instance: str
+    pub request_id: str
+}
+
+/// Safe production security headers defaults.
+pub fn SecurityHeaders.default(csp_nonce: str) -> SecurityHeaders {
+    let csp = if csp_nonce.len() > 0 {
+        "default-src 'self'; script-src 'self' 'nonce-${csp_nonce}'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    } else {
+        "default-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    }
+    SecurityHeaders {
+        hsts_max_age: 31536000,
+        include_subdomains: true,
+        csp,
+        frame_options: "DENY",
+        referrer_policy: "strict-origin-when-cross-origin",
+        permissions_policy: "geolocation=(), microphone=(), camera=()",
+    }
+}
+
+/// Materializes security headers as a list of `(name, value)` pairs.
+pub fn SecurityHeaders.to_headers(cfg: SecurityHeaders) -> Vec<PolicyHeader> {
+    let out: Vec<PolicyHeader> = Vec.new()
+    if cfg.hsts_max_age > 0 {
+        let val = if cfg.include_subdomains {
+            "max-age=${cfg.hsts_max_age}; includeSubDomains"
+        } else {
+            "max-age=${cfg.hsts_max_age}"
+        }
+        out.push(PolicyHeader { name: "Strict-Transport-Security", value: val })
+    }
+    if cfg.csp.len() > 0 {
+        out.push(PolicyHeader { name: "Content-Security-Policy", value: cfg.csp.clone() })
+    }
+    if cfg.frame_options.len() > 0 {
+        out.push(PolicyHeader { name: "X-Frame-Options", value: cfg.frame_options.clone() })
+    }
+    out.push(PolicyHeader { name: "X-Content-Type-Options", value: "nosniff" })
+    if cfg.referrer_policy.len() > 0 {
+        out.push(PolicyHeader { name: "Referrer-Policy", value: cfg.referrer_policy.clone() })
+    }
+    if cfg.permissions_policy.len() > 0 {
+        out.push(PolicyHeader { name: "Permissions-Policy", value: cfg.permissions_policy.clone() })
+    }
+    out
+}
+
+/// Validates CORS configuration at boot time. Rejects wildcard `*` with `allow_credentials: true`.
+pub fn CorsConfig.validate(cfg: CorsConfig) fails { MiddlewareError } {
+    if cfg.allow_credentials {
+        for i in 0..cfg.allowed_origins.len() {
+            if cfg.allowed_origins[i] == "*" {
+                fail .InvalidCorsConfig
+            }
+        }
+    }
+}
+
+fn join_csv(items: [str]) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(items[i])
+    }
+    out
+}
+
+/// Evaluates CORS headers for a request `(method, origin)` against a validated `CorsConfig`.
+pub fn CorsConfig.evaluate(cfg: CorsConfig, method: str, origin: str) -> CorsResult fails { MiddlewareError } {
+    cfg.validate()?
+    let headers: Vec<PolicyHeader> = Vec.new()
+    if origin.len() == 0 {
+        return CorsResult {
+            allowed: true,
+            is_preflight: false,
+            status: 200,
+            headers,
+        }
+    }
+    let matched = ""
+    for i in 0..cfg.allowed_origins.len() {
+        let entry = cfg.allowed_origins[i]
+        if entry == "*" {
+            matched = "*"
+            break
+        }
+        if entry == origin {
+            matched = origin.clone()
+            break
+        }
+    }
+    if matched.len() == 0 {
+        return CorsResult {
+            allowed: false,
+            is_preflight: method == "OPTIONS",
+            status: 403,
+            headers,
+        }
+    }
+    let is_star = matched == "*"
+    headers.push(PolicyHeader { name: "Access-Control-Allow-Origin", value: matched })
+    if !is_star {
+        headers.push(PolicyHeader { name: "Vary", value: "Origin" })
+    }
+    if cfg.allow_credentials {
+        headers.push(PolicyHeader { name: "Access-Control-Allow-Credentials", value: "true" })
+    }
+    if cfg.expose_headers.len() > 0 {
+        headers.push(PolicyHeader {
+            name: "Access-Control-Expose-Headers",
+            value: join_csv(cfg.expose_headers),
+        })
+    }
+    if method == "OPTIONS" {
+        if cfg.allowed_methods.len() > 0 {
+            headers.push(PolicyHeader {
+                name: "Access-Control-Allow-Methods",
+                value: join_csv(cfg.allowed_methods),
+            })
+        }
+        if cfg.allowed_headers.len() > 0 {
+            headers.push(PolicyHeader {
+                name: "Access-Control-Allow-Headers",
+                value: join_csv(cfg.allowed_headers),
+            })
+        }
+        if cfg.max_age_secs > 0 {
+            headers.push(PolicyHeader {
+                name: "Access-Control-Max-Age",
+                value: "${cfg.max_age_secs}",
+            })
+        }
+        return CorsResult {
+            allowed: true,
+            is_preflight: true,
+            status: 204,
+            headers,
+        }
+    }
+    CorsResult {
+        allowed: true,
+        is_preflight: false,
+        status: 200,
+        headers,
+    }
+}
+
+/// Verifies a CSRF double-submit token using `std.crypto.ct_eq`.
+/// Safe methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`) are allowed without a token.
+pub fn csrf_verify(method: str, cookie_token: str, header_token: str) fails { MiddlewareError } {
+    if method == "GET" || method == "HEAD" || method == "OPTIONS" || method == "TRACE" {
+        return
+    }
+    if cookie_token.len() < 16 || header_token.len() < 16 {
+        fail .CsrfMismatch
+    }
+    if !std.crypto.ct_eq(cookie_token, header_token) {
+        fail .CsrfMismatch
+    }
+}
+
+/// Conservative default request limits (`2 MiB` body, `8 KiB` URI, `32 KiB` headers).
+pub fn RequestLimits.default() -> RequestLimits {
+    RequestLimits {
+        max_body_bytes: 2097152,
+        max_uri_bytes: 8192,
+        max_header_bytes: 32768,
+    }
+}
+
+/// Enforces request URI, header, and body size limits (`414`, `431`, `413`).
+pub fn RequestLimits.check(lim: RequestLimits, uri_len: u64, header_bytes: u64, body_bytes: u64) fails { MiddlewareError } {
+    if uri_len > lim.max_uri_bytes {
+        fail .UriTooLong
+    }
+    if header_bytes > lim.max_header_bytes {
+        fail .HeaderTooLarge
+    }
+    if body_bytes > lim.max_body_bytes {
+        fail .BodyTooLarge
+    }
+}
+
+/// Creates a full token bucket starting at `now_ms`.
+pub fn TokenBucket.new(capacity: u64, refill_per_sec: u64, now_ms: u64) -> TokenBucket {
+    TokenBucket {
+        capacity,
+        refill_per_sec,
+        tokens_milli: capacity.saturating_mul(1000),
+        last_ms: now_ms,
+    }
+}
+
+/// Consumes 1 token if available, refilling deterministically based on `now_ms`.
+pub fn TokenBucket.check(mut b: TokenBucket, now_ms: u64) -> RateLimitDecision {
+    let max_milli = b.capacity.saturating_mul(1000)
+    if now_ms > b.last_ms {
+        let elapsed_ms = now_ms - b.last_ms
+        let added = elapsed_ms.saturating_mul(b.refill_per_sec)
+        let next = b.tokens_milli.saturating_add(added)
+        b.tokens_milli = if next > max_milli { max_milli } else { next }
+        b.last_ms = now_ms
+    }
+    if b.tokens_milli >= 1000 {
+        b.tokens_milli -= 1000
+        return RateLimitDecision {
+            allowed: true,
+            remaining: b.tokens_milli / 1000,
+            retry_after_secs: 0,
+        }
+    }
+    let deficit = 1000 - b.tokens_milli
+    let wait_ms = if b.refill_per_sec > 0 {
+        (deficit + b.refill_per_sec - 1) / b.refill_per_sec
+    } else {
+        1000
+    }
+    let wait_secs = (wait_ms + 999) / 1000
+    RateLimitDecision {
+        allowed: false,
+        remaining: 0,
+        retry_after_secs: if wait_secs == 0 { 1 } else { wait_secs },
+    }
+}
+
+fn mw_json_escape(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b == '"' {
+            out.push_byte('\\')
+            out.push_byte('"')
+        } else if b == '\\' {
+            out.push_byte('\\')
+            out.push_byte('\\')
+        } else if b == '\n' {
+            out.push_byte('\\')
+            out.push_byte('n')
+        } else if b == '\r' {
+            out.push_byte('\\')
+            out.push_byte('r')
+        } else if b == '\t' {
+            out.push_byte('\\')
+            out.push_byte('t')
+        } else if b >= 0x20 {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+/// Serializes `ProblemDetails` as RFC 9457 `application/problem+json`.
+pub fn ProblemDetails.to_json(p: ProblemDetails) -> str {
+    let t = mw_json_escape(p.problem_type)
+    let title = mw_json_escape(p.title)
+    let detail = mw_json_escape(p.detail)
+    let inst = mw_json_escape(p.instance)
+    let rid = mw_json_escape(p.request_id)
+    "{\"type\":\"${t}\",\"title\":\"${title}\",\"status\":${p.status},\"detail\":\"${detail}\",\"instance\":\"${inst}\",\"request_id\":\"${rid}\"}"
+}

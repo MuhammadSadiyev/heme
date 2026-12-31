@@ -1,0 +1,69 @@
+// Tests for heme/adapter_http: HTTP/1.1 parsing, chunked decoding, smuggling defenses,
+// response serialization, and trusted-proxy X-Forwarded-For resolution.
+
+test "Parse valid HTTP/1.1 GET and POST requests" {
+    let raw_get = "GET /api/v1/health?verbose=1 HTTP/1.1\r\nHost: api.heme.dev\r\nConnection: keep-alive\r\n\r\n"
+    let req = parse_http1_request(raw_get, WireLimits.default())?
+    assert(req.method == "GET")
+    assert(req.path == "/api/v1/health")
+    assert(req.raw_query == "verbose=1")
+    assert(req.keep_alive)
+    assert(req.headers.len() == 2)
+
+    let raw_post = "POST /items HTTP/1.1\r\nHost: api.heme.dev\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+    let post = parse_http1_request(raw_post, WireLimits.default())?
+    assert(post.method == "POST")
+    assert(!post.keep_alive)
+    let want: [u8] = "{\"ok\":true}"
+    assert(post.body.view_of() == want)
+}
+
+test "Decode chunked Transfer-Encoding body and reject smuggling combos" {
+    let raw = "POST /upload HTTP/1.1\r\nHost: api.heme.dev\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n6\r\n World\r\n0\r\n\r\n"
+    let req = parse_http1_request(raw, WireLimits.default())?
+    let want: [u8] = "Hello World"
+    assert(req.body.view_of() == want)
+
+    let smuggle = "POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+    let rejected = false
+    let _ = parse_http1_request(smuggle, WireLimits.default()) catch {
+        AdapterError.DuplicateContentLength => {
+            rejected = true
+            WireRequest { method: "", path: "", raw_query: "", version: "", keep_alive: false, headers: Vec.new(), body: Vec.new() }
+        }
+        AdapterError.MalformedRequestLine | AdapterError.UnsupportedMethod | AdapterError.UnsupportedVersion | AdapterError.MissingHostHeader | AdapterError.InvalidContentLength | AdapterError.InvalidChunkedBody | AdapterError.HeaderTooLarge | AdapterError.BodyTooLarge | AdapterError.UriTooLong | AdapterError.HeaderInjection | AdapterError.IncompleteRequest => {
+            assert(false)
+            WireRequest { method: "", path: "", raw_query: "", version: "", keep_alive: false, headers: Vec.new(), body: Vec.new() }
+        }
+    }
+    assert(rejected)
+}
+
+test "Reject missing Host header on HTTP/1.1 and duplicate Content-Length" {
+    let no_host = "GET / HTTP/1.1\r\nAccept: */*\r\n\r\n"
+    let missing = false
+    let _ = parse_http1_request(no_host, WireLimits.default()) catch {
+        AdapterError.MissingHostHeader => {
+            missing = true
+            WireRequest { method: "", path: "", raw_query: "", version: "", keep_alive: false, headers: Vec.new(), body: Vec.new() }
+        }
+        AdapterError.MalformedRequestLine | AdapterError.UnsupportedMethod | AdapterError.UnsupportedVersion | AdapterError.DuplicateContentLength | AdapterError.InvalidContentLength | AdapterError.InvalidChunkedBody | AdapterError.HeaderTooLarge | AdapterError.BodyTooLarge | AdapterError.UriTooLong | AdapterError.HeaderInjection | AdapterError.IncompleteRequest => {
+            assert(false)
+            WireRequest { method: "", path: "", raw_query: "", version: "", keep_alive: false, headers: Vec.new(), body: Vec.new() }
+        }
+    }
+    assert(missing)
+}
+
+test "Serialize HTTP/1.1 response with Content-Length and trusted-proxy IP check" {
+    let hdrs: Vec<WireHeader> = Vec.new()
+    hdrs.push(WireHeader { name: "Content-Type", value: "application/json" })
+    let body: [u8] = "{\"ok\":true}"
+    let resp = WireResponse { status: 200, reason: "OK", headers: hdrs, body: body.to_vec() }
+    let wire = encode_http1_response(resp, true)?
+    assert(wire.len() > 60)
+
+    let proxies: [str; 2] = ["10.0.0.1", "10.0.0.2"]
+    assert(resolve_client_ip("203.0.113.9, 198.51.100.7, 10.0.0.2", proxies, "10.0.0.1") == "198.51.100.7")
+    assert(resolve_client_ip("203.0.113.9", proxies, "198.51.100.42") == "198.51.100.42")
+}

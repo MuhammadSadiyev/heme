@@ -1,0 +1,62 @@
+// Tests for heme/db parameterized query builder and migration drift planner.
+
+test "Parameterized SELECT compilation for SQLite and Postgres" {
+    let q = SelectBuilder.from("courses")
+    q.select("id")
+    q.select("title")
+    q.where_eq("status", .Text { value: "published" })
+    q.where_op("level", ">=", .Int { value: 2 })
+    q.order_by = "created_at"
+    q.order_desc = true
+    q.limit_opt = .Some(20)
+
+    let sq = q.compile(.Sqlite)?
+    assert(sq.sql == "SELECT id, title FROM courses WHERE status = ? AND level >= ? ORDER BY created_at DESC LIMIT ?")
+    assert(sq.params.len() == 3)
+
+    let pg = q.compile(.Postgres)?
+    assert(pg.sql == "SELECT id, title FROM courses WHERE status = $$1 AND level >= $$2 ORDER BY created_at DESC LIMIT $$3")
+    assert(pg.params.len() == 3)
+}
+
+test "SQL identifier injection is strictly rejected" {
+    let bad = SelectBuilder.from("users; DROP TABLE users;--")
+    let rejected = false
+    let _ = bad.compile(.Sqlite) catch {
+        DbError.InvalidIdentifier => {
+            rejected = true
+            CompiledQuery { sql: "", params: Vec.new() }
+        }
+        DbError.EmptyTable | DbError.EmptyColumns | DbError.InvalidMigrationVersion | DbError.DuplicateMigration | DbError.ChecksumMismatch => {
+            assert(false)
+            CompiledQuery { sql: "", params: Vec.new() }
+        }
+    }
+    assert(rejected)
+}
+
+test "Migration planner detects pending migrations and checksum drift" {
+    let m1 = Migration.new(1, "init", "CREATE TABLE users (id INTEGER PRIMARY KEY);", "DROP TABLE users;")?
+    let m2 = Migration.new(2, "courses", "CREATE TABLE courses (id INTEGER PRIMARY KEY);", "DROP TABLE courses;")?
+    let m1_cs = m1.checksum.clone()
+    let all: [Migration; 2] = [m1, m2]
+    let applied_v: [u64; 1] = [1]
+    let applied_c: [str; 1] = [m1_cs]
+
+    let pending = plan_pending_migrations(all, applied_v, applied_c)?
+    assert(pending.len() == 1 && pending[0] == 2)
+
+    let drift = false
+    let bad_c: [str; 1] = ["tampered_checksum"]
+    let _: Vec<u64> = plan_pending_migrations(all, applied_v, bad_c) catch {
+        DbError.ChecksumMismatch => {
+            drift = true
+            Vec.new()
+        }
+        DbError.InvalidIdentifier | DbError.EmptyTable | DbError.EmptyColumns | DbError.InvalidMigrationVersion | DbError.DuplicateMigration => {
+            assert(false)
+            Vec.new()
+        }
+    }
+    assert(drift)
+}

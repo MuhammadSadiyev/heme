@@ -1,0 +1,45 @@
+// Benchmarks for heme/kdf PHC parsing/formatting and lightweight KDF ops.
+
+pub fn bench_phc_parse(mut b: std.perf.Bencher) -> u64 {
+    let salt: [u8] = "0123456789abcdef"
+    let phc = hash_argon2id("Cedar-Harbor-84!", salt, Argon2idConfig.insecure_test_only()) catch {
+        KdfError.InvalidPhc | KdfError.UnsupportedAlgorithm | KdfError.InvalidParams | KdfError.InvalidSalt | KdfError.CryptoFailure => {
+            assert(false)
+            ""
+        }
+    }
+    let acc: u64 = 0
+    while b.step() {
+        let p = PhcHash.parse(phc) catch {
+            KdfError.InvalidPhc | KdfError.UnsupportedAlgorithm | KdfError.InvalidParams | KdfError.InvalidSalt | KdfError.CryptoFailure => PhcHash {
+                algo: .Argon2id,
+                version: 0,
+                mem_kib: 0,
+                iterations: 0,
+                parallelism: 0,
+                log_n: 0,
+                block_size_r: 0,
+                salt: Vec.new(),
+                hash: Vec.new(),
+            }
+        }
+        acc = acc.wrapping_add(p.mem_kib.to_u64())
+    }
+    acc
+}
+
+pub fn bench_argon2id_test_preset(mut b: std.perf.Bencher) -> u64 {
+    let salt: [u8] = "0123456789abcdef"
+    let cfg = Argon2idConfig.insecure_test_only()
+    let acc: u64 = 0
+    while b.step() {
+        let s = hash_argon2id("Cedar-Harbor-84!", salt, cfg) catch {
+            KdfError.InvalidPhc | KdfError.UnsupportedAlgorithm | KdfError.InvalidParams | KdfError.InvalidSalt | KdfError.CryptoFailure => {
+            assert(false)
+            ""
+        }
+        }
+        acc = acc.wrapping_add(s.len())
+    }
+    acc
+}

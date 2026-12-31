@@ -1,0 +1,54 @@
+// Tests for heme/openapi OpenAPI 3.1.0 generation and schema deduplication.
+
+test "Generate valid OpenAPI 3.1.0 JSON with $ref schemas and security schemes" {
+    let spec = OpenApiSpec.new("Heme LMS API", "1.0.0", "https://api.heme.dev")
+    spec.description = "Pure Blood LMS backend"
+    spec.has_bearer_auth = true
+    spec.has_cookie_auth = true
+
+    let props: Vec<SchemaProperty> = Vec.new()
+    props.push(SchemaProperty {
+        name: "id",
+        schema_type: .Integer,
+        format: "int64",
+        required: true,
+        description: "Course ID",
+    })
+    props.push(SchemaProperty {
+        name: "title",
+        schema_type: .String,
+        format: "",
+        required: true,
+        description: "Course title",
+    })
+    spec.add_schema(move SchemaDef { name: "Course", properties: props })
+
+    let params: Vec<OpenApiParam> = Vec.new()
+    params.push(OpenApiParam {
+        name: "id",
+        location: .Path,
+        schema_type: .Integer,
+        required: true,
+        description: "Course identifier",
+    })
+    spec.add_operation(move OpenApiOperation {
+        method: "get",
+        path: "/api/v1/courses/{id}",
+        operation_id: "get_course",
+        summary: "Fetch a course",
+        tag: "Courses",
+        params,
+        request_schema: "",
+        response_status: 200,
+        response_schema: "Course",
+        security_scheme: "bearerAuth",
+    })
+
+    let json = spec.to_json()
+    assert(json.len() > 250)
+    // Verify it parses cleanly with Blood's own std.json!
+    let _parsed = std.json.decode<std.json.Value>(json)?
+
+    let html = render_docs_html("Heme LMS API", "/openapi.json")
+    assert(html.len() > 80)
+}

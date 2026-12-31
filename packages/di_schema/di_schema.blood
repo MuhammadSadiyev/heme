@@ -1,0 +1,101 @@
+// Pure Blood explicit dependency-injection registry & cycle detector (`caps: []`, Wasm-ready).
+// Blood has no Python-style runtime reflection/decorators, so dependencies are explicitly
+// registered with scope (`Singleton` vs `RequestScoped`) and statically cycle-checked at boot.
+
+/// Errors raised by DI registration, cycle detection, or resolution.
+@derive(Copy, Eq, Show)
+pub enum DiError {
+    DuplicateService
+    UnknownService
+    CircularDependency
+}
+
+/// Service lifetime scope.
+@derive(Copy, Eq, Show)
+pub enum ServiceScope {
+    Singleton
+    RequestScoped
+}
+
+/// Registered service node with explicit dependency names.
+pub struct ServiceDef {
+    pub name: str
+    pub scope: ServiceScope
+    pub deps: Vec<str>
+}
+
+/// Explicit DI container descriptor with boot-time dependency validation.
+pub struct DiContainer {
+    pub services: Vec<ServiceDef>
+}
+
+/// Creates an empty `DiContainer`.
+pub fn DiContainer.new() -> DiContainer {
+    DiContainer {
+        services: Vec.new(),
+    }
+}
+
+/// Registers a service definition (fails on duplicate name).
+pub fn DiContainer.register(
+    mut c: DiContainer,
+    name: str,
+    scope: ServiceScope,
+    move deps: Vec<str>,
+) fails { DiError } {
+    for i in 0..c.services.len() {
+        if c.services[i].name == name {
+            fail .DuplicateService
+        }
+    }
+    c.services.push(ServiceDef {
+        name: name.clone(),
+        scope,
+        deps: move deps,
+    })
+}
+
+fn find_service(c: DiContainer, name: str) -> Option<u64> {
+    for i in 0..c.services.len() {
+        if c.services[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn visit_dfs(c: DiContainer, idx: u64, mut color: Vec<u8>, mut order: Vec<str>) fails { DiError } {
+    // 0 = unvisited, 1 = visiting (on stack), 2 = done
+    if color[idx] == 1 {
+        fail .CircularDependency
+    }
+    if color[idx] == 2 {
+        return
+    }
+    color[idx] = 1
+    for d in 0..c.services[idx].deps.len() {
+        let dep_name = c.services[idx].deps[d]
+        let dep_idx = match find_service(c, dep_name) {
+            .Some(i) => i
+            .None => { fail .UnknownService }
+        }
+        visit_dfs(c, dep_idx, mut color, mut order)?
+    }
+    color[idx] = 2
+    order.push(c.services[idx].name.clone())
+}
+
+/// Validates all dependencies exist, detects circular graphs, and returns topological init order.
+pub fn DiContainer.resolve_boot_order(c: DiContainer) -> Vec<str> fails { DiError } {
+    let color: Vec<u8> = Vec.with_capacity(c.services.len())
+    for _ in 0..c.services.len() {
+        color.push(0)
+    }
+    let order: Vec<str> = Vec.with_capacity(c.services.len())
+    for i in 0..c.services.len() {
+        if color[i] == 0 {
+            visit_dfs(c, i, mut color, mut order)?
+        }
+    }
+    order
+}

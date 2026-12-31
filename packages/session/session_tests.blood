@@ -1,0 +1,87 @@
+// Tests for heme/session: TTL, fixation rotation, flash, signed cookies, RBAC & ownership.
+
+test "Session lifecycle: create, touch, idle/abs expiry, rotate, flash, destroy" {
+    let store = MemSessionStore.new(60, 300)
+    store.create("sess_old_0123456789", "user_42", "csrf_0123456789abcdef", 1000)?
+    assert(store.touch("sess_old_0123456789", 1020)? == "user_42")
+
+    // Rotation invalidates old session ID (session fixation defense)
+    store.rotate("sess_old_0123456789", "sess_new_9876543210", "csrf_new_0123456789", 1030)?
+    let old_gone = false
+    let _ = store.touch("sess_old_0123456789", 1031) catch {
+        SessionError.SessionNotFound => {
+            old_gone = true
+            ""
+        }
+        SessionError.InvalidSecret | SessionError.InvalidSessionId | SessionError.SessionExpired | SessionError.InvalidCookieFormat | SessionError.SignatureMismatch | SessionError.Forbidden => {
+            assert(false)
+            ""
+        }
+    }
+    assert(old_gone)
+    assert(store.touch("sess_new_9876543210", 1040)? == "user_42")
+
+    // Flash messages are consume-once
+    store.push_flash("sess_new_9876543210", "Saved!")?
+    let f1 = store.take_flash("sess_new_9876543210")?
+    assert(f1.len() == 1 && f1[0] == "Saved!")
+    let f2 = store.take_flash("sess_new_9876543210")?
+    assert(f2.len() == 0)
+
+    // Idle expiry after >60s
+    let expired = false
+    let _ = store.touch("sess_new_9876543210", 1120) catch {
+        SessionError.SessionExpired => {
+            expired = true
+            ""
+        }
+        SessionError.InvalidSecret | SessionError.InvalidSessionId | SessionError.SessionNotFound | SessionError.InvalidCookieFormat | SessionError.SignatureMismatch | SessionError.Forbidden => {
+            assert(false)
+            ""
+        }
+    }
+    assert(expired)
+}
+
+test "Signed stateless cookie round-trip and tamper rejection" {
+    let secret: [u8] = "super_secret_32_byte_signing_key!"
+    let tok = sign_cookie_value(secret, "uid=42&role=teacher")?
+    let got = verify_cookie_value(secret, tok)?
+    assert(got == "uid=42&role=teacher")
+
+    let tampered = false
+    let _ = verify_cookie_value("other_secret_32_byte_signing_key!", tok) catch {
+        SessionError.SignatureMismatch => {
+            tampered = true
+            ""
+        }
+        SessionError.InvalidSecret | SessionError.InvalidSessionId | SessionError.SessionNotFound | SessionError.SessionExpired | SessionError.InvalidCookieFormat | SessionError.Forbidden => {
+            assert(false)
+            ""
+        }
+    }
+    assert(tampered)
+}
+
+test "RBAC wildcard scopes and ownership override" {
+    let p = RbacPolicy.new()
+    p.grant("teacher", "courses:*")
+    p.grant("admin", "*")
+
+    assert(p.is_allowed(["teacher"], "courses:edit"))
+    assert(!p.is_allowed(["teacher"], "billing:refund"))
+    assert(p.is_allowed(["admin"], "billing:refund"))
+    assert(!p.is_allowed(["guest"], "courses:read"))
+
+    require_owner_or_permission(p, "u1", "u1", ["student"], "courses:admin")?
+    require_owner_or_permission(p, "u2", "u1", ["admin"], "courses:admin")?
+
+    let denied = false
+    require_owner_or_permission(p, "u2", "u1", ["student"], "courses:admin") catch {
+        SessionError.Forbidden => { denied = true }
+        SessionError.InvalidSecret | SessionError.InvalidSessionId | SessionError.SessionNotFound | SessionError.SessionExpired | SessionError.InvalidCookieFormat | SessionError.SignatureMismatch => {
+            assert(false)
+        }
+    }
+    assert(denied)
+}

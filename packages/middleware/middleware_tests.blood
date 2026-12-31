@@ -1,0 +1,100 @@
+// Tests for heme/middleware: SecurityHeaders, strict CORS, CSRF, TokenBucket, limits, RFC 9457.
+
+test "SecurityHeaders defaults include HSTS, CSP nonce, XFO, nosniff" {
+    let hdrs = SecurityHeaders.default("abc123").to_headers()
+    assert(hdrs.len() == 6)
+    assert(hdrs[0].name == "Strict-Transport-Security")
+    assert(hdrs[1].name == "Content-Security-Policy")
+    assert(hdrs[2].name == "X-Frame-Options")
+    assert(hdrs[3].name == "X-Content-Type-Options" && hdrs[3].value == "nosniff")
+}
+
+test "CORS rejects wildcard with credentials and handles preflight" {
+    let bad_origins: Vec<str> = Vec.new()
+    bad_origins.push("*")
+    let bad_cfg = CorsConfig {
+        allowed_origins: bad_origins,
+        allowed_methods: Vec.new(),
+        allowed_headers: Vec.new(),
+        expose_headers: Vec.new(),
+        allow_credentials: true,
+        max_age_secs: 600,
+    }
+    let rejected = false
+    bad_cfg.validate() catch {
+        MiddlewareError.InvalidCorsConfig => { rejected = true }
+        MiddlewareError.OriginDenied | MiddlewareError.CsrfMismatch | MiddlewareError.RateLimited | MiddlewareError.BodyTooLarge | MiddlewareError.UriTooLong | MiddlewareError.HeaderTooLarge => {
+            assert(false)
+        }
+    }
+    assert(rejected)
+
+    let origins: Vec<str> = Vec.new()
+    origins.push("https://app.heme.dev")
+    let methods: Vec<str> = Vec.new()
+    methods.push("GET")
+    methods.push("POST")
+    let headers: Vec<str> = Vec.new()
+    headers.push("Authorization")
+    let cfg = CorsConfig {
+        allowed_origins: origins,
+        allowed_methods: methods,
+        allowed_headers: headers,
+        expose_headers: Vec.new(),
+        allow_credentials: true,
+        max_age_secs: 600,
+    }
+    let pre = cfg.evaluate("OPTIONS", "https://app.heme.dev")?
+    assert(pre.allowed && pre.is_preflight && pre.status == 204)
+
+    let denied = cfg.evaluate("GET", "https://evil.example")?
+    assert(!denied.allowed && denied.status == 403)
+}
+
+test "CSRF double-submit verification allows safe methods and rejects mismatch" {
+    csrf_verify("GET", "", "")?
+    csrf_verify("POST", "0123456789abcdef0123", "0123456789abcdef0123")?
+
+    let mismatch = false
+    csrf_verify("POST", "0123456789abcdef0123", "0123456789abcdefXXXX") catch {
+        MiddlewareError.CsrfMismatch => { mismatch = true }
+        MiddlewareError.InvalidCorsConfig | MiddlewareError.OriginDenied | MiddlewareError.RateLimited | MiddlewareError.BodyTooLarge | MiddlewareError.UriTooLong | MiddlewareError.HeaderTooLarge => {
+            assert(false)
+        }
+    }
+    assert(mismatch)
+}
+
+test "TokenBucket rate limiter refills deterministically" {
+    let b = TokenBucket.new(2, 1, 1000)
+    assert(b.check(1000).allowed)
+    assert(b.check(1000).allowed)
+    let d3 = b.check(1000)
+    assert(!d3.allowed && d3.retry_after_secs >= 1)
+    assert(b.check(2000).allowed)
+}
+
+test "RequestLimits and RFC 9457 ProblemDetails JSON serialization" {
+    let lim = RequestLimits.default()
+    lim.check(100, 1024, 4096)?
+
+    let too_big = false
+    lim.check(100, 1024, lim.max_body_bytes + 1) catch {
+        MiddlewareError.BodyTooLarge => { too_big = true }
+        MiddlewareError.InvalidCorsConfig | MiddlewareError.OriginDenied | MiddlewareError.CsrfMismatch | MiddlewareError.RateLimited | MiddlewareError.UriTooLong | MiddlewareError.HeaderTooLarge => {
+            assert(false)
+        }
+    }
+    assert(too_big)
+
+    let p = ProblemDetails {
+        problem_type: "https://heme.dev/errors/validation",
+        title: "Validation Failed",
+        status: 422,
+        detail: "Field \"email\" is invalid",
+        instance: "/api/v1/users",
+        request_id: "01JABC",
+    }
+    let j = p.to_json()
+    assert(j.len() > 80)
+}

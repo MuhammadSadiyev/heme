@@ -1,0 +1,37 @@
+// Benchmarks for heme/session hot paths.
+
+pub fn bench_verify_signed_cookie(mut b: std.perf.Bencher) -> u64 {
+    let secret: [u8] = "super_secret_32_byte_signing_key!"
+    let tok = sign_cookie_value(secret, "uid=42&role=teacher") catch {
+        SessionError.InvalidSecret | SessionError.InvalidSessionId | SessionError.SessionNotFound | SessionError.SessionExpired | SessionError.InvalidCookieFormat | SessionError.SignatureMismatch | SessionError.Forbidden => {
+            assert(false)
+            ""
+        }
+    }
+    let acc: u64 = 0
+    while b.step() {
+        let s = verify_cookie_value(secret, tok) catch {
+            SessionError.InvalidSecret | SessionError.InvalidSessionId | SessionError.SessionNotFound | SessionError.SessionExpired | SessionError.InvalidCookieFormat | SessionError.SignatureMismatch | SessionError.Forbidden => {
+                assert(false)
+                ""
+            }
+        }
+        acc = acc.wrapping_add(s.len())
+    }
+    acc
+}
+
+pub fn bench_rbac_check(mut b: std.perf.Bencher) -> u64 {
+    let p = RbacPolicy.new()
+    p.grant("student", "courses:read")
+    p.grant("teacher", "courses:*")
+    p.grant("admin", "*")
+    let roles: [str; 1] = ["teacher"]
+    let acc: u64 = 0
+    while b.step() {
+        if p.is_allowed(roles, "courses:edit") {
+            acc = acc.wrapping_add(1)
+        }
+    }
+    acc
+}

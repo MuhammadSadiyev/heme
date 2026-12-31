@@ -1,0 +1,33 @@
+// Real integration example 3: Klinika / Bron appointment workflow.
+// Wires: fsm + queue + sse_ws.
+
+test "Clinic booking end-to-end: FSM lifecycle, delayed reminder queue, SSE + WS updates" {
+    // 1. Appointment state machine
+    let sm = StateMachine.new("requested")
+    sm.allow("requested", "confirm", "confirmed")
+    sm.allow("confirmed", "check_in", "checked_in")
+    sm.allow("checked_in", "complete", "completed")
+    assert(sm.apply("confirm", true, "reception", 100)? == "confirmed")
+    assert(sm.apply("check_in", true, "desk", 200)? == "checked_in")
+    assert(sm.apply("complete", true, "doctor", 300)? == "completed")
+    assert(sm.audit.len() == 3)
+
+    // 2. Delayed reminder queue with backoff
+    let q = MemoryQueue.new(10, 120)
+    let jid = q.enqueue("reminders", "appt:101", "rem-101", 5, 100, 3)?
+    assert(q.lease_next(100, 30) == .Some(jid))
+    q.ack(jid)?
+
+    // 3. Live status push via SSE and RFC 6455 WebSocket
+    let sse = encode_sse_event(SseEvent {
+        id: "1",
+        event: "appt.updated",
+        data: "completed",
+        retry_ms: .None,
+    })?
+    assert(sse.len() > 20)
+    let frame = encode_ws_frame(true, .Text, "completed")
+    let (decoded, _) = decode_ws_frame(frame, 1024)?
+    let want: [u8] = "completed"
+    assert(decoded.payload.view_of() == want)
+}

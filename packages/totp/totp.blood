@@ -1,0 +1,863 @@
+// Pure Blood HOTP (RFC 4226), TOTP (RFC 6238), `otpauth://` URI parser/builder,
+// RFC 4648 Base32 secret codec, and SHA-256 recovery code verification.
+// Transport-agnostic (`caps: []`, Wasm-ready).
+
+/// Errors returned by HOTP / TOTP / `otpauth://` / Base32 operations.
+@derive(Copy, Eq, Show)
+pub enum TotpError {
+    EmptySecret
+    InvalidBase32
+    InvalidDigits
+    InvalidPeriod
+    InvalidAlgorithm
+    InvalidUri
+    InvalidCodeFormat
+    InvalidRecoveryCode
+}
+
+/// HMAC algorithm selector for HOTP (RFC 4226) and TOTP (RFC 6238).
+@derive(Copy, Eq, Show)
+pub enum Algorithm {
+    Sha1
+    Sha256
+    Sha512
+}
+
+/// OTP scheme kind used in `otpauth://` URIs.
+@derive(Copy, Eq, Show)
+pub enum OtpKind {
+    Totp
+    Hotp
+}
+
+/// Parsed or buildable `otpauth://` Key URI descriptor.
+@derive(Eq, Show)
+pub struct OtpAuthUri {
+    pub kind: OtpKind
+    pub issuer: str
+    pub account: str
+    pub secret: Vec<u8>
+    pub algorithm: Algorithm
+    pub digits: u8
+    pub period: u64
+    pub counter: u64
+}
+
+/// Reusable TOTP configuration.
+pub struct TotpConfig {
+    pub secret: Vec<u8>
+    pub algorithm: Algorithm
+    pub digits: u8
+    pub period: u64
+    pub skew: u64
+    pub issuer: str
+    pub account: str
+}
+
+/// Reusable HOTP configuration.
+pub struct HotpConfig {
+    pub secret: Vec<u8>
+    pub algorithm: Algorithm
+    pub digits: u8
+    pub issuer: str
+    pub account: str
+}
+
+priv const BASE32_ALPHABET: [u8; 32] = [
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H',
+    'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P',
+    'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X',
+    'Y', 'Z', '2', '3', '4', '5', '6', '7',
+]
+
+priv const HEX_UPPER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+]
+
+/// Returns the canonical uppercase algorithm name used in `otpauth://` URIs.
+pub fn Algorithm.as_uri_str(a: Algorithm) -> str {
+    match a {
+        .Sha1 => "SHA1"
+        .Sha256 => "SHA256"
+        .Sha512 => "SHA512"
+    }
+}
+
+/// Parses an `otpauth://` algorithm parameter (case-insensitive).
+pub fn Algorithm.parse(s: str) -> Algorithm fails { TotpError } {
+    let up = totp_ascii_upper(s)
+    if up == "SHA1" {
+        return .Sha1
+    }
+    if up == "SHA256" {
+        return .Sha256
+    }
+    if up == "SHA512" {
+        return .Sha512
+    }
+    fail .InvalidAlgorithm
+}
+
+/// Encodes raw secret bytes as canonical uppercase RFC 4648 Base32 without `=` padding.
+pub fn encode_secret_base32(secret: [u8]) -> str {
+    if secret.len() == 0 {
+        return ""
+    }
+    let out_len = (secret.len() * 8 + 4) / 5
+    let out = std.bytes.Bytes.with_capacity(out_len)
+    let acc: u32 = 0
+    let bits: u32 = 0
+    for b in secret {
+        acc = (acc << 8) | b.to_u32()
+        bits += 8
+        while bits >= 5 {
+            bits -= 5
+            let idx = ((acc >> bits) & 0x1f).to_u64()
+            out.push_byte(BASE32_ALPHABET[idx])
+        }
+    }
+    if bits > 0 {
+        let idx = ((acc << (5 - bits)) & 0x1f).to_u64()
+        out.push_byte(BASE32_ALPHABET[idx])
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+@inline(always)
+fn base32_value(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        return b - 'A'
+    }
+    if b >= 'a' && b <= 'z' {
+        return b - 'a'
+    }
+    if b >= '2' && b <= '7' {
+        return 26 + (b - '2')
+    }
+    255
+}
+
+/// Decodes an RFC 4648 Base32 secret string.
+/// Accepts lowercase letters, ignores ASCII spaces and `-`, and allows trailing `=` padding.
+pub fn decode_secret_base32(encoded: str) -> Vec<u8> fails { TotpError } {
+    let raw: [u8] = encoded
+    let out = Vec.with_capacity((raw.len() * 5) / 8 + 1)
+    let acc: u32 = 0
+    let bits: u32 = 0
+    let saw_pad = false
+    for b in raw {
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '-' {
+            continue
+        }
+        if b == '=' {
+            saw_pad = true
+            continue
+        }
+        if saw_pad {
+            fail .InvalidBase32
+        }
+        let v = base32_value(b)
+        if v == 255 {
+            fail .InvalidBase32
+        }
+        acc = (acc << 5) | v.to_u32()
+        bits += 5
+        if bits >= 8 {
+            bits -= 8
+            out.push(((acc >> bits) & 0xff).to_u8())
+        }
+    }
+    if bits >= 5 {
+        fail .InvalidBase32
+    }
+    if bits > 0 {
+        let mask = (1u32 << bits) - 1u32
+        if (acc & mask) != 0 {
+            fail .InvalidBase32
+        }
+    }
+    if out.len() == 0 {
+        fail .EmptySecret
+    }
+    out
+}
+
+fn validate_digits(digits: u8) fails { TotpError } {
+    if digits < 6 || digits > 8 {
+        fail .InvalidDigits
+    }
+}
+
+fn validate_secret(secret: [u8]) fails { TotpError } {
+    if secret.len() == 0 {
+        fail .EmptySecret
+    }
+}
+
+fn pow10_u32(digits: u8) -> u32 {
+    if digits == 6 {
+        return 1000000u32
+    }
+    if digits == 7 {
+        return 10000000u32
+    }
+    100000000u32
+}
+
+/// RFC 4226 §5.3 dynamic truncation on an HMAC digest.
+pub fn dynamic_truncate(digest: [u8]) -> u32 fails { TotpError } {
+    if digest.len() < 20 {
+        fail .EmptySecret
+    }
+    let offset = (digest[digest.len() - 1] & 0x0f).to_u64()
+    if offset + 4 > digest.len() {
+        fail .EmptySecret
+    }
+    let b0 = (digest[offset] & 0x7f).to_u32()
+    let b1 = digest[offset + 1].to_u32()
+    let b2 = digest[offset + 2].to_u32()
+    let b3 = digest[offset + 3].to_u32()
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+/// Formats a numeric OTP value as a zero-padded decimal string of length `digits`.
+pub fn format_code(value: u32, digits: u8) -> str fails { TotpError } {
+    validate_digits(digits)?
+    let len = digits.to_u64()
+    let buf: [u8; 8] = [0; 8]
+    let rem = value % pow10_u32(digits)
+    let i = len
+    while i > 0 {
+        i -= 1
+        buf[i] = (48u32 + (rem % 10)).to_u8()
+        rem /= 10
+    }
+    let out = std.bytes.Bytes.with_capacity(len)
+    for k in 0..len {
+        out.push_byte(buf[k])
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+fn counter_to_be_bytes(counter: u64) -> [u8; 8] {
+    [
+        ((counter >> 56) & 0xff).to_u8(),
+        ((counter >> 48) & 0xff).to_u8(),
+        ((counter >> 40) & 0xff).to_u8(),
+        ((counter >> 32) & 0xff).to_u8(),
+        ((counter >> 24) & 0xff).to_u8(),
+        ((counter >> 16) & 0xff).to_u8(),
+        ((counter >> 8) & 0xff).to_u8(),
+        (counter & 0xff).to_u8(),
+    ]
+}
+
+fn is_valid_code_str(code: str, digits: u8) -> bool {
+    let raw: [u8] = code
+    if raw.len() != digits.to_u64() {
+        return false
+    }
+    for b in raw {
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Computes the numeric RFC 4226 HOTP code for `counter`.
+pub fn hotp_code(secret: [u8], counter: u64, algo: Algorithm, digits: u8) -> u32 fails { TotpError } {
+    validate_secret(secret)?
+    validate_digits(digits)?
+    let msg = counter_to_be_bytes(counter)
+    let truncated = match algo {
+        .Sha1 => {
+            let d = std.crypto.hmac_sha1(secret, msg)
+            dynamic_truncate(d)?
+        }
+        .Sha256 => {
+            let d = std.crypto.hmac_sha256(secret, msg)
+            dynamic_truncate(d)?
+        }
+        .Sha512 => {
+            let d = std.crypto.hmac_sha512(secret, msg)
+            dynamic_truncate(d)?
+        }
+    }
+    truncated % pow10_u32(digits)
+}
+
+/// Computes the zero-padded RFC 4226 HOTP code string for `counter`.
+pub fn hotp_str(secret: [u8], counter: u64, algo: Algorithm, digits: u8) -> str fails { TotpError } {
+    let code = hotp_code(secret, counter, algo, digits)?
+    format_code(code, digits)?
+}
+
+/// Verifies an HOTP code across `[counter, counter + look_ahead]` without early exit.
+/// Returns `Some(matched_counter)` so callers can persist `matched_counter + 1`.
+pub fn hotp_verify(
+    secret: [u8],
+    counter: u64,
+    algo: Algorithm,
+    digits: u8,
+    code: str,
+    look_ahead: u64,
+) -> Option<u64> fails { TotpError } {
+    validate_secret(secret)?
+    validate_digits(digits)?
+    if !is_valid_code_str(code, digits) {
+        return .None
+    }
+    let code_bytes: [u8] = code
+    let found = false
+    let matched: u64 = 0
+    let i: u64 = 0
+    while i <= look_ahead {
+        if i > std.u64.MAX - counter {
+            break
+        }
+        let c = counter + i
+        let expected = hotp_str(secret, c, algo, digits)?
+        let ok = std.crypto.ct_eq(expected, code_bytes)
+        if ok && !found {
+            found = true
+            matched = c
+        }
+        i += 1
+    }
+    if found {
+        return .Some(matched)
+    }
+    .None
+}
+
+/// Computes the RFC 6238 TOTP time step `floor(unix_secs / period)`.
+pub fn totp_step(unix_secs: u64, period: u64) -> u64 fails { TotpError } {
+    if period == 0 {
+        fail .InvalidPeriod
+    }
+    unix_secs / period
+}
+
+/// Returns how many seconds remain until the current TOTP window rotates.
+pub fn seconds_remaining(unix_secs: u64, period: u64) -> u64 fails { TotpError } {
+    if period == 0 {
+        fail .InvalidPeriod
+    }
+    period - (unix_secs % period)
+}
+
+/// Computes the zero-padded RFC 6238 TOTP code string at `unix_secs`.
+pub fn totp_str(
+    secret: [u8],
+    unix_secs: u64,
+    period: u64,
+    algo: Algorithm,
+    digits: u8,
+) -> str fails { TotpError } {
+    let step = totp_step(unix_secs, period)?
+    hotp_str(secret, step, algo, digits)?
+}
+
+/// Verifies a TOTP code across `[step - skew, step + skew]` without early exit.
+/// Returns `Some(matched_step)` on match.
+pub fn totp_verify(
+    secret: [u8],
+    unix_secs: u64,
+    period: u64,
+    algo: Algorithm,
+    digits: u8,
+    code: str,
+    skew: u64,
+) -> Option<u64> fails { TotpError } {
+    validate_secret(secret)?
+    validate_digits(digits)?
+    let center = totp_step(unix_secs, period)?
+    if !is_valid_code_str(code, digits) {
+        return .None
+    }
+    let start = if center > skew { center - skew } else { 0u64 }
+    let end = if skew > std.u64.MAX - center { std.u64.MAX } else { center + skew }
+    let code_bytes: [u8] = code
+    let found = false
+    let matched: u64 = 0
+    let s = start
+    while true {
+        let expected = hotp_str(secret, s, algo, digits)?
+        let ok = std.crypto.ct_eq(expected, code_bytes)
+        if ok && !found {
+            found = true
+            matched = s
+        }
+        if s == end {
+            break
+        }
+        s += 1
+    }
+    if found {
+        return .Some(matched)
+    }
+    .None
+}
+
+/// Verifies a TOTP code and enforces RFC 6238 §5.2 replay protection:
+/// rejects any matched step `<= last_used_step`.
+pub fn totp_verify_no_replay(
+    secret: [u8],
+    unix_secs: u64,
+    period: u64,
+    algo: Algorithm,
+    digits: u8,
+    code: str,
+    skew: u64,
+    last_used_step: Option<u64>,
+) -> Option<u64> fails { TotpError } {
+    let matched = totp_verify(secret, unix_secs, period, algo, digits, code, skew)?
+    if matched is .Some(step) {
+        if last_used_step is .Some(prev) {
+            if step <= prev {
+                return .None
+            }
+        }
+        return .Some(step)
+    }
+    .None
+}
+
+/// Creates a standard SHA-1 / 6-digit / 30s / skew=1 `TotpConfig`.
+pub fn TotpConfig.default(secret: Vec<u8>, issuer: str, account: str) -> TotpConfig fails { TotpError } {
+    validate_secret(secret)?
+    TotpConfig {
+        secret: secret.view_of().to_vec(),
+        algorithm: .Sha1,
+        digits: 6,
+        period: 30,
+        skew: 1,
+        issuer: issuer.clone(),
+        account: account.clone(),
+    }
+}
+
+/// Generates a TOTP code string from a `TotpConfig`.
+pub fn TotpConfig.generate(cfg: TotpConfig, unix_secs: u64) -> str fails { TotpError } {
+    totp_str(cfg.secret, unix_secs, cfg.period, cfg.algorithm, cfg.digits)?
+}
+
+/// Verifies a TOTP code string with replay protection from a `TotpConfig`.
+pub fn TotpConfig.verify(
+    cfg: TotpConfig,
+    unix_secs: u64,
+    code: str,
+    last_used_step: Option<u64>,
+) -> Option<u64> fails { TotpError } {
+    totp_verify_no_replay(
+        cfg.secret,
+        unix_secs,
+        cfg.period,
+        cfg.algorithm,
+        cfg.digits,
+        code,
+        cfg.skew,
+        last_used_step,
+    )?
+}
+
+/// Builds an `otpauth://totp/...` URI from a `TotpConfig`.
+pub fn TotpConfig.to_uri(cfg: TotpConfig) -> str fails { TotpError } {
+    let u = OtpAuthUri {
+        kind: .Totp,
+        issuer: cfg.issuer.clone(),
+        account: cfg.account.clone(),
+        secret: cfg.secret.view_of().to_vec(),
+        algorithm: cfg.algorithm,
+        digits: cfg.digits,
+        period: cfg.period,
+        counter: 0,
+    }
+    OtpAuthUri.to_uri(u)?
+}
+
+@inline(always)
+fn totp_is_unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '.'
+        || b == '_'
+        || b == '~'
+}
+
+fn totp_uri_encode(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if totp_is_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(HEX_UPPER[(b >> 4).to_u64()])
+            out.push_byte(HEX_UPPER[(b & 0x0f).to_u64()])
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+fn totp_uri_decode(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, s)
+    out
+}
+
+fn totp_ascii_upper(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+fn totp_parse_u64(s: str) -> Option<u64> {
+    let raw: [u8] = s
+    if raw.len() == 0 {
+        return .None
+    }
+    let val: u64 = 0
+    for b in raw {
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        val = val * 10 + d
+    }
+    .Some(val)
+}
+
+fn totp_find_byte(raw: [u8], needle: u8, start: u64) -> Option<u64> {
+    for i in start..raw.len() {
+        if raw[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn totp_slice_str(raw: [u8], start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(raw[i])
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+/// Serializes an `OtpAuthUri` into a canonical `otpauth://` URI string.
+pub fn OtpAuthUri.to_uri(u: OtpAuthUri) -> str fails { TotpError } {
+    validate_secret(u.secret)?
+    validate_digits(u.digits)?
+    if u.kind is .Totp && u.period == 0 {
+        fail .InvalidPeriod
+    }
+    let kind_str = match u.kind {
+        .Totp => "totp"
+        .Hotp => "hotp"
+    }
+    let label = if u.issuer.len() > 0 {
+        let enc_iss = totp_uri_encode(u.issuer)
+        let enc_acc = totp_uri_encode(u.account)
+        "${enc_iss}:${enc_acc}"
+    } else {
+        totp_uri_encode(u.account)
+    }
+    let secret_b32 = encode_secret_base32(u.secret)
+    let out = "otpauth://${kind_str}/${label}?secret=${secret_b32}"
+    if u.issuer.len() > 0 {
+        let enc_iss = totp_uri_encode(u.issuer)
+        out.push("&issuer=${enc_iss}")
+    }
+    let algo_s = u.algorithm.as_uri_str()
+    let dig = u.digits.to_u64()
+    out.push("&algorithm=${algo_s}&digits=${dig}")
+    match u.kind {
+        .Totp => {
+            out.push("&period=${u.period}")
+        }
+        .Hotp => {
+            out.push("&counter=${u.counter}")
+        }
+    }
+    out
+}
+
+/// Parses an `otpauth://totp/...` or `otpauth://hotp/...` Key URI.
+pub fn OtpAuthUri.parse(raw_uri: str) -> OtpAuthUri fails { TotpError } {
+    let prefix = "otpauth://"
+    let bytes: [u8] = raw_uri
+    if bytes.len() <= prefix.len() {
+        fail .InvalidUri
+    }
+    if totp_slice_str(bytes, 0, prefix.len()) != prefix {
+        fail .InvalidUri
+    }
+    let q_pos = match totp_find_byte(bytes, '?', prefix.len()) {
+        .Some(p) => p
+        .None => { fail .InvalidUri }
+    }
+    let slash_pos = match totp_find_byte(bytes, '/', prefix.len()) {
+        .Some(p) => {
+            if p >= q_pos {
+                fail .InvalidUri
+            }
+            p
+        }
+        .None => { fail .InvalidUri }
+    }
+    let kind_str = totp_slice_str(bytes, prefix.len(), slash_pos)
+    let kind = if kind_str == "totp" {
+        OtpKind.Totp
+    } else if kind_str == "hotp" {
+        OtpKind.Hotp
+    } else {
+        fail .InvalidUri
+    }
+    let raw_label = totp_uri_decode(totp_slice_str(bytes, slash_pos + 1, q_pos))
+    let label_bytes: [u8] = raw_label
+    let label_issuer = ""
+    let account = ""
+    if totp_find_byte(label_bytes, ':', 0) is .Some(colon) {
+        label_issuer = totp_slice_str(label_bytes, 0, colon)
+        account = totp_slice_str(label_bytes, colon + 1, label_bytes.len())
+    } else {
+        account = totp_slice_str(label_bytes, 0, label_bytes.len())
+    }
+
+    let secret_opt: Option<Vec<u8>> = .None
+    let param_issuer = ""
+    let algo = Algorithm.Sha1
+    let digits: u8 = 6
+    let period: u64 = 30
+    let counter: u64 = 0
+    let saw_counter = false
+
+    let pos = q_pos + 1
+    while pos <= bytes.len() {
+        let amp = match totp_find_byte(bytes, '&', pos) {
+            .Some(p) => p
+            .None => bytes.len()
+        }
+        if amp > pos {
+            if totp_find_byte(bytes, '=', pos) is .Some(eq) {
+                if eq < amp {
+                    let k = totp_slice_str(bytes, pos, eq)
+                    let v = totp_uri_decode(totp_slice_str(bytes, eq + 1, amp))
+                    if k == "secret" {
+                        secret_opt = .Some(decode_secret_base32(v)?)
+                    } else if k == "issuer" {
+                        param_issuer = v
+                    } else if k == "algorithm" {
+                        algo = Algorithm.parse(v)?
+                    } else if k == "digits" {
+                        let d = match totp_parse_u64(v) {
+                            .Some(n) => n
+                            .None => { fail .InvalidDigits }
+                        }
+                        if d < 6 || d > 8 {
+                            fail .InvalidDigits
+                        }
+                        digits = d.to_u8()
+                    } else if k == "period" {
+                        let p = match totp_parse_u64(v) {
+                            .Some(n) => n
+                            .None => { fail .InvalidPeriod }
+                        }
+                        if p == 0 {
+                            fail .InvalidPeriod
+                        }
+                        period = p
+                    } else if k == "counter" {
+                        let c = match totp_parse_u64(v) {
+                            .Some(n) => n
+                            .None => { fail .InvalidUri }
+                        }
+                        counter = c
+                        saw_counter = true
+                    }
+                }
+            }
+        }
+        if amp == bytes.len() {
+            break
+        }
+        pos = amp + 1
+    }
+
+    let secret = match secret_opt {
+        .Some(s) => s
+        .None => { fail .EmptySecret }
+    }
+    if kind is .Hotp && !saw_counter {
+        fail .InvalidUri
+    }
+    let issuer = if param_issuer.len() > 0 { param_issuer } else { label_issuer }
+    OtpAuthUri {
+        kind,
+        issuer: issuer.clone(),
+        account: account.clone(),
+        secret,
+        algorithm: algo,
+        digits,
+        period,
+        counter,
+    }
+}
+
+/// Normalizes a recovery/backup code by stripping spaces and `-` and uppercasing ASCII letters.
+pub fn normalize_recovery_code(raw: str) -> str {
+    let bytes: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for b in bytes {
+        if b == '-' || b == ' ' || b == '\t' {
+            continue
+        }
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+/// Formats a normalized recovery code with a `-` every 4 characters (e.g. `ABCD-EFGH`).
+pub fn format_recovery_code(raw: str) -> str {
+    let norm = normalize_recovery_code(raw)
+    let bytes: [u8] = norm
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + bytes.len() / 4)
+    for i in 0..bytes.len() {
+        if i > 0 && i % 4 == 0 {
+            out.push_byte('-')
+        }
+        out.push_byte(bytes[i])
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+/// Hashes a recovery/backup code with SHA-256 (lowercase hex) for safe storage at rest.
+pub fn hash_recovery_code(raw: str) -> str fails { TotpError } {
+    let norm = normalize_recovery_code(raw)
+    if norm.len() == 0 {
+        fail .InvalidRecoveryCode
+    }
+    let norm_bytes: [u8] = norm
+    let digest = std.crypto.sha256(norm_bytes)
+    std.enc.hex_32(digest)
+}
+
+/// Validates caller-supplied CSPRNG entropy bytes (minimum 16 bytes / 128 bits,
+/// RFC 4226 §4 recommends 160 bits / 20 bytes) and returns an owned secret vector.
+/// Keeps `heme/totp` pure and `caps: []` without embedding a weak PRNG.
+pub fn secret_from_entropy(entropy: [u8]) -> Vec<u8> fails { TotpError } {
+    if entropy.len() < 16 {
+        fail .EmptySecret
+    }
+    entropy.to_vec()
+}
+
+/// Generates `count` formatted `XXXX-XXXX` recovery codes from caller-supplied CSPRNG bytes.
+/// Uses an unambiguous 32-character alphabet (no `0`/`O`/`1`/`I`) — requires `count * 8` bytes.
+pub fn recovery_codes_from_entropy(entropy: [u8], count: u64) -> Vec<str> fails { TotpError } {
+    if count == 0 || entropy.len() < count * 8 {
+        fail .InvalidRecoveryCode
+    }
+    let out: Vec<str> = Vec.with_capacity(count)
+    let off: u64 = 0
+    for _ in 0..count {
+        let buf = std.bytes.Bytes.with_capacity(9)
+        for j in 0..8 {
+            if j == 4 {
+                buf.push_byte('-')
+            }
+            let idx = (entropy[off + j] & 0x1f).to_u64()
+            buf.push_byte(BASE32_ALPHABET[idx])
+        }
+        let code = buf.to_str() catch {
+            std.Malformed { .. } => {
+                assert(false)
+                ""
+            }
+        }
+        out.push(code)
+        off += 8
+    }
+    out
+}
+
+/// Verifies a candidate recovery code against a list of SHA-256 hashed codes
+/// using `std.crypto.ct_eq` across the full list, and removes the matched code (single-use).
+pub fn verify_and_consume_recovery_code(mut hashed_codes: Vec<str>, candidate: str) -> bool fails { TotpError } {
+    let cand_hash = hash_recovery_code(candidate)?
+    let cand_bytes: [u8] = cand_hash
+    let found = false
+    let match_idx: u64 = 0
+    for i in 0..hashed_codes.len() {
+        let entry: [u8] = hashed_codes[i]
+        let eq = std.crypto.ct_eq(entry, cand_bytes)
+        if eq && !found {
+            found = true
+            match_idx = i
+        }
+    }
+    if found {
+        let _ = hashed_codes.remove(match_idx) catch {
+            std.NotFound { .. } => {
+                assert(false)
+                ""
+            }
+        }
+        return true
+    }
+    false
+}

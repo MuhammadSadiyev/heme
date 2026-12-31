@@ -1,0 +1,165 @@
+// Pure Blood pagination primitives: offset/limit, keyset/seek, HMAC-signed opaque cursors,
+// and RFC 8288 `Link` header builder (`caps: []`, Wasm-ready).
+
+/// Errors returned by pagination parameter or cursor validation.
+@derive(Copy, Eq, Show)
+pub enum PaginateError {
+    InvalidPage
+    InvalidPerPage
+    PerPageTooLarge
+    InvalidSecret
+    InvalidCursor
+    CursorTampered
+}
+
+/// Validated offset/limit pagination parameters.
+@derive(Copy, Eq, Show)
+pub struct OffsetPage {
+    pub page: u64
+    pub per_page: u64
+    pub offset: u64
+    pub total: u64
+    pub total_pages: u64
+}
+
+/// Decoded keyset/seek cursor payload (`sort_value` + `tie_id`).
+@derive(Eq, Show)
+pub struct CursorToken {
+    pub sort_value: str
+    pub tie_id: u64
+}
+
+/// Validates offset pagination parameters and computes `offset` and `total_pages`.
+pub fn OffsetPage.compute(page: u64, per_page: u64, max_per_page: u64, total: u64) -> OffsetPage fails { PaginateError } {
+    if page == 0 {
+        fail .InvalidPage
+    }
+    if per_page == 0 {
+        fail .InvalidPerPage
+    }
+    if per_page > max_per_page {
+        fail .PerPageTooLarge
+    }
+    let offset = (page - 1).saturating_mul(per_page)
+    let total_pages = if total == 0 {
+        0
+    } else {
+        (total + per_page - 1) / per_page
+    }
+    OffsetPage {
+        page,
+        per_page,
+        offset,
+        total,
+        total_pages,
+    }
+}
+
+fn pg_slice_str(raw: [u8], start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(raw[i])
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+fn pg_parse_u64(s: str) -> Option<u64> {
+    let raw: [u8] = s
+    if raw.len() == 0 {
+        return .None
+    }
+    let val: u64 = 0
+    for b in raw {
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        val = val * 10 + d
+    }
+    .Some(val)
+}
+
+/// Encodes and HMAC-SHA256 signs an opaque URL-safe cursor token (`<b64url>.<hex>`).
+pub fn encode_cursor(secret: [u8], cursor: CursorToken) -> str fails { PaginateError } {
+    if secret.len() < 16 {
+        fail .InvalidSecret
+    }
+    let raw_payload = "${cursor.tie_id}:${cursor.sort_value}"
+    let b64 = std.enc.base64_str(raw_payload, std.enc.Base64.UrlNoPad)
+    let mac = std.enc.hex_32(std.crypto.hmac_sha256(secret, b64))
+    "${b64}.${mac}"
+}
+
+/// Verifies (constant-time via `std.crypto.ct_eq`) and decodes an opaque cursor token.
+pub fn decode_cursor(secret: [u8], token: str) -> CursorToken fails { PaginateError } {
+    if secret.len() < 16 {
+        fail .InvalidSecret
+    }
+    let raw: [u8] = token
+    let dot = for i in 0..raw.len() {
+        if raw[i] == '.' {
+            break i
+        }
+    } else {
+        raw.len()
+    }
+    if dot == 0 || dot >= raw.len() {
+        fail .InvalidCursor
+    }
+    let b64 = pg_slice_str(raw, 0, dot)
+    let got_mac = pg_slice_str(raw, dot + 1, raw.len())
+    if got_mac.len() != 64 || !std.enc.is_lower_hex(got_mac) {
+        fail .InvalidCursor
+    }
+    let expected = std.enc.hex_32(std.crypto.hmac_sha256(secret, b64))
+    if !std.crypto.ct_eq(expected, got_mac) {
+        fail .CursorTampered
+    }
+    let decoded_bytes = std.enc.base64_decode_vec(b64, std.enc.Base64.UrlNoPad) catch {
+        std.Malformed { .. } => { fail .InvalidCursor }
+    }
+    let decoded = decoded_bytes.to_str() catch {
+        std.Malformed { .. } => { fail .InvalidCursor }
+    }
+    let db: [u8] = decoded
+    let colon = for i in 0..db.len() {
+        if db[i] == ':' {
+            break i
+        }
+    } else {
+        db.len()
+    }
+    if colon == 0 || colon >= db.len() {
+        fail .InvalidCursor
+    }
+    let id_s = pg_slice_str(db, 0, colon)
+    let tie_id = match pg_parse_u64(id_s) {
+        .Some(n) => n
+        .None => { fail .InvalidCursor }
+    }
+    let sort_value = pg_slice_str(db, colon + 1, db.len())
+    CursorToken { sort_value, tie_id }
+}
+
+/// Builds an RFC 8288 `Link` header with optional `next` and `prev` URLs.
+pub fn build_link_header(next_url: str, prev_url: str) -> str {
+    let out = ""
+    if prev_url.len() > 0 {
+        out.push("<${prev_url}>; rel=\"prev\"")
+    }
+    if next_url.len() > 0 {
+        if out.len() > 0 {
+            out.push(", ")
+        }
+        out.push("<${next_url}>; rel=\"next\"")
+    }
+    out
+}

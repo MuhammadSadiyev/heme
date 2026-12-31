@@ -1,0 +1,157 @@
+// Pure Blood deterministic background job queue (`caps: []`, Wasm-ready).
+// Features: priority, delayed execution, exponential backoff, lease/visibility timeout,
+// idempotency key deduplication, and dead-letter queue (DLQ).
+
+/// Errors returned by job enqueue/lease/ack/nack operations.
+@derive(Copy, Eq, Show)
+pub enum QueueError {
+    EmptyPayload
+    DuplicateIdempotencyKey
+    JobNotFound
+}
+
+/// Lifecycle state of a job inside `MemoryQueue`.
+@derive(Copy, Eq, Show)
+pub enum JobStatus {
+    Pending
+    Leased
+    Completed
+    DeadLetter
+}
+
+/// Job record tracked by `MemoryQueue`.
+@derive(Eq, Show)
+pub struct Job {
+    pub id: u64
+    pub queue_name: str
+    pub idempotency_key: str
+    pub payload: str
+    pub priority: i32
+    pub run_at_secs: u64
+    pub lease_until_secs: u64
+    pub attempts: u32
+    pub max_attempts: u32
+    pub status: JobStatus
+    pub last_error: str
+}
+
+/// Deterministic in-memory priority/delayed/DLQ job queue.
+pub struct MemoryQueue {
+    pub jobs: Vec<Job>
+    pub next_id: u64
+    pub base_backoff_secs: u64
+    pub max_backoff_secs: u64
+}
+
+/// Creates a new `MemoryQueue` with exponential backoff bounds.
+pub fn MemoryQueue.new(base_backoff_secs: u64, max_backoff_secs: u64) -> MemoryQueue {
+    MemoryQueue {
+        jobs: Vec.new(),
+        next_id: 1,
+        base_backoff_secs,
+        max_backoff_secs,
+    }
+}
+
+/// Computes capped exponential backoff in seconds for `attempts` (1-indexed).
+pub fn backoff_delay_secs(base_secs: u64, max_secs: u64, attempts: u32) -> u64 {
+    if attempts <= 1 {
+        return if base_secs > max_secs { max_secs } else { base_secs }
+    }
+    let shift = if attempts - 1 > 20 { 20u32 } else { attempts - 1 }
+    let delay = base_secs.saturating_mul(1u64 << shift)
+    if delay > max_secs { max_secs } else { delay }
+}
+
+/// Enqueues a job with optional idempotency key deduplication.
+pub fn MemoryQueue.enqueue(
+    mut q: MemoryQueue,
+    queue_name: str,
+    payload: str,
+    idempotency_key: str,
+    priority: i32,
+    run_at_secs: u64,
+    max_attempts: u32,
+) -> u64 fails { QueueError } {
+    if payload.len() == 0 {
+        fail .EmptyPayload
+    }
+    if idempotency_key.len() > 0 {
+        for i in 0..q.jobs.len() {
+            if q.jobs[i].idempotency_key == idempotency_key {
+                fail .DuplicateIdempotencyKey
+            }
+        }
+    }
+    let id = q.next_id
+    q.next_id += 1
+    q.jobs.push(Job {
+        id,
+        queue_name: queue_name.clone(),
+        idempotency_key: idempotency_key.clone(),
+        payload: payload.clone(),
+        priority,
+        run_at_secs,
+        lease_until_secs: 0,
+        attempts: 0,
+        max_attempts: if max_attempts == 0 { 1 } else { max_attempts },
+        status: .Pending,
+        last_error: "",
+    })
+    id
+}
+
+/// Leases the highest-priority runnable job (reclaiming expired leases automatically).
+pub fn MemoryQueue.lease_next(mut q: MemoryQueue, now_secs: u64, lease_secs: u64) -> Option<u64> {
+    let best_opt: Option<u64> = .None
+    let best_prio: i32 = -2147483647
+    for i in 0..q.jobs.len() {
+        let j = q.jobs[i]
+        let runnable = (j.status is .Pending && j.run_at_secs <= now_secs)
+            || (j.status is .Leased && j.lease_until_secs <= now_secs)
+        if runnable {
+            if best_opt is .None || j.priority > best_prio {
+                best_opt = .Some(i)
+                best_prio = j.priority
+            }
+        }
+    }
+    if best_opt is .Some(idx) {
+        q.jobs[idx].status = .Leased
+        q.jobs[idx].lease_until_secs = now_secs.saturating_add(lease_secs)
+        q.jobs[idx].attempts += 1
+        return .Some(q.jobs[idx].id)
+    }
+    .None
+}
+
+/// Marks a leased job as completed.
+pub fn MemoryQueue.ack(mut q: MemoryQueue, job_id: u64) fails { QueueError } {
+    for i in 0..q.jobs.len() {
+        if q.jobs[i].id == job_id {
+            q.jobs[i].status = .Completed
+            q.jobs[i].lease_until_secs = 0
+            return
+        }
+    }
+    fail .JobNotFound
+}
+
+/// Reports job failure: schedules exponential backoff retry, or moves to `DeadLetter` at `max_attempts`.
+pub fn MemoryQueue.nack(mut q: MemoryQueue, job_id: u64, now_secs: u64, err_msg: str) -> JobStatus fails { QueueError } {
+    for i in 0..q.jobs.len() {
+        if q.jobs[i].id == job_id {
+            q.jobs[i].last_error = err_msg.clone()
+            q.jobs[i].lease_until_secs = 0
+            if q.jobs[i].attempts >= q.jobs[i].max_attempts {
+                q.jobs[i].status = .DeadLetter
+                return .DeadLetter
+            }
+            let delay = backoff_delay_secs(q.base_backoff_secs, q.max_backoff_secs, q.jobs[i].attempts)
+            q.jobs[i].status = .Pending
+            q.jobs[i].run_at_secs = now_secs.saturating_add(delay)
+            return .Pending
+        }
+    }
+    fail .JobNotFound
+}

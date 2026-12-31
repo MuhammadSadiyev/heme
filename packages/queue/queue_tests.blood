@@ -1,0 +1,37 @@
+// Tests for heme/queue: priority ordering, delayed jobs, idempotency, backoff retry, lease expiry, DLQ.
+
+test "Priority ordering, delayed execution, and idempotency dedup" {
+    let q = MemoryQueue.new(10, 300)
+    let id_low = q.enqueue("emails", "low", "k1", 1, 100, 3)?
+    let id_high = q.enqueue("emails", "high", "k2", 10, 100, 3)?
+    let _id_later = q.enqueue("emails", "later", "k3", 99, 500, 3)?
+
+    let dup = false
+    let _ = q.enqueue("emails", "dup", "k1", 1, 100, 3) catch {
+        QueueError.DuplicateIdempotencyKey => {
+            dup = true
+            0u64
+        }
+        QueueError.EmptyPayload | QueueError.JobNotFound => {
+            assert(false)
+            0u64
+        }
+    }
+    assert(dup)
+
+    assert(q.lease_next(100, 30) == .Some(id_high))
+    assert(q.lease_next(100, 30) == .Some(id_low))
+    assert(q.lease_next(100, 30) == .None)
+    q.ack(id_high)?
+}
+
+test "Exponential backoff retry and dead-letter queue transition" {
+    let q = MemoryQueue.new(10, 60)
+    let id = q.enqueue("webhooks", "deliver", "", 5, 100, 2)?
+    assert(q.lease_next(100, 15) == .Some(id))
+    assert(q.nack(id, 105, "timeout")? == .Pending)
+    // Not runnable before backoff expires (105 + 10 = 115)
+    assert(q.lease_next(110, 15) == .None)
+    assert(q.lease_next(115, 15) == .Some(id))
+    assert(q.nack(id, 120, "502")? == .DeadLetter)
+}

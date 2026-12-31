@@ -1,0 +1,11 @@
+Package {
+    name: "example_inventory_xlsx"
+    version: "1.0.0"
+    caps: []
+    test_deps: [
+        Dep { name: "db" },
+        Dep { name: "observability" },
+        Dep { name: "testkit" },
+        Dep { name: "cli" },
+    ]
+}

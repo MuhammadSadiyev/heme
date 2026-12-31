@@ -1,0 +1,48 @@
+// Real integration example 1: Ta'lim / LMS backend workflow.
+// Wires: router + session/RBAC + paginate + db + admin.
+
+test "LMS end-to-end flow: routing, RBAC, session rotation, pagination, SQL, and admin" {
+    // 1. Router
+    let r = Router.new(.Strip)
+    r.add_grouped("/api/v1", "GET", "/courses/:slug:slug", 10, "course.show")?
+    match r.dispatch("GET", "/api/v1/courses/blood-101/") {
+        .Found { handler_id, .. } => assert(handler_id == 10)
+        _ => assert(false)
+    }
+
+    // 2. Session + fixation rotation + RBAC
+    let store = MemSessionStore.new(300, 3600)
+    store.create("sess_lms_0123456789", "teacher_1", "csrf_0123456789abcdef", 1000)?
+    store.rotate("sess_lms_0123456789", "sess_lms_9876543210", "csrf_new_0123456789", 1005)?
+    assert(store.touch("sess_lms_9876543210", 1010)? == "teacher_1")
+
+    let rbac = RbacPolicy.new()
+    rbac.grant("teacher", "courses:*")
+    assert(rbac.is_allowed(["teacher"], "courses:create"))
+    assert(!rbac.is_allowed(["student"], "courses:create"))
+
+    // 3. Parameterized SQL + pagination + RFC 8288 Link
+    let page = OffsetPage.compute(2, 10, 50, 35)?
+    let q = SelectBuilder.from("courses")
+    q.select("id")
+    q.select("title")
+    q.where_eq("status", .Text { value: "published" })
+    q.limit_opt = .Some(page.per_page)
+    q.offset_opt = .Some(page.offset)
+    let compiled = q.compile(.Postgres)?
+    assert(compiled.params.len() == 3)
+    let link = build_link_header("/api/v1/courses?page=3", "/api/v1/courses?page=1")
+    assert(link.len() > 20)
+
+    // 4. Admin panel with mass-assignment defense
+    let adm = ModelAdmin.new("courses", "Courses", 20)
+    adm.add_field("id", "ID", FieldFlags { in_list: true, editable: false, searchable: false })
+    adm.add_field("title", "Title", FieldFlags { in_list: true, editable: true, searchable: true })
+    adm.assert_editable(["title"])?
+    let row: Vec<str> = Vec.new()
+    row.push("1")
+    row.push("Blood 101")
+    let rows: Vec<Vec<str>> = Vec.new()
+    rows.push(row)
+    assert(adm.render_list_html(rows).len() > 40)
+}

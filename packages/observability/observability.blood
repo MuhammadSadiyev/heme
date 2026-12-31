@@ -1,0 +1,166 @@
+// Pure Blood observability primitives: PII/secret-redacting structured JSON request logs,
+// fixed latency histogram buckets, and `/healthz` + `/readyz` builders (`caps: []`, Wasm-ready).
+
+/// Structured HTTP request log record.
+@derive(Eq, Show)
+pub struct AccessLog {
+    pub timestamp: u64
+    pub request_id: str
+    pub method: str
+    pub path: str
+    pub status: u16
+    pub duration_us: u64
+    pub client_ip: str
+}
+
+/// Dependency readiness check outcome for `/readyz`.
+@derive(Eq, Show)
+pub struct HealthCheck {
+    pub name: str
+    pub healthy: bool
+    pub detail: str
+}
+
+/// Fixed microsecond latency histogram (`<=1ms`, `<=5ms`, `<=25ms`, `<=100ms`, `<=500ms`, `>500ms`).
+@derive(Copy, Eq, Show)
+pub struct LatencyHistogram {
+    pub le_1ms: u64
+    pub le_5ms: u64
+    pub le_25ms: u64
+    pub le_100ms: u64
+    pub le_500ms: u64
+    pub gt_500ms: u64
+    pub total: u64
+}
+
+/// Returns true if a header/field name contains sensitive credentials or secrets.
+pub fn is_sensitive_key(name: str) -> bool {
+    let raw: [u8] = name
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let low = out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+    low == "authorization"
+        || low == "proxy-authorization"
+        || low == "cookie"
+        || low == "set-cookie"
+        || low == "x-api-key"
+        || low == "password"
+        || low == "secret"
+        || low == "token"
+        || low == "access_token"
+        || low == "refresh_token"
+}
+
+/// Redacts sensitive field values as `[REDACTED]`, leaving non-sensitive values untouched.
+pub fn redact_field(name: str, value: str) -> str {
+    if is_sensitive_key(name) {
+        return "[REDACTED]"
+    }
+    value.clone()
+}
+
+fn obs_esc(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b == '"' {
+            out.push_byte('\\')
+            out.push_byte('"')
+        } else if b == '\\' {
+            out.push_byte('\\')
+            out.push_byte('\\')
+        } else if b == '\n' {
+            out.push_byte('\\')
+            out.push_byte('n')
+        } else if b == '\r' {
+            out.push_byte('\\')
+            out.push_byte('r')
+        } else if b >= 0x20 {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+/// Serializes an `AccessLog` entry as a single structured JSON log line.
+pub fn AccessLog.to_json(l: AccessLog) -> str {
+    let rid = obs_esc(l.request_id)
+    let m = obs_esc(l.method)
+    let p = obs_esc(l.path)
+    let ip = obs_esc(l.client_ip)
+    "{\"ts\":${l.timestamp},\"request_id\":\"${rid}\",\"method\":\"${m}\",\"path\":\"${p}\",\"status\":${l.status},\"duration_us\":${l.duration_us},\"client_ip\":\"${ip}\"}"
+}
+
+/// Creates a zeroed `LatencyHistogram`.
+pub fn LatencyHistogram.new() -> LatencyHistogram {
+    LatencyHistogram {
+        le_1ms: 0,
+        le_5ms: 0,
+        le_25ms: 0,
+        le_100ms: 0,
+        le_500ms: 0,
+        gt_500ms: 0,
+        total: 0,
+    }
+}
+
+/// Records a request duration in microseconds.
+pub fn LatencyHistogram.observe(mut h: LatencyHistogram, duration_us: u64) {
+    h.total += 1
+    if duration_us <= 1000 {
+        h.le_1ms += 1
+    } else if duration_us <= 5000 {
+        h.le_5ms += 1
+    } else if duration_us <= 25000 {
+        h.le_25ms += 1
+    } else if duration_us <= 100000 {
+        h.le_100ms += 1
+    } else if duration_us <= 500000 {
+        h.le_500ms += 1
+    } else {
+        h.gt_500ms += 1
+    }
+}
+
+/// Builds a `/readyz` HTTP status (`200` or `503`) and JSON body from dependency checks.
+pub fn readiness_report(checks: [HealthCheck]) -> (u16, str) {
+    let all_ok = true
+    let out = "{\"status\":\""
+    for i in 0..checks.len() {
+        if !checks[i].healthy {
+            all_ok = false
+            break
+        }
+    }
+    if all_ok {
+        out.push("ok\",\"checks\":[")
+    } else {
+        out.push("degraded\",\"checks\":[")
+    }
+    for i in 0..checks.len() {
+        if i > 0 { out.push(",") }
+        let n = obs_esc(checks[i].name)
+        let d = obs_esc(checks[i].detail)
+        let hs = if checks[i].healthy { "true" } else { "false" }
+        out.push("{\"name\":\"${n}\",\"healthy\":${hs},\"detail\":\"${d}\"}")
+    }
+    out.push("]}")
+    let code: u16 = if all_ok { 200 } else { 503 }
+    (code, out)
+}

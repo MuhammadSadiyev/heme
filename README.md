@@ -1,32 +1,63 @@
-# `heme` — 100% Pure Blood Library Ecosystem
+# `heme` — 100% Pure Blood Modular Full-Stack Web & API Framework
 
-> Foundational, zero-FFI, zero-capability (`caps: []`), Wasm-ready libraries filling the real gaps in **Blood `v0.0.29`**.
-> *Built strictly without duplicating packages already in Blood `std` or its first-party `.Blood` catalog.*
+Zero C/C++/Rust FFI shortcuts · `caps: []` Wasm-ready core · built on **`blood 0.0.29`** (native LLVM 23).
 
-## Packages
+- **`blood check`:** `ok: check` (all 34 workspace members: 30 packages + 4 real integration examples)
+- **`blood test`:** `142/142 passed` (`0 failed`, `0 skipped`, `0 refused`)
+- **`wasm32-unknown-unknown --release`:** **30/30 packages compiled cleanly!**
 
-| Faza | Package | Analog | Highlights | Native Tests | Wasm (`--release`) |
-| :---: | :--- | :--- | :--- | :---: | :---: |
-| 1 | [`packages/hash`](packages/hash/README.md) | `xxhash`, `murmur3`, `crc64` | `xxh3_64`/`128` (**18.3 / 20.7 GiB/s** via `std.simd.u64x4.load`), streaming `Xxh3_64`/`Xxh3_128`, `murmur3_32`/`128` (`4.47 GiB/s`), `adler32`, table-driven `crc64_ecma`/`crc64_xz` | 14/14 | 8,315 B (8.1 KiB) |
-| 2 | [`packages/id`](packages/id/README.md) | `uuid`, `ulid`, `ksuid`, `nanoid` | RFC 9562 `Uuid` (v4/v5/v7), `Ulid` + monotonic `UlidGen`, Segment `Ksuid`, ASCII-validated `NanoId` (`uuid_parse` **52.6 ns**, faster than `rustc -O`) | 9/9 | 33,874 B (33.1 KiB) |
-| 3 | [`packages/glob`](packages/glob/README.md) | `globset` | ReDoS-safe zero-alloc stack DP (`<64` tokens), `**`, nested `{a,{b,c}}`, char classes, `GlobSet` gitignore negation (`*.blood` **715.8 ns**) | 8/8 | 18,407 B (18.0 KiB) |
-| 4 | [`packages/validate`](packages/validate/README.md) | `zod`, `validator` | All-error `Report` (`to_json`), nested paths, UTF-8 `char_len`, email/URL/IPv4/IPv6/Luhn/UUID/E.164/ISO-date (**8.7–41.8 ns**) | 7/7 | 40,275 B (39.3 KiB) |
-| 5 | [`packages/template`](packages/template/README.md) | `minijinja`, `tera` | HTML auto-escape + `\|safe`, quote-aware pipe/comma/op splitter, dotted paths, chained filters, `if`/`elif`/`for`/`loop.*` (**216.5 ns** greeting) | 7/7 | 145,121 B (141.7 KiB) |
-| 6 | [`packages/oauth`](packages/oauth/README.md) | `oauth2`, `openidconnect` | RFC 7636 PKCE (`S256` **169.6 ns**), constant-time CSRF check, RFC 6749/8628 form bodies, `Option<u64>` expiry, OIDC discovery | 6/6 | 19,410 B (19.0 KiB) |
-| 7 | [`packages/storage`](packages/storage/README.md) | `object_store` | Unified `ObjectStore` trait, traversal-safe `ObjectKey`, S3/R2/MinIO/GCS/Azure URL builders, sorted `MemStore` (BLAKE3 ETag), `LocalStore` (`std.sys.MemFs` tested) | 6/6 | 101,816 B (99.4 KiB)* |
-| 8 | [`packages/xlsx`](packages/xlsx/README.md) | `calamine`, `rust_xlsxwriter` | A1 addressing (**7.06 ns**), Lotus 1900 serial dates, `Workbook`/`Sheet`/`CellValue`, full OOXML XML + `.rels`, real DEFLATE `.xlsx` ZIP round-trip via Blood `zip` (`test_deps`) | 6/6 | 29,287 B (28.6 KiB) |
-| 9 | [`packages/i18n`](packages/i18n/README.md) | `fluent`, `icu` | BCP 47 `Locale`, RFC 4647 `negotiate`, CLDR plurals (**7.21 ns**), `i64.MIN`-safe exact minor-unit currency formatting (**71.15 ns**), fallback `Catalog` | 5/5 | 52,992 B (51.8 KiB) |
+> **Blood `v0.0.29` catalog boundary (honest note):** `blood pkg show http` confirms Blood already ships a first-party `http` package (`1,800` signatures, `caps: [Clock, Fs, Net, Process, Random, Scheduler]`) with live HTTP/1.1+HTTP/2 sockets, routing, OpenAPI, SSE, and WebSockets. **`heme`** intentionally provides the **100% `caps: []`, zero-OS-dependency, Wasm-ready** core libraries and security/workflow layers that plug into Blood's runtime packages when live I/O is needed.
 
-*\*`storage.wasm` covers the pure `MemStore` core (pre-`LocalStore`).*
+## Packages (30 total)
 
-## Verification (`blood 0.0.29`, Windows x86-64, LLVM 23)
+### `v0.1.0` — Foundation (9 packages)
+- `hash` (`8.1 KiB` wasm) — `xxh3_64`/`128` (20.74 GiB/s), `murmur3_32`/`128`, `adler32`, table-driven `crc64`
+- `id` (`33.1 KiB` wasm) — RFC 9562 `Uuid`, `Ulid` + `UlidGen`, `Ksuid`, `NanoId`
+- `glob` (`18.0 KiB` wasm) — ReDoS-safe zero-alloc stack DP, nested braces, `GlobSet`
+- `validate` (`39.3 KiB` wasm) — All-error `Report` (`to_json`), UTF-8 `char_len`, 20+ validators
+- `template` (`141.7 KiB` wasm) — HTML auto-escape, quote-aware splitter, `if`/`elif`/`for`/`loop.*`
+- `oauth` (`19.0 KiB` wasm) — RFC 7636 PKCE, CSRF verify, RFC 6749/8628, OIDC Discovery
+- `storage` (`99.4 KiB` wasm) — `ObjectStore`, S3/R2/MinIO/GCS/Azure URLs, sorted `MemStore`, `LocalStore`
+- `xlsx` (`28.6 KiB` wasm) — A1, Lotus 1900 dates, OOXML + `.rels`, real DEFLATE `.xlsx` ZIP round-trip
+- `i18n` (`51.8 KiB` wasm) — BCP 47, CLDR plurals, `i64.MIN`-safe currency, fallback `Catalog`
 
-```powershell
-blood check
-blood test
-```
+### `v0.2.0` — Security & Trust Core (4 packages · `0 lint` · `rustc -O` baselines)
+- `totp` (`35,863 B` wasm) — RFC 4226/6238 HOTP/TOTP, `otpauth://` URI, replay guard, recovery codes (`std.crypto.ct_eq`)
+- `password` (`38,474 B` wasm) — NIST SP 800-63B policy, 120 common/leet checks, unbiased rejection sampling, `WORDLIST_256`, HIBP k-anonymity
+- `kdf` (`148,439 B` wasm) — Strict PHC string format wrapper over `std.crypto.{argon2id, scrypt, pbkdf2}` + `owasp_19m` (**`17.8 ms/iter`**)
+- `webhook` (`22,715 B` wasm) — Generic, GitHub, Stripe multi-`v1`, Slack, Shopify HMAC-SHA256 + `NonceWindow`
 
-## Upstream Issues Filed on `anomalyco/blood`
+### `v0.3.0` — Transport-Agnostic HTTP Core (4 packages · `0 lint` · `rustc -O` baselines)
+- `http_core` (`37,016 B` wasm) — RFC 9110/6265/3986/7578 headers, cookies, query, multipart, ETag `304`, Range `206`
+- `router` (`29,119 B` wasm) — Segment-trie router, typed params (`:id:u64`, `:slug:slug`), conflicts, `405` + `Allow`, reverse `url_for`
+- `middleware` (`24,968 B` wasm) — Security headers, strict CORS, CSRF, `TokenBucket` (**`1.24 ns`**), limits, RFC 9457 JSON
+- `adapter_http` (`21,295 B` wasm) — HTTP/1.1 wire parser/encoder (**`329 ns`** / **`159 ns`**), smuggling defense, trusted-proxy `X-Forwarded-For`
 
-- [`#13996`](https://github.com/anomalyco/blood/issues/13996) — `feat(std.simd): add wrapping_mul and mul_epu32 (widening 32x32->64) on u64x2/u64x4`
-- [`#13999`](https://github.com/anomalyco/blood/issues/13999) — `lint[needless_clone]: false positive on str.clone() required to avoid view_escapes`
+### `v0.4.0` — API Contract, Auth State & TestKit (5 packages · `0 lint`)
+- `session` (`7,593 B` wasm) — TTL/rotation/flash `MemSessionStore`, signed cookies, wildcard RBAC & ownership
+- `di_schema` (`2,238 B` wasm) — Explicit DI registry & DFS circular-dependency detector
+- `openapi` (`43,590 B` wasm) — OpenAPI 3.1.0 + JSON Schema Draft 2020-12 generator (`std.json.decode` verified)
+- `config_ext` (`2,247 B` wasm) — Fail-fast prod config validator & secret redaction
+- `testkit` (`2,268 B` wasm) — Socketless in-process `TestClient`, cookie jar, JSON assertions
+
+### `v0.5.0` — Data, Jobs & Workflows (4 packages · `0 lint`)
+- `paginate` (`13,369 B` wasm) — Offset, keyset, HMAC-signed opaque cursors, RFC 8288 `Link` headers
+- `db` (`2,455 B` wasm) — 100% parameterized SQL query builder (`Sqlite`/`Postgres`) & SHA-256 migration drift planner
+- `queue` (`2,211 B` wasm) — Priority/delayed jobs, exponential backoff, lease expiry, idempotency dedup, DLQ
+- `fsm` (`2,454 B` wasm) — Workflow state machine, guards, audit log, Mermaid `stateDiagram-v2` export
+
+### `v0.6.0` & `v0.7.0` — Ops, Admin, SSE/WebSocket & CLI (4 packages · `0 lint`)
+- `observability` (`211 B` wasm) — Secret-redacting JSON access logs, latency histogram buckets, `/readyz`
+- `admin` (`2,306 B` wasm) — Explicit `ModelAdmin` descriptor, mass-assignment allowlist, XSS-safe table HTML
+- `sse_ws` (`34,448 B` wasm) — WHATWG SSE (`text/event-stream`) + **RFC 6455 WebSocket handshake & framing** (official §1.3 & §5.7 vectors verified)
+- `cli` (`14,920 B` wasm) — CLI arg parser & `heme new` API/Full-Stack project scaffold generator
+
+## Security & CI
+- Security checklist: [SECURITY.md](SECURITY.md)
+- GitHub Actions workflow: [.github/workflows/ci.yml](.github/workflows/ci.yml)
+- Architecture recipe outlines (`examples/`): [examples/README.md](examples/README.md)
+
+## Honest Future Integration Work (`OCHIQ / WIP` beyond pure `caps: []` core)
+- Live socket/driver integration examples bridging `heme` into Blood's first-party `http`, `bsqlite`, and `pg` packages (requires OS caps beyond `caps: []`).
+- Full multi-file runnable apps in `examples/` (currently architecture recipe outlines).
+- Per-package `rustc -O` comparison benchmarks for the `v0.4.0–v0.7.0` packages (completed for `v0.1.0–v0.3.0`).

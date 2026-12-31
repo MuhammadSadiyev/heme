@@ -1,0 +1,554 @@
+// Pure Blood PHC string format wrapper over Blood's native `std.crypto` KDFs:
+// - Argon2id (`$argon2id$v=19$m=...,t=...,p=...$<salt>$<hash>`) — RFC 9106
+// - scrypt   (`$scrypt$ln=...,r=...,p=...$<salt>$<hash>`)       — RFC 7914
+// - PBKDF2   (`$pbkdf2-sha256$i=...$<salt>$<hash>`, `-sha512`)  — RFC 8018
+// Zero FFI, zero custom crypto math, `caps: []`, Wasm-ready.
+
+/// Errors returned by PHC parsing, parameter validation, or KDF execution.
+@derive(Copy, Eq, Show)
+pub enum KdfError {
+    InvalidPhc
+    UnsupportedAlgorithm
+    InvalidParams
+    InvalidSalt
+    CryptoFailure
+}
+
+/// Supported password hashing algorithms in PHC format.
+@derive(Copy, Eq, Show)
+pub enum KdfAlgo {
+    Argon2id
+    Scrypt
+    Pbkdf2Sha256
+    Pbkdf2Sha512
+}
+
+/// Configuration for Argon2id hashing (RFC 9106 / OWASP Password Storage Cheat Sheet).
+@derive(Copy, Eq, Show)
+pub struct Argon2idConfig {
+    pub mem_kib: u32
+    pub iterations: u32
+    pub parallelism: u32
+    pub out_len: u64
+}
+
+/// Configuration for PBKDF2-HMAC-SHA256 / SHA512 hashing.
+@derive(Copy, Eq, Show)
+pub struct Pbkdf2Config {
+    pub iterations: u32
+    pub out_len: u64
+}
+
+/// Parsed PHC string representation.
+@derive(Eq, Show)
+pub struct PhcHash {
+    pub algo: KdfAlgo
+    pub version: u32
+    pub mem_kib: u32
+    pub iterations: u32
+    pub parallelism: u32
+    pub log_n: u8
+    pub block_size_r: u32
+    pub salt: Vec<u8>
+    pub hash: Vec<u8>
+}
+
+/// OWASP recommended minimum Argon2id preset (19 MiB, t=2, p=1, 32-byte tag).
+pub fn Argon2idConfig.owasp_19m() -> Argon2idConfig {
+    Argon2idConfig {
+        mem_kib: 19456,
+        iterations: 2,
+        parallelism: 1,
+        out_len: 32,
+    }
+}
+
+/// OWASP alternative Argon2id preset (46 MiB, t=1, p=1, 32-byte tag).
+pub fn Argon2idConfig.owasp_46m() -> Argon2idConfig {
+    Argon2idConfig {
+        mem_kib: 47104,
+        iterations: 1,
+        parallelism: 1,
+        out_len: 32,
+    }
+}
+
+/// Low-cost Argon2id preset intended **only for unit tests and CI speed** (NOT production!).
+pub fn Argon2idConfig.insecure_test_only() -> Argon2idConfig {
+    Argon2idConfig {
+        mem_kib: 64,
+        iterations: 1,
+        parallelism: 1,
+        out_len: 32,
+    }
+}
+
+/// OWASP recommended PBKDF2-HMAC-SHA256 preset (600,000 iterations, 32-byte tag).
+pub fn Pbkdf2Config.owasp_sha256() -> Pbkdf2Config {
+    Pbkdf2Config {
+        iterations: 600000,
+        out_len: 32,
+    }
+}
+
+/// OWASP recommended PBKDF2-HMAC-SHA512 preset (210,000 iterations, 32-byte tag).
+pub fn Pbkdf2Config.owasp_sha512() -> Pbkdf2Config {
+    Pbkdf2Config {
+        iterations: 210000,
+        out_len: 32,
+    }
+}
+
+fn kdf_slice_str(raw: [u8], start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(raw[i])
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+fn kdf_parse_u64(raw: [u8], start: u64, end: u64) -> Option<u64> {
+    if end <= start {
+        return .None
+    }
+    let val: u64 = 0
+    for i in start..end {
+        let b = raw[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        val = val * 10 + d
+    }
+    .Some(val)
+}
+
+fn kdf_parse_u32(s: str) -> Option<u32> {
+    let raw: [u8] = s
+    match kdf_parse_u64(raw, 0, raw.len()) {
+        .Some(v) => {
+            if v > std.u32.MAX.to_u64() {
+                .None
+            } else {
+                .Some(v.to_u32())
+            }
+        }
+        .None => .None
+    }
+}
+
+// PHC string format specifies standard Base64 alphabet WITHOUT `=` padding.
+fn phc_b64_encode(data: [u8]) -> str {
+    std.enc.base64_str(data, std.enc.Base64.StandardNoPad)
+}
+
+fn phc_b64_decode(s: str) -> Vec<u8> fails { KdfError } {
+    let raw: [u8] = s
+    if raw.len() == 0 {
+        fail .InvalidPhc
+    }
+    std.enc.base64_decode_vec(raw, std.enc.Base64.StandardNoPad) catch {
+        std.Malformed { .. } => { fail .InvalidPhc }
+    }
+}
+
+fn split_phc_fields(phc: str) -> Vec<str> fails { KdfError } {
+    let raw: [u8] = phc
+    if raw.len() < 4 || raw[0] != '$' {
+        fail .InvalidPhc
+    }
+    let parts: Vec<str> = Vec.new()
+    let start: u64 = 1
+    for i in 1..raw.len() {
+        if raw[i] == '$' {
+            parts.push(kdf_slice_str(raw, start, i))
+            start = i + 1
+        }
+    }
+    parts.push(kdf_slice_str(raw, start, raw.len()))
+    parts
+}
+
+fn parse_kv_list(s: str) -> Vec<str> fails { KdfError } {
+    let raw: [u8] = s
+    if raw.len() == 0 {
+        fail .InvalidPhc
+    }
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0
+    for i in 0..raw.len() {
+        if raw[i] == ',' {
+            if i == start {
+                fail .InvalidPhc
+            }
+            out.push(kdf_slice_str(raw, start, i))
+            start = i + 1
+        }
+    }
+    if start == raw.len() {
+        fail .InvalidPhc
+    }
+    out.push(kdf_slice_str(raw, start, raw.len()))
+    out
+}
+
+fn split_kv(item: str) -> (str, str) fails { KdfError } {
+    let raw: [u8] = item
+    for i in 0..raw.len() {
+        if raw[i] == '=' {
+            if i == 0 || i + 1 >= raw.len() {
+                fail .InvalidPhc
+            }
+            return (kdf_slice_str(raw, 0, i), kdf_slice_str(raw, i + 1, raw.len()))
+        }
+    }
+    fail .InvalidPhc
+}
+
+/// Parses a PHC-formatted password hash string (`$argon2id$...`, `$scrypt$...`, `$pbkdf2-sha256$...`, `$pbkdf2-sha512$...`).
+pub fn PhcHash.parse(phc: str) -> PhcHash fails { KdfError } {
+    let fields = split_phc_fields(phc)?
+    if fields.len() < 4 {
+        fail .InvalidPhc
+    }
+    let algo_name = fields[0]
+    if algo_name == "argon2id" {
+        if fields.len() != 5 {
+            fail .InvalidPhc
+        }
+        let (vk, vv) = split_kv(fields[1])?
+        if vk != "v" {
+            fail .InvalidPhc
+        }
+        let version = match kdf_parse_u32(vv) {
+            .Some(n) => n
+            .None => { fail .InvalidPhc }
+        }
+        if version != 19 {
+            fail .UnsupportedAlgorithm
+        }
+        let kvs = parse_kv_list(fields[2])?
+        let mem_kib: u32 = 0
+        let iters: u32 = 0
+        let par: u32 = 0
+        for i in 0..kvs.len() {
+            let (k, v) = split_kv(kvs[i])?
+            let num = match kdf_parse_u32(v) {
+                .Some(n) => n
+                .None => { fail .InvalidParams }
+            }
+            if k == "m" {
+                if mem_kib != 0 {
+                    fail .InvalidPhc
+                }
+                mem_kib = num
+            } else if k == "t" {
+                if iters != 0 {
+                    fail .InvalidPhc
+                }
+                iters = num
+            } else if k == "p" {
+                if par != 0 {
+                    fail .InvalidPhc
+                }
+                par = num
+            } else {
+                fail .InvalidPhc
+            }
+        }
+        if mem_kib == 0 || iters == 0 || par == 0 {
+            fail .InvalidParams
+        }
+        let salt = phc_b64_decode(fields[3])?
+        let hash = phc_b64_decode(fields[4])?
+        if salt.len() < 8 {
+            fail .InvalidSalt
+        }
+        return PhcHash {
+            algo: .Argon2id,
+            version,
+            mem_kib,
+            iterations: iters,
+            parallelism: par,
+            log_n: 0,
+            block_size_r: 0,
+            salt,
+            hash,
+        }
+    }
+    if algo_name == "scrypt" {
+        if fields.len() != 4 {
+            fail .InvalidPhc
+        }
+        let kvs = parse_kv_list(fields[1])?
+        let ln: u8 = 0
+        let r: u32 = 0
+        let p: u32 = 0
+        for i in 0..kvs.len() {
+            let (k, v) = split_kv(kvs[i])?
+            let num = match kdf_parse_u32(v) {
+                .Some(n) => n
+                .None => { fail .InvalidParams }
+            }
+            if k == "ln" {
+                if ln != 0 {
+                    fail .InvalidPhc
+                }
+                if num == 0 || num > 63 {
+                    fail .InvalidParams
+                }
+                ln = num.to_u8()
+            } else if k == "r" {
+                if r != 0 {
+                    fail .InvalidPhc
+                }
+                r = num
+            } else if k == "p" {
+                if p != 0 {
+                    fail .InvalidPhc
+                }
+                p = num
+            } else {
+                fail .InvalidPhc
+            }
+        }
+        if ln == 0 || r == 0 || p == 0 {
+            fail .InvalidParams
+        }
+        let salt = phc_b64_decode(fields[2])?
+        let hash = phc_b64_decode(fields[3])?
+        if salt.len() < 8 {
+            fail .InvalidSalt
+        }
+        return PhcHash {
+            algo: .Scrypt,
+            version: 0,
+            mem_kib: 0,
+            iterations: 0,
+            parallelism: p,
+            log_n: ln,
+            block_size_r: r,
+            salt,
+            hash,
+        }
+    }
+    if algo_name == "pbkdf2-sha256" || algo_name == "pbkdf2-sha512" {
+        if fields.len() != 4 {
+            fail .InvalidPhc
+        }
+        let (ik, iv) = split_kv(fields[1])?
+        if ik != "i" {
+            fail .InvalidPhc
+        }
+        let iters = match kdf_parse_u32(iv) {
+            .Some(n) => n
+            .None => { fail .InvalidParams }
+        }
+        if iters == 0 {
+            fail .InvalidParams
+        }
+        let salt = phc_b64_decode(fields[2])?
+        let hash = phc_b64_decode(fields[3])?
+        if salt.len() < 8 {
+            fail .InvalidSalt
+        }
+        let algo = if algo_name == "pbkdf2-sha256" {
+            KdfAlgo.Pbkdf2Sha256
+        } else {
+            KdfAlgo.Pbkdf2Sha512
+        }
+        return PhcHash {
+            algo,
+            version: 0,
+            mem_kib: 0,
+            iterations: iters,
+            parallelism: 0,
+            log_n: 0,
+            block_size_r: 0,
+            salt,
+            hash,
+        }
+    }
+    fail .UnsupportedAlgorithm
+}
+
+/// Formats a `PhcHash` into its canonical unpadded PHC string representation.
+pub fn PhcHash.format(p: PhcHash) -> str fails { KdfError } {
+    if p.salt.len() < 8 {
+        fail .InvalidSalt
+    }
+    if p.hash.len() == 0 {
+        fail .InvalidPhc
+    }
+    let salt_b64 = phc_b64_encode(p.salt)
+    let hash_b64 = phc_b64_encode(p.hash)
+    match p.algo {
+        .Argon2id => "$$argon2id$$v=${p.version}$$m=${p.mem_kib},t=${p.iterations},p=${p.parallelism}$$${salt_b64}$$${hash_b64}"
+        .Scrypt => "$$scrypt$$ln=${p.log_n},r=${p.block_size_r},p=${p.parallelism}$$${salt_b64}$$${hash_b64}"
+        .Pbkdf2Sha256 => "$$pbkdf2-sha256$$i=${p.iterations}$$${salt_b64}$$${hash_b64}"
+        .Pbkdf2Sha512 => "$$pbkdf2-sha512$$i=${p.iterations}$$${salt_b64}$$${hash_b64}"
+    }
+}
+
+/// Hashes a password with Blood's `std.crypto.argon2id` and returns a PHC string.
+pub fn hash_argon2id(password: str, salt: [u8], cfg: Argon2idConfig) -> str fails { KdfError } {
+    if salt.len() < 8 {
+        fail .InvalidSalt
+    }
+    if cfg.mem_kib == 0 || cfg.iterations == 0 || cfg.parallelism == 0 || cfg.out_len < 16 {
+        fail .InvalidParams
+    }
+    let pw_bytes: [u8] = password
+    let tag = std.crypto.argon2id(pw_bytes, salt, cfg.mem_kib, cfg.iterations, cfg.parallelism, cfg.out_len) catch {
+        _ => { fail .CryptoFailure }
+    }
+    let phc = PhcHash {
+        algo: .Argon2id,
+        version: 19,
+        mem_kib: cfg.mem_kib,
+        iterations: cfg.iterations,
+        parallelism: cfg.parallelism,
+        log_n: 0,
+        block_size_r: 0,
+        salt: salt.to_vec(),
+        hash: tag,
+    }
+    PhcHash.format(phc)?
+}
+
+/// Hashes a password with Blood's `std.crypto.scrypt` and returns a PHC string.
+pub fn hash_scrypt(password: str, salt: [u8], log_n: u8, r: u32, p: u32, out_len: u64) -> str fails { KdfError } {
+    if salt.len() < 8 {
+        fail .InvalidSalt
+    }
+    if out_len < 16 {
+        fail .InvalidParams
+    }
+    let params = std.crypto.ScryptParams.new(log_n, r, p) catch {
+        _ => { fail .InvalidParams }
+    }
+    let pw_bytes: [u8] = password
+    let tag = std.crypto.scrypt(pw_bytes, salt, params, out_len) catch {
+        _ => { fail .CryptoFailure }
+    }
+    let phc = PhcHash {
+        algo: .Scrypt,
+        version: 0,
+        mem_kib: 0,
+        iterations: 0,
+        parallelism: p,
+        log_n,
+        block_size_r: r,
+        salt: salt.to_vec(),
+        hash: tag,
+    }
+    PhcHash.format(phc)?
+}
+
+/// Hashes a password with Blood's `std.crypto.pbkdf2_hmac_sha256` and returns a PHC string.
+pub fn hash_pbkdf2_sha256(password: str, salt: [u8], cfg: Pbkdf2Config) -> str fails { KdfError } {
+    if salt.len() < 8 {
+        fail .InvalidSalt
+    }
+    if cfg.iterations == 0 || cfg.out_len < 16 {
+        fail .InvalidParams
+    }
+    let pw_bytes: [u8] = password
+    let tag = std.crypto.pbkdf2_hmac_sha256(pw_bytes, salt, cfg.iterations, cfg.out_len) catch {
+        _ => { fail .CryptoFailure }
+    }
+    let phc = PhcHash {
+        algo: .Pbkdf2Sha256,
+        version: 0,
+        mem_kib: 0,
+        iterations: cfg.iterations,
+        parallelism: 0,
+        log_n: 0,
+        block_size_r: 0,
+        salt: salt.to_vec(),
+        hash: tag,
+    }
+    PhcHash.format(phc)?
+}
+
+/// Hashes a password with Blood's `std.crypto.pbkdf2_hmac_sha512` and returns a PHC string.
+pub fn hash_pbkdf2_sha512(password: str, salt: [u8], cfg: Pbkdf2Config) -> str fails { KdfError } {
+    if salt.len() < 8 {
+        fail .InvalidSalt
+    }
+    if cfg.iterations == 0 || cfg.out_len < 16 {
+        fail .InvalidParams
+    }
+    let pw_bytes: [u8] = password
+    let tag = std.crypto.pbkdf2_hmac_sha512(pw_bytes, salt, cfg.iterations, cfg.out_len) catch {
+        _ => { fail .CryptoFailure }
+    }
+    let phc = PhcHash {
+        algo: .Pbkdf2Sha512,
+        version: 0,
+        mem_kib: 0,
+        iterations: cfg.iterations,
+        parallelism: 0,
+        log_n: 0,
+        block_size_r: 0,
+        salt: salt.to_vec(),
+        hash: tag,
+    }
+    PhcHash.format(phc)?
+}
+
+/// Verifies a plaintext password against any supported PHC string using `std.crypto.ct_eq`.
+pub fn verify_phc(password: str, encoded_phc: str) -> bool fails { KdfError } {
+    let parsed = PhcHash.parse(encoded_phc)?
+    let pw_bytes: [u8] = password
+    let derived: Vec<u8> = match parsed.algo {
+        .Argon2id => {
+            std.crypto.argon2id(pw_bytes, parsed.salt, parsed.mem_kib, parsed.iterations, parsed.parallelism, parsed.hash.len()) catch {
+                _ => { fail .CryptoFailure }
+            }
+        }
+        .Scrypt => {
+            let params = std.crypto.ScryptParams.new(parsed.log_n, parsed.block_size_r, parsed.parallelism) catch {
+                _ => { fail .InvalidParams }
+            }
+            std.crypto.scrypt(pw_bytes, parsed.salt, params, parsed.hash.len()) catch {
+                _ => { fail .CryptoFailure }
+            }
+        }
+        .Pbkdf2Sha256 => {
+            std.crypto.pbkdf2_hmac_sha256(pw_bytes, parsed.salt, parsed.iterations, parsed.hash.len()) catch {
+                _ => { fail .CryptoFailure }
+            }
+        }
+        .Pbkdf2Sha512 => {
+            std.crypto.pbkdf2_hmac_sha512(pw_bytes, parsed.salt, parsed.iterations, parsed.hash.len()) catch {
+                _ => { fail .CryptoFailure }
+            }
+        }
+    }
+    std.crypto.ct_eq(derived, parsed.hash)
+}
+
+/// Returns `true` if `encoded_phc` should be transparently upgraded to `target` Argon2id config
+/// (e.g. legacy algorithm, lower memory/iterations/parallelism, or shorter tag).
+pub fn needs_rehash_argon2id(encoded_phc: str, target: Argon2idConfig) -> bool fails { KdfError } {
+    let parsed = PhcHash.parse(encoded_phc)?
+    match parsed.algo {
+        .Argon2id => {
+            parsed.version != 19
+                || parsed.mem_kib < target.mem_kib
+                || parsed.iterations < target.iterations
+                || parsed.parallelism < target.parallelism
+                || parsed.hash.len() < target.out_len
+        }
+        .Scrypt | .Pbkdf2Sha256 | .Pbkdf2Sha512 => true
+    }
+}

@@ -1,0 +1,13 @@
+Package {
+    name: "example_saas_api"
+    version: "1.0.0"
+    caps: []
+    test_deps: [
+        Dep { name: "config_ext" },
+        Dep { name: "kdf" },
+        Dep { name: "totp" },
+        Dep { name: "webhook" },
+        Dep { name: "middleware" },
+        Dep { name: "openapi" },
+    ]
+}

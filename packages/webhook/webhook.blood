@@ -1,0 +1,439 @@
+// Pure Blood HMAC-SHA256 webhook signing and replay-safe verification.
+// Providers: Generic (timestamp + raw body), GitHub, Stripe (multi-v1 rotation), Slack, Shopify.
+// Zero FFI, `caps: []`, Wasm-ready. Reuses Blood `std.crypto.{hmac_sha256, ct_eq}` and `std.enc`.
+
+/// Errors returned by webhook signing, parsing, or replay-safe verification.
+@derive(Copy, Eq, Show)
+pub enum WebhookError {
+    InvalidSecret
+    InvalidSignature
+    SignatureMismatch
+    TimestampExpired
+    TimestampInFuture
+    MissingTimestamp
+    MalformedHeader
+    ReplayDetected
+}
+
+/// Time-window tolerance for timestamped webhook verification.
+@derive(Copy, Eq, Show)
+pub struct Tolerance {
+    pub max_past_secs: u64
+    pub max_future_secs: u64
+}
+
+/// Standard 5-minute past / 60-second future tolerance (Stripe/Slack compatible).
+pub fn Tolerance.default() -> Tolerance {
+    Tolerance {
+        max_past_secs: 300,
+        max_future_secs: 60,
+    }
+}
+
+/// Outbound signed webhook header values.
+@derive(Eq, Show)
+pub struct OutboundSignature {
+    pub timestamp: u64
+    pub signature: str
+    pub idempotency_key: str
+}
+
+/// Single recorded delivery ID inside `NonceWindow`.
+@derive(Eq, Show)
+pub struct SeenDelivery {
+    pub id: str
+    pub seen_at: u64
+}
+
+/// Deterministic in-memory replay-protection window for webhook delivery IDs.
+pub struct NonceWindow {
+    pub entries: Vec<SeenDelivery>
+    pub ttl_secs: u64
+}
+
+/// Creates a new `NonceWindow` retaining seen IDs for `ttl_secs`.
+pub fn NonceWindow.new(ttl_secs: u64) -> NonceWindow {
+    NonceWindow {
+        entries: Vec.new(),
+        ttl_secs,
+    }
+}
+
+/// Prunes entries older than `now_secs - ttl_secs`.
+pub fn NonceWindow.prune(mut w: NonceWindow, now_secs: u64) {
+    let cutoff = if now_secs > w.ttl_secs { now_secs - w.ttl_secs } else { 0u64 }
+    let i: u64 = 0
+    while i < w.entries.len() {
+        if w.entries[i].seen_at < cutoff {
+            let _ = w.entries.remove(i) catch {
+                std.NotFound { .. } => {
+                    assert(false)
+                    SeenDelivery { id: "", seen_at: 0 }
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Records `delivery_id` at `now_secs`. Fails with `WebhookError.ReplayDetected` if already seen.
+pub fn NonceWindow.record(mut w: NonceWindow, delivery_id: str, now_secs: u64) fails { WebhookError } {
+    if delivery_id.len() == 0 {
+        fail .MalformedHeader
+    }
+    w.prune(now_secs)
+    let id_bytes: [u8] = delivery_id
+    let dup = false
+    for i in 0..w.entries.len() {
+        let entry_bytes: [u8] = w.entries[i].id
+        if std.crypto.ct_eq(entry_bytes, id_bytes) {
+            dup = true
+        }
+    }
+    if dup {
+        fail .ReplayDetected
+    }
+    w.entries.push(SeenDelivery {
+        id: delivery_id.clone(),
+        seen_at: now_secs,
+    })
+}
+
+fn wh_validate_secret(secret: [u8]) fails { WebhookError } {
+    if secret.len() == 0 {
+        fail .InvalidSecret
+    }
+}
+
+fn wh_validate_timestamp(ts: u64, now_secs: u64, tol: Tolerance) fails { WebhookError } {
+    if ts > now_secs {
+        let delta = ts - now_secs
+        if delta > tol.max_future_secs {
+            fail .TimestampInFuture
+        }
+    } else {
+        let delta = now_secs - ts
+        if delta > tol.max_past_secs {
+            fail .TimestampExpired
+        }
+    }
+}
+
+fn wh_ascii_lower(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+fn wh_slice_str(raw: [u8], start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(raw[i])
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+fn wh_trim_ascii(raw: [u8], start: u64, end: u64) -> (u64, u64) {
+    let s = start
+    let e = end
+    while s < e && (raw[s] == ' ' || raw[s] == '\t') {
+        s += 1
+    }
+    while e > s && (raw[e - 1] == ' ' || raw[e - 1] == '\t') {
+        e -= 1
+    }
+    (s, e)
+}
+
+fn wh_parse_u64(raw: [u8], start: u64, end: u64) -> Option<u64> {
+    if end <= start {
+        return .None
+    }
+    let val: u64 = 0
+    for i in start..end {
+        let b = raw[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        val = val * 10 + d
+    }
+    .Some(val)
+}
+
+fn wh_hmac_sha256_hex(secret: [u8], message: [u8]) -> str {
+    let digest = std.crypto.hmac_sha256(secret, message)
+    std.enc.hex_32(digest)
+}
+
+fn wh_build_ts_dot_body(timestamp: u64, raw_body: [u8]) -> Vec<u8> {
+    let ts_s = "${timestamp}."
+    let ts_b: [u8] = ts_s
+    let out: Vec<u8> = Vec.with_capacity(ts_b.len() + raw_body.len())
+    for b in ts_b {
+        out.push(b)
+    }
+    for b in raw_body {
+        out.push(b)
+    }
+    out
+}
+
+fn wh_build_slack_msg(timestamp: u64, raw_body: [u8]) -> Vec<u8> {
+    let prefix = "v0:${timestamp}:"
+    let p_b: [u8] = prefix
+    let out: Vec<u8> = Vec.with_capacity(p_b.len() + raw_body.len())
+    for b in p_b {
+        out.push(b)
+    }
+    for b in raw_body {
+        out.push(b)
+    }
+    out
+}
+
+fn wh_parse_prefixed_hex(header: str, prefix: str) -> str fails { WebhookError } {
+    let low = wh_ascii_lower(header)
+    let raw: [u8] = low
+    let (s, e) = wh_trim_ascii(raw, 0, raw.len())
+    let p_b: [u8] = prefix
+    if e - s != p_b.len() + 64 {
+        fail .MalformedHeader
+    }
+    for i in 0..p_b.len() {
+        if raw[s + i] != p_b[i] {
+            fail .MalformedHeader
+        }
+    }
+    let hex = wh_slice_str(raw, s + p_b.len(), e)
+    if !std.enc.is_lower_hex(hex) {
+        fail .InvalidSignature
+    }
+    hex
+}
+
+// ---------- Generic timestamped HMAC-SHA256 ----------
+
+/// Computes a generic HMAC-SHA256 signature over `"{timestamp}.{raw_body}"` as lowercase hex.
+pub fn sign_generic(secret: [u8], timestamp: u64, raw_body: [u8]) -> str fails { WebhookError } {
+    wh_validate_secret(secret)?
+    let msg = wh_build_ts_dot_body(timestamp, raw_body)
+    wh_hmac_sha256_hex(secret, msg)
+}
+
+/// Verifies a generic timestamped HMAC-SHA256 signature with skew tolerance and `std.crypto.ct_eq`.
+pub fn verify_generic(
+    secret: [u8],
+    timestamp: u64,
+    raw_body: [u8],
+    signature_hex: str,
+    now_secs: u64,
+    tol: Tolerance,
+) fails { WebhookError } {
+    wh_validate_secret(secret)?
+    wh_validate_timestamp(timestamp, now_secs, tol)?
+    let got_low = wh_ascii_lower(signature_hex)
+    let raw_got: [u8] = got_low
+    let (s, e) = wh_trim_ascii(raw_got, 0, raw_got.len())
+    if e - s != 64 {
+        fail .InvalidSignature
+    }
+    let clean = wh_slice_str(raw_got, s, e)
+    if !std.enc.is_lower_hex(clean) {
+        fail .InvalidSignature
+    }
+    let expected = sign_generic(secret, timestamp, raw_body)?
+    if !std.crypto.ct_eq(expected, clean) {
+        fail .SignatureMismatch
+    }
+}
+
+/// Builds an outbound signed webhook descriptor using generic `"{timestamp}.{raw_body}"` HMAC-SHA256.
+pub fn build_outbound_signature(
+    secret: [u8],
+    timestamp: u64,
+    raw_body: [u8],
+    idempotency_key: str,
+) -> OutboundSignature fails { WebhookError } {
+    let sig = sign_generic(secret, timestamp, raw_body)?
+    OutboundSignature {
+        timestamp,
+        signature: sig,
+        idempotency_key: idempotency_key.clone(),
+    }
+}
+
+// ---------- GitHub (`X-Hub-Signature-256`) ----------
+
+/// Computes a GitHub `X-Hub-Signature-256` header value (`sha256=<64-char hex>`).
+pub fn sign_github(secret: [u8], raw_body: [u8]) -> str fails { WebhookError } {
+    wh_validate_secret(secret)?
+    let hex = wh_hmac_sha256_hex(secret, raw_body)
+    "sha256=${hex}"
+}
+
+/// Verifies a GitHub `X-Hub-Signature-256` header value against the raw request body.
+pub fn verify_github(secret: [u8], raw_body: [u8], header_value: str) fails { WebhookError } {
+    wh_validate_secret(secret)?
+    let got_hex = wh_parse_prefixed_hex(header_value, "sha256=")?
+    let expected_hex = wh_hmac_sha256_hex(secret, raw_body)
+    if !std.crypto.ct_eq(expected_hex, got_hex) {
+        fail .SignatureMismatch
+    }
+}
+
+// ---------- Slack (`X-Slack-Signature` + `X-Slack-Request-Timestamp`) ----------
+
+/// Computes a Slack `X-Slack-Signature` header value (`v0=<64-char hex>`).
+pub fn sign_slack(signing_secret: [u8], timestamp: u64, raw_body: [u8]) -> str fails { WebhookError } {
+    wh_validate_secret(signing_secret)?
+    let msg = wh_build_slack_msg(timestamp, raw_body)
+    let hex = wh_hmac_sha256_hex(signing_secret, msg)
+    "v0=${hex}"
+}
+
+/// Verifies a Slack webhook signature and timestamp within `tol`.
+pub fn verify_slack(
+    signing_secret: [u8],
+    timestamp: u64,
+    raw_body: [u8],
+    signature_header: str,
+    now_secs: u64,
+    tol: Tolerance,
+) fails { WebhookError } {
+    wh_validate_secret(signing_secret)?
+    wh_validate_timestamp(timestamp, now_secs, tol)?
+    let got_hex = wh_parse_prefixed_hex(signature_header, "v0=")?
+    let msg = wh_build_slack_msg(timestamp, raw_body)
+    let expected_hex = wh_hmac_sha256_hex(signing_secret, msg)
+    if !std.crypto.ct_eq(expected_hex, got_hex) {
+        fail .SignatureMismatch
+    }
+}
+
+// ---------- Stripe (`Stripe-Signature`, multi-`v1` key rotation) ----------
+
+/// Computes a Stripe `Stripe-Signature` header value (`t=<unix>,v1=<64-char hex>`).
+pub fn sign_stripe(secret: [u8], timestamp: u64, raw_body: [u8]) -> str fails { WebhookError } {
+    let hex = sign_generic(secret, timestamp, raw_body)?
+    "t=${timestamp},v1=${hex}"
+}
+
+/// Verifies a Stripe `Stripe-Signature` header against the raw body.
+/// Supports multiple `v1=` signatures for zero-downtime secret rotation without early-exit leak.
+pub fn verify_stripe(
+    secret: [u8],
+    raw_body: [u8],
+    signature_header: str,
+    now_secs: u64,
+    tol: Tolerance,
+) fails { WebhookError } {
+    wh_validate_secret(secret)?
+    let raw: [u8] = signature_header
+    let ts_opt: Option<u64> = .None
+    let sigs: Vec<str> = Vec.new()
+    let pos: u64 = 0
+    while pos <= raw.len() {
+        let comma = pos
+        while comma < raw.len() && raw[comma] != ',' {
+            comma += 1
+        }
+        let (s, e) = wh_trim_ascii(raw, pos, comma)
+        if e > s {
+            let eq = s
+            while eq < e && raw[eq] != '=' {
+                eq += 1
+            }
+            if eq == e {
+                fail .MalformedHeader
+            }
+            let (ks, ke) = wh_trim_ascii(raw, s, eq)
+            let (vs, ve) = wh_trim_ascii(raw, eq + 1, e)
+            let key = wh_slice_str(raw, ks, ke)
+            if key == "t" {
+                if ts_opt is .Some(_) {
+                    fail .MalformedHeader
+                }
+                let t = match wh_parse_u64(raw, vs, ve) {
+                    .Some(n) => n
+                    .None => { fail .MalformedHeader }
+                }
+                ts_opt = .Some(t)
+            } else if key == "v1" {
+                let hex = wh_ascii_lower(wh_slice_str(raw, vs, ve))
+                if hex.len() != 64 || !std.enc.is_lower_hex(hex) {
+                    fail .InvalidSignature
+                }
+                sigs.push(hex)
+            }
+        }
+        if comma == raw.len() {
+            break
+        }
+        pos = comma + 1
+    }
+    let ts = match ts_opt {
+        .Some(t) => t
+        .None => { fail .MissingTimestamp }
+    }
+    if sigs.len() == 0 {
+        fail .InvalidSignature
+    }
+    wh_validate_timestamp(ts, now_secs, tol)?
+    let expected = sign_generic(secret, ts, raw_body)?
+    let matched = false
+    for i in 0..sigs.len() {
+        let ok = std.crypto.ct_eq(expected, sigs[i])
+        if ok {
+            matched = true
+        }
+    }
+    if !matched {
+        fail .SignatureMismatch
+    }
+}
+
+// ---------- Shopify (`X-Shopify-Hmac-Sha256`, Base64) ----------
+
+/// Computes a Shopify `X-Shopify-Hmac-Sha256` header value (standard Base64 with `=` padding).
+pub fn sign_shopify(secret: [u8], raw_body: [u8]) -> str fails { WebhookError } {
+    wh_validate_secret(secret)?
+    let digest = std.crypto.hmac_sha256(secret, raw_body)
+    std.enc.base64_str(digest, std.enc.Base64.Standard)
+}
+
+/// Verifies a Shopify `X-Shopify-Hmac-Sha256` Base64 header against the raw request body.
+pub fn verify_shopify(secret: [u8], raw_body: [u8], header_value: str) fails { WebhookError } {
+    wh_validate_secret(secret)?
+    let raw: [u8] = header_value
+    let (s, e) = wh_trim_ascii(raw, 0, raw.len())
+    if e <= s {
+        fail .InvalidSignature
+    }
+    let trimmed = wh_slice_str(raw, s, e)
+    let expected = sign_shopify(secret, raw_body)?
+    if !std.crypto.ct_eq(expected, trimmed) {
+        fail .SignatureMismatch
+    }
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "adapter_http"
+    version: "0.1.0"
+    caps: []
+}

@@ -1,0 +1,374 @@
+// Pure Blood session management and RBAC authorization (`caps: []`, Wasm-ready).
+// Features:
+// - `MemSessionStore` with idle + absolute TTL, flash messages (consume-once), CSRF binding
+// - `rotate()` for session fixation defense on login / privilege escalation
+// - HMAC-SHA256 signed stateless cookie values using `std.crypto.{hmac_sha256, ct_eq}`
+// - Deny-by-default RBAC (`Role` -> `Permission` with wildcard `*` / `prefix:*` scopes)
+//   and resource ownership check.
+
+/// Errors returned by session lookup, rotation, cookie verification, or authorization.
+@derive(Copy, Eq, Show)
+pub enum SessionError {
+    InvalidSecret
+    InvalidSessionId
+    SessionNotFound
+    SessionExpired
+    InvalidCookieFormat
+    SignatureMismatch
+    Forbidden
+}
+
+/// Key/value attribute stored in a session.
+@derive(Eq, Show)
+pub struct SessionEntry {
+    pub key: str
+    pub value: str
+}
+
+/// Server-side session record with idle and absolute expiration tracking.
+pub struct SessionRecord {
+    pub id: str
+    pub user_id: str
+    pub csrf_token: str
+    pub created_at: u64
+    pub last_seen_at: u64
+    pub idle_ttl_secs: u64
+    pub abs_ttl_secs: u64
+    pub data: Vec<SessionEntry>
+    pub flash: Vec<str>
+}
+
+/// Deterministic in-memory session store (`caps: []`).
+pub struct MemSessionStore {
+    pub records: Vec<SessionRecord>
+    pub default_idle_ttl: u64
+    pub default_abs_ttl: u64
+}
+
+/// Creates a new `MemSessionStore` with explicit idle and absolute TTLs in seconds.
+pub fn MemSessionStore.new(idle_ttl_secs: u64, abs_ttl_secs: u64) -> MemSessionStore {
+    MemSessionStore {
+        records: Vec.new(),
+        default_idle_ttl: idle_ttl_secs,
+        default_abs_ttl: abs_ttl_secs,
+    }
+}
+
+fn is_expired(rec: SessionRecord, now_secs: u64) -> bool {
+    if rec.idle_ttl_secs > 0 && now_secs > rec.last_seen_at && (now_secs - rec.last_seen_at) > rec.idle_ttl_secs {
+        return true
+    }
+    if rec.abs_ttl_secs > 0 && now_secs > rec.created_at && (now_secs - rec.created_at) > rec.abs_ttl_secs {
+        return true
+    }
+    false
+}
+
+/// Creates a new session record. Fails if `session_id` is shorter than 16 bytes.
+pub fn MemSessionStore.create(
+    mut store: MemSessionStore,
+    session_id: str,
+    user_id: str,
+    csrf_token: str,
+    now_secs: u64,
+) fails { SessionError } {
+    if session_id.len() < 16 {
+        fail .InvalidSessionId
+    }
+    store.prune(now_secs)
+    store.records.push(SessionRecord {
+        id: session_id.clone(),
+        user_id: user_id.clone(),
+        csrf_token: csrf_token.clone(),
+        created_at: now_secs,
+        last_seen_at: now_secs,
+        idle_ttl_secs: store.default_idle_ttl,
+        abs_ttl_secs: store.default_abs_ttl,
+        data: Vec.new(),
+        flash: Vec.new(),
+    })
+}
+
+/// Removes all expired session records at `now_secs`.
+pub fn MemSessionStore.prune(mut store: MemSessionStore, now_secs: u64) {
+    let i: u64 = 0
+    while i < store.records.len() {
+        if is_expired(store.records[i], now_secs) {
+            let _ = store.records.remove(i) catch {
+                std.NotFound { .. } => {
+                    assert(false)
+                    SessionRecord {
+                        id: "",
+                        user_id: "",
+                        csrf_token: "",
+                        created_at: 0,
+                        last_seen_at: 0,
+                        idle_ttl_secs: 0,
+                        abs_ttl_secs: 0,
+                        data: Vec.new(),
+                        flash: Vec.new(),
+                    }
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+fn find_session_idx(store: MemSessionStore, session_id: str) -> Option<u64> {
+    let target: [u8] = session_id
+    let found = false
+    let match_idx: u64 = 0
+    for i in 0..store.records.len() {
+        let entry: [u8] = store.records[i].id
+        if std.crypto.ct_eq(entry, target) && !found {
+            found = true
+            match_idx = i
+        }
+    }
+    if found {
+        return .Some(match_idx)
+    }
+    .None
+}
+
+/// Validates a session ID using `std.crypto.ct_eq`, checks TTLs, and refreshes `last_seen_at`.
+pub fn MemSessionStore.touch(mut store: MemSessionStore, session_id: str, now_secs: u64) -> str fails { SessionError } {
+    let idx = match find_session_idx(store, session_id) {
+        .Some(i) => i
+        .None => { fail .SessionNotFound }
+    }
+    if is_expired(store.records[idx], now_secs) {
+        let _ = store.records.remove(idx) catch {
+            std.NotFound { .. } => {
+                assert(false)
+                SessionRecord {
+                    id: "",
+                    user_id: "",
+                    csrf_token: "",
+                    created_at: 0,
+                    last_seen_at: 0,
+                    idle_ttl_secs: 0,
+                    abs_ttl_secs: 0,
+                    data: Vec.new(),
+                    flash: Vec.new(),
+                }
+            }
+        }
+        fail .SessionExpired
+    }
+    store.records[idx].last_seen_at = now_secs
+    store.records[idx].user_id.clone()
+}
+
+/// Rotates a session ID on login or privilege escalation (session fixation defense).
+pub fn MemSessionStore.rotate(
+    mut store: MemSessionStore,
+    old_id: str,
+    new_id: str,
+    new_csrf_token: str,
+    now_secs: u64,
+) fails { SessionError } {
+    if new_id.len() < 16 {
+        fail .InvalidSessionId
+    }
+    let idx = match find_session_idx(store, old_id) {
+        .Some(i) => i
+        .None => { fail .SessionNotFound }
+    }
+    if is_expired(store.records[idx], now_secs) {
+        fail .SessionExpired
+    }
+    store.records[idx].id = new_id.clone()
+    store.records[idx].csrf_token = new_csrf_token.clone()
+    store.records[idx].last_seen_at = now_secs
+}
+
+/// Appends a one-time flash message to a session.
+pub fn MemSessionStore.push_flash(mut store: MemSessionStore, session_id: str, message: str) fails { SessionError } {
+    let idx = match find_session_idx(store, session_id) {
+        .Some(i) => i
+        .None => { fail .SessionNotFound }
+    }
+    store.records[idx].flash.push(message.clone())
+}
+
+/// Drains and returns all pending flash messages from a session.
+pub fn MemSessionStore.take_flash(mut store: MemSessionStore, session_id: str) -> Vec<str> fails { SessionError } {
+    let idx = match find_session_idx(store, session_id) {
+        .Some(i) => i
+        .None => { fail .SessionNotFound }
+    }
+    let out: Vec<str> = Vec.with_capacity(store.records[idx].flash.len())
+    for i in 0..store.records[idx].flash.len() {
+        out.push(store.records[idx].flash[i].clone())
+    }
+    store.records[idx].flash.clear()
+    out
+}
+
+/// Destroys a session record (logout).
+pub fn MemSessionStore.destroy(mut store: MemSessionStore, session_id: str) {
+    if find_session_idx(store, session_id) is .Some(idx) {
+        let _ = store.records.remove(idx) catch {
+            std.NotFound { .. } => {
+                assert(false)
+                SessionRecord {
+                    id: "",
+                    user_id: "",
+                    csrf_token: "",
+                    created_at: 0,
+                    last_seen_at: 0,
+                    idle_ttl_secs: 0,
+                    abs_ttl_secs: 0,
+                    data: Vec.new(),
+                    flash: Vec.new(),
+                }
+            }
+        }
+    }
+}
+
+// ---------- Signed stateless session cookies ----------
+
+fn sess_slice_str(raw: [u8], start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(raw[i])
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+/// Signs `payload` as `<payload_b64url>.<hmac_sha256_hex>` for tamper-proof cookies.
+pub fn sign_cookie_value(secret: [u8], payload: str) -> str fails { SessionError } {
+    if secret.len() < 16 {
+        fail .InvalidSecret
+    }
+    let pb: [u8] = payload
+    let b64 = std.enc.base64_str(pb, std.enc.Base64.UrlNoPad)
+    let mac = std.enc.hex_32(std.crypto.hmac_sha256(secret, b64))
+    "${b64}.${mac}"
+}
+
+/// Verifies a signed cookie value with `std.crypto.ct_eq` and returns the decoded payload.
+pub fn verify_cookie_value(secret: [u8], token: str) -> str fails { SessionError } {
+    if secret.len() < 16 {
+        fail .InvalidSecret
+    }
+    let raw: [u8] = token
+    let dot = for i in 0..raw.len() {
+        if raw[i] == '.' {
+            break i
+        }
+    } else {
+        raw.len()
+    }
+    if dot == 0 || dot >= raw.len() {
+        fail .InvalidCookieFormat
+    }
+    let b64 = sess_slice_str(raw, 0, dot)
+    let got_mac = sess_slice_str(raw, dot + 1, raw.len())
+    if got_mac.len() != 64 || !std.enc.is_lower_hex(got_mac) {
+        fail .InvalidCookieFormat
+    }
+    let expected_mac = std.enc.hex_32(std.crypto.hmac_sha256(secret, b64))
+    if !std.crypto.ct_eq(expected_mac, got_mac) {
+        fail .SignatureMismatch
+    }
+    let decoded = std.enc.base64_decode_vec(b64, std.enc.Base64.UrlNoPad) catch {
+        std.Malformed { .. } => { fail .InvalidCookieFormat }
+    }
+    decoded.to_str() catch {
+        std.Malformed { .. } => { fail .InvalidCookieFormat }
+    }
+}
+
+// ---------- RBAC & ownership authorization ----------
+
+/// Role-to-permission grant pair (`permission` supports `*` and `prefix:*` wildcards).
+@derive(Eq, Show)
+pub struct RoleGrant {
+    pub role: str
+    pub permission: str
+}
+
+/// Deny-by-default RBAC policy registry.
+pub struct RbacPolicy {
+    pub grants: Vec<RoleGrant>
+}
+
+/// Creates an empty (deny-by-default) `RbacPolicy`.
+pub fn RbacPolicy.new() -> RbacPolicy {
+    RbacPolicy {
+        grants: Vec.new(),
+    }
+}
+
+/// Grants `permission` (exact, `prefix:*`, or `*`) to `role`.
+pub fn RbacPolicy.grant(mut p: RbacPolicy, role: str, permission: str) {
+    p.grants.push(RoleGrant {
+        role: role.clone(),
+        permission: permission.clone(),
+    })
+}
+
+fn permission_matches(granted: str, required: str) -> bool {
+    if granted == "*" || granted == required {
+        return true
+    }
+    let gb: [u8] = granted
+    let rb: [u8] = required
+    if gb.len() >= 2 && gb[gb.len() - 1] == '*' && gb[gb.len() - 2] == ':' {
+        let prefix_len = gb.len() - 1
+        if rb.len() >= prefix_len {
+            return for i in 0..prefix_len {
+                if rb[i] != gb[i] {
+                    break false
+                }
+            } else {
+                true
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if any role in `roles` grants `required_permission`.
+pub fn RbacPolicy.is_allowed(p: RbacPolicy, roles: [str], required_permission: str) -> bool {
+    for i in 0..roles.len() {
+        let role = roles[i]
+        for j in 0..p.grants.len() {
+            if p.grants[j].role == role && permission_matches(p.grants[j].permission, required_permission) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Enforces `required_permission`, failing with `SessionError.Forbidden` when denied.
+pub fn RbacPolicy.require(p: RbacPolicy, roles: [str], required_permission: str) fails { SessionError } {
+    if !p.is_allowed(roles, required_permission) {
+        fail .Forbidden
+    }
+}
+
+/// Enforces resource ownership OR admin override permission.
+pub fn require_owner_or_permission(
+    p: RbacPolicy,
+    actor_id: str,
+    owner_id: str,
+    roles: [str],
+    override_permission: str,
+) fails { SessionError } {
+    if actor_id.len() > 0 && actor_id == owner_id {
+        return
+    }
+    p.require(roles, override_permission)?
+}

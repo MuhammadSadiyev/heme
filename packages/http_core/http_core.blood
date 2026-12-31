@@ -1,0 +1,925 @@
+// Pure Blood transport-agnostic HTTP semantics layer (RFC 9110, RFC 6265, RFC 3986, RFC 7578).
+// Zero FFI, `caps: []`, Wasm-ready. Decoupled from Blood's `http` runtime for pre-alpha resilience.
+
+/// Errors returned by HTTP header, cookie, query, range, or multipart parsing/validation.
+@derive(Copy, Eq, Show)
+pub enum HttpError {
+    InvalidHeaderName
+    InvalidHeaderValue
+    HeaderInjection
+    TooManyHeaders
+    HeaderTooLarge
+    InvalidUrl
+    PathTraversal
+    InvalidCookie
+    InvalidMultipart
+    PartLimitExceeded
+    BodyTooLarge
+    InvalidRange
+}
+
+/// HTTP request method (RFC 9110 §9).
+@derive(Copy, Eq, Show)
+pub enum HttpMethod {
+    Get
+    Head
+    Post
+    Put
+    Patch
+    Delete
+    Options
+    Trace
+    Connect
+}
+
+/// HTTP protocol version.
+@derive(Copy, Eq, Show)
+pub enum HttpVersion {
+    Http10
+    Http11
+    Http2
+    Http3
+}
+
+/// SameSite cookie attribute (RFC 6265bis).
+@derive(Copy, Eq, Show)
+pub enum SameSite {
+    Lax
+    Strict
+    None
+}
+
+/// Single case-preserving header entry (matched case-insensitively).
+@derive(Eq, Show)
+pub struct HeaderEntry {
+    pub name: str
+    pub value: str
+}
+
+/// Case-insensitive, multi-value header map with CRLF injection and size guards.
+pub struct HeaderMap {
+    pub entries: Vec<HeaderEntry>
+    pub max_headers: u64
+    pub max_bytes: u64
+    pub total_bytes: u64
+}
+
+/// Single query string key/value pair.
+@derive(Eq, Show)
+pub struct QueryPair {
+    pub key: str
+    pub value: str
+}
+
+/// Parsed query string supporting duplicate keys and percent-decoding.
+pub struct QueryParams {
+    pub pairs: Vec<QueryPair>
+}
+
+/// Parsed incoming `Cookie` name/value pair.
+@derive(Eq, Show)
+pub struct CookiePair {
+    pub name: str
+    pub value: str
+}
+
+/// Outgoing `Set-Cookie` builder (RFC 6265 + `SameSite`).
+@derive(Eq, Show)
+pub struct SetCookie {
+    pub name: str
+    pub value: str
+    pub path: str
+    pub domain: str
+    pub max_age: Option<i64>
+    pub http_only: bool
+    pub secure: bool
+    pub same_site: SameSite
+}
+
+/// Parsed `multipart/form-data` part (RFC 7578).
+@derive(Eq, Show)
+pub struct MultipartPart {
+    pub name: str
+    pub filename: str
+    pub content_type: str
+    pub data: Vec<u8>
+}
+
+/// Security limits for `multipart/form-data` parsing.
+@derive(Copy, Eq, Show)
+pub struct MultipartLimits {
+    pub max_parts: u64
+    pub max_part_bytes: u64
+    pub max_total_bytes: u64
+}
+
+/// Parsed byte range (`start..=end`, inclusive) for `206 Partial Content`.
+@derive(Copy, Eq, Show)
+pub struct HttpByteRange {
+    pub start: u64
+    pub end: u64
+}
+
+/// Transport-agnostic HTTP request value.
+pub struct HttpRequest {
+    pub method: HttpMethod
+    pub path: str
+    pub raw_query: str
+    pub version: HttpVersion
+    pub headers: HeaderMap
+    pub body: Vec<u8>
+}
+
+/// Transport-agnostic HTTP response value.
+pub struct HttpResponse {
+    pub status: u16
+    pub headers: HeaderMap
+    pub body: Vec<u8>
+}
+
+priv const HC_HEX_UPPER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+]
+
+/// Returns the canonical uppercase method token.
+pub fn HttpMethod.as_str(m: HttpMethod) -> str {
+    match m {
+        .Get => "GET"
+        .Head => "HEAD"
+        .Post => "POST"
+        .Put => "PUT"
+        .Patch => "PATCH"
+        .Delete => "DELETE"
+        .Options => "OPTIONS"
+        .Trace => "TRACE"
+        .Connect => "CONNECT"
+    }
+}
+
+/// Parses a standard HTTP method token.
+pub fn HttpMethod.parse(s: str) -> Option<HttpMethod> {
+    if s == "GET" { return .Some(.Get) }
+    if s == "HEAD" { return .Some(.Head) }
+    if s == "POST" { return .Some(.Post) }
+    if s == "PUT" { return .Some(.Put) }
+    if s == "PATCH" { return .Some(.Patch) }
+    if s == "DELETE" { return .Some(.Delete) }
+    if s == "OPTIONS" { return .Some(.Options) }
+    if s == "TRACE" { return .Some(.Trace) }
+    if s == "CONNECT" { return .Some(.Connect) }
+    .None
+}
+
+/// Returns true if the method is safe (RFC 9110 §9.2.1).
+pub fn HttpMethod.is_safe(m: HttpMethod) -> bool {
+    match m {
+        .Get | .Head | .Options | .Trace => true
+        .Post | .Put | .Patch | .Delete | .Connect => false
+    }
+}
+
+/// Returns the standard IANA reason phrase for common HTTP status codes.
+pub fn status_reason(code: u16) -> str {
+    if code == 200 { return "OK" }
+    if code == 201 { return "Created" }
+    if code == 202 { return "Accepted" }
+    if code == 204 { return "No Content" }
+    if code == 206 { return "Partial Content" }
+    if code == 301 { return "Moved Permanently" }
+    if code == 302 { return "Found" }
+    if code == 304 { return "Not Modified" }
+    if code == 307 { return "Temporary Redirect" }
+    if code == 308 { return "Permanent Redirect" }
+    if code == 400 { return "Bad Request" }
+    if code == 401 { return "Unauthorized" }
+    if code == 403 { return "Forbidden" }
+    if code == 404 { return "Not Found" }
+    if code == 405 { return "Method Not Allowed" }
+    if code == 409 { return "Conflict" }
+    if code == 413 { return "Content Too Large" }
+    if code == 414 { return "URI Too Long" }
+    if code == 415 { return "Unsupported Media Type" }
+    if code == 416 { return "Range Not Satisfiable" }
+    if code == 422 { return "Unprocessable Content" }
+    if code == 429 { return "Too Many Requests" }
+    if code == 431 { return "Request Header Fields Too Large" }
+    if code == 500 { return "Internal Server Error" }
+    if code == 502 { return "Bad Gateway" }
+    if code == 503 { return "Service Unavailable" }
+    if code == 504 { return "Gateway Timeout" }
+    "Unknown"
+}
+
+fn hc_ascii_lower(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+fn hc_slice_str(raw: [u8], start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(raw[i])
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+fn hc_trim(raw: [u8], start: u64, end: u64) -> (u64, u64) {
+    let s = start
+    let e = end
+    while s < e && (raw[s] == ' ' || raw[s] == '\t') {
+        s += 1
+    }
+    while e > s && (raw[e - 1] == ' ' || raw[e - 1] == '\t') {
+        e -= 1
+    }
+    (s, e)
+}
+
+fn hc_eq_ci(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() {
+        return false
+    }
+    for i in 0..ab.len() {
+        let x = if ab[i] >= 'A' && ab[i] <= 'Z' { ab[i] + 32 } else { ab[i] }
+        let y = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32 } else { bb[i] }
+        if x != y {
+            return false
+        }
+    }
+    true
+}
+
+fn is_tchar(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '!' || b == '#' || b == '$' || b == '%' || b == '&'
+        || b == '\'' || b == '*' || b == '+' || b == '-' || b == '.'
+        || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+}
+
+fn validate_header_name(name: str) fails { HttpError } {
+    let raw: [u8] = name
+    if raw.len() == 0 {
+        fail .InvalidHeaderName
+    }
+    for b in raw {
+        if !is_tchar(b) {
+            fail .InvalidHeaderName
+        }
+    }
+}
+
+fn validate_header_value(value: str) fails { HttpError } {
+    let raw: [u8] = value
+    for b in raw {
+        if b == '\r' || b == '\n' || b == 0 {
+            fail .HeaderInjection
+        }
+        if b < 0x20 && b != '\t' {
+            fail .InvalidHeaderValue
+        }
+    }
+}
+
+/// Creates a `HeaderMap` with conservative defaults (`128` headers, `32 KiB` total).
+pub fn HeaderMap.new() -> HeaderMap {
+    HeaderMap {
+        entries: Vec.new(),
+        max_headers: 128,
+        max_bytes: 32768,
+        total_bytes: 0,
+    }
+}
+
+/// Appends a header entry after enforcing token validation, CRLF injection, and size guards.
+pub fn HeaderMap.append(mut m: HeaderMap, name: str, value: str) fails { HttpError } {
+    validate_header_name(name)?
+    validate_header_value(value)?
+    if m.entries.len() >= m.max_headers {
+        fail .TooManyHeaders
+    }
+    let add = name.len() + value.len() + 4
+    if m.total_bytes + add > m.max_bytes {
+        fail .HeaderTooLarge
+    }
+    m.total_bytes += add
+    m.entries.push(HeaderEntry {
+        name: name.clone(),
+        value: value.clone(),
+    })
+}
+
+/// Replaces any existing entries matching `name` (case-insensitively) with a single entry.
+pub fn HeaderMap.set(mut m: HeaderMap, name: str, value: str) fails { HttpError } {
+    validate_header_name(name)?
+    validate_header_value(value)?
+    m.remove(name)
+    m.append(name, value)?
+}
+
+/// Removes all entries matching `name` (case-insensitively).
+pub fn HeaderMap.remove(mut m: HeaderMap, name: str) {
+    let i: u64 = 0
+    while i < m.entries.len() {
+        if hc_eq_ci(m.entries[i].name, name) {
+            let removed = m.entries.remove(i) catch {
+                std.NotFound { .. } => {
+                    assert(false)
+                    HeaderEntry { name: "", value: "" }
+                }
+            }
+            let delta = removed.name.len() + removed.value.len() + 4
+            m.total_bytes = if m.total_bytes > delta { m.total_bytes - delta } else { 0 }
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Returns the first value matching `name` (case-insensitively).
+pub fn HeaderMap.get(m: HeaderMap, name: str) -> Option<str> {
+    for i in 0..m.entries.len() {
+        if hc_eq_ci(m.entries[i].name, name) {
+            return .Some(m.entries[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Returns all values matching `name` (case-insensitively).
+pub fn HeaderMap.get_all(m: HeaderMap, name: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..m.entries.len() {
+        if hc_eq_ci(m.entries[i].name, name) {
+            out.push(m.entries[i].value.clone())
+        }
+    }
+    out
+}
+
+/// Checks whether a header exists (case-insensitively).
+pub fn HeaderMap.contains(m: HeaderMap, name: str) -> bool {
+    m.get(name) is .Some(_)
+}
+
+// ---------- Query string (RFC 3986 + form decoding) ----------
+
+fn hc_decode_query_component(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_form_lossy(mut out, s)
+    out
+}
+
+fn hc_encode_query_component(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        let safe = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '.' || b == '_' || b == '~'
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(HC_HEX_UPPER[(b >> 4).to_u64()])
+            out.push_byte(HC_HEX_UPPER[(b & 0x0f).to_u64()])
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+/// Parses a URL query string (with or without leading `?`).
+pub fn QueryParams.parse(raw_query: str) -> QueryParams {
+    let raw: [u8] = raw_query
+    let pairs: Vec<QueryPair> = Vec.new()
+    let pos: u64 = if raw.len() > 0 && raw[0] == '?' { 1 } else { 0 }
+    while pos < raw.len() {
+        let amp = pos
+        while amp < raw.len() && raw[amp] != '&' {
+            amp += 1
+        }
+        if amp > pos {
+            let eq = pos
+            while eq < amp && raw[eq] != '=' {
+                eq += 1
+            }
+            let k = hc_decode_query_component(hc_slice_str(raw, pos, eq))
+            let v = if eq < amp {
+                hc_decode_query_component(hc_slice_str(raw, eq + 1, amp))
+            } else {
+                ""
+            }
+            pairs.push(QueryPair { key: k, value: v })
+        }
+        pos = amp + 1
+    }
+    QueryParams { pairs }
+}
+
+/// Returns the first query parameter value for `key`.
+pub fn QueryParams.get(q: QueryParams, key: str) -> Option<str> {
+    for i in 0..q.pairs.len() {
+        if q.pairs[i].key == key {
+            return .Some(q.pairs[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Returns all values for `key` (supports `?tag=a&tag=b`).
+pub fn QueryParams.get_all(q: QueryParams, key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..q.pairs.len() {
+        if q.pairs[i].key == key {
+            out.push(q.pairs[i].value.clone())
+        }
+    }
+    out
+}
+
+/// Encodes `QueryParams` back to `k1=v1&k2=v2`.
+pub fn QueryParams.encode(q: QueryParams) -> str {
+    let out = ""
+    for i in 0..q.pairs.len() {
+        if i > 0 {
+            out.push("&")
+        }
+        let ek = hc_encode_query_component(q.pairs[i].key)
+        let ev = hc_encode_query_component(q.pairs[i].value)
+        out.push("${ek}=${ev}")
+    }
+    out
+}
+
+/// Validates a normalized URL path and rejects NUL bytes or `..` traversal segments.
+pub fn validate_request_path(path: str) fails { HttpError } {
+    let raw: [u8] = path
+    if raw.len() == 0 || raw[0] != '/' {
+        fail .InvalidUrl
+    }
+    for b in raw {
+        if b == 0 || b == '\r' || b == '\n' || b == '\\' {
+            fail .PathTraversal
+        }
+    }
+    let pos: u64 = 1
+    while pos <= raw.len() {
+        let next = pos
+        while next < raw.len() && raw[next] != '/' {
+            next += 1
+        }
+        if next - pos == 2 && raw[pos] == '.' && raw[pos + 1] == '.' {
+            fail .PathTraversal
+        }
+        if next == raw.len() {
+            break
+        }
+        pos = next + 1
+    }
+}
+
+// ---------- Cookies (RFC 6265) ----------
+
+/// Parses an incoming `Cookie` header into `name=value` pairs.
+pub fn parse_cookie_header(header: str) -> Vec<CookiePair> {
+    let raw: [u8] = header
+    let out: Vec<CookiePair> = Vec.new()
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let semi = pos
+        while semi < raw.len() && raw[semi] != ';' {
+            semi += 1
+        }
+        let (s, e) = hc_trim(raw, pos, semi)
+        if e > s {
+            let eq = s
+            while eq < e && raw[eq] != '=' {
+                eq += 1
+            }
+            if eq > s && eq < e {
+                let (ns, ne) = hc_trim(raw, s, eq)
+                let (vs, ve) = hc_trim(raw, eq + 1, e)
+                if ne > ns {
+                    out.push(CookiePair {
+                        name: hc_slice_str(raw, ns, ne),
+                        value: hc_slice_str(raw, vs, ve),
+                    })
+                }
+            }
+        }
+        pos = semi + 1
+    }
+    out
+}
+
+/// Builds a secure-by-default `SetCookie` (`HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`).
+pub fn SetCookie.new(name: str, value: str) -> SetCookie {
+    SetCookie {
+        name: name.clone(),
+        value: value.clone(),
+        path: "/",
+        domain: "",
+        max_age: .None,
+        http_only: true,
+        secure: true,
+        same_site: .Lax,
+    }
+}
+
+/// Serializes a `SetCookie` into a valid RFC 6265 `Set-Cookie` header value.
+/// Rejects `SameSite=None` without `Secure` and rejects CRLF/semicolon injection.
+pub fn SetCookie.to_header_value(c: SetCookie) -> str fails { HttpError } {
+    validate_header_name(c.name)?
+    validate_header_value(c.value)?
+    let vb: [u8] = c.value
+    for b in vb {
+        if b == ';' {
+            fail .InvalidCookie
+        }
+    }
+    if c.same_site is .None && !c.secure {
+        fail .InvalidCookie
+    }
+    let out = "${c.name}=${c.value}"
+    if c.path.len() > 0 {
+        validate_header_value(c.path)?
+        out.push("; Path=${c.path}")
+    }
+    if c.domain.len() > 0 {
+        validate_header_value(c.domain)?
+        out.push("; Domain=${c.domain}")
+    }
+    if c.max_age is .Some(age) {
+        out.push("; Max-Age=${age}")
+    }
+    if c.http_only {
+        out.push("; HttpOnly")
+    }
+    if c.secure {
+        out.push("; Secure")
+    }
+    match c.same_site {
+        .Lax => { out.push("; SameSite=Lax") }
+        .Strict => { out.push("; SameSite=Strict") }
+        .None => { out.push("; SameSite=None") }
+    }
+    out
+}
+
+// ---------- `multipart/form-data` (RFC 7578) ----------
+
+/// Conservative default multipart limits (`32` parts, `10 MiB`/part, `25 MiB` total).
+pub fn MultipartLimits.default() -> MultipartLimits {
+    MultipartLimits {
+        max_parts: 32,
+        max_part_bytes: 10485760,
+        max_total_bytes: 26214400,
+    }
+}
+
+fn sanitize_upload_filename(raw_name: str) -> str {
+    let bytes: [u8] = raw_name
+    let last_sep: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == '/' || bytes[i] == '\\' {
+            last_sep = i + 1
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes.len() - last_sep)
+    for i in last_sep..bytes.len() {
+        let b = bytes[i]
+        if b != 0 && b != '\r' && b != '\n' && b != '"' {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+fn extract_boundary(content_type: str) -> Option<str> {
+    let raw: [u8] = content_type
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let semi = pos
+        while semi < raw.len() && raw[semi] != ';' {
+            semi += 1
+        }
+        let (s, e) = hc_trim(raw, pos, semi)
+        if e - s > 9 {
+            let key = hc_ascii_lower(hc_slice_str(raw, s, s + 9))
+            if key == "boundary=" {
+                let vs = s + 9
+                let ve = e
+                if ve - vs >= 2 && raw[vs] == '"' && raw[ve - 1] == '"' {
+                    vs += 1
+                    ve -= 1
+                }
+                if ve > vs {
+                    return .Some(hc_slice_str(raw, vs, ve))
+                }
+            }
+        }
+        pos = semi + 1
+    }
+    .None
+}
+
+fn find_bytes(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
+    if needle.len() == 0 {
+        return .Some(start)
+    }
+    if start + needle.len() > hay.len() {
+        return .None
+    }
+    let limit = hay.len() - needle.len() + 1
+    for i in start..limit {
+        let ok = for j in 0..needle.len() {
+            if hay[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn extract_disposition_param(header_val: str, param_name: str) -> str {
+    let raw: [u8] = header_val
+    let p_low = "${param_name}="
+    let p_len = p_low.len()
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let semi = pos
+        while semi < raw.len() && raw[semi] != ';' {
+            semi += 1
+        }
+        let (s, e) = hc_trim(raw, pos, semi)
+        if e - s > p_len {
+            let k = hc_ascii_lower(hc_slice_str(raw, s, s + p_len))
+            if k == p_low {
+                let vs = s + p_len
+                let ve = e
+                if ve - vs >= 2 && raw[vs] == '"' && raw[ve - 1] == '"' {
+                    vs += 1
+                    ve -= 1
+                }
+                return hc_slice_str(raw, vs, ve)
+            }
+        }
+        pos = semi + 1
+    }
+    ""
+}
+
+/// Parses an RFC 7578 `multipart/form-data` body with strict part/size limits and filename sanitization.
+pub fn parse_multipart(content_type: str, body: [u8], limits: MultipartLimits) -> Vec<MultipartPart> fails { HttpError } {
+    if body.len() > limits.max_total_bytes {
+        fail .BodyTooLarge
+    }
+    let boundary = match extract_boundary(content_type) {
+        .Some(b) => b
+        .None => { fail .InvalidMultipart }
+    }
+    let delim_s = "--${boundary}"
+    let delim: [u8] = delim_s
+    let parts: Vec<MultipartPart> = Vec.new()
+    let cursor = match find_bytes(body, delim, 0) {
+        .Some(p) => p + delim.len()
+        .None => { fail .InvalidMultipart }
+    }
+    while cursor < body.len() {
+        if cursor + 2 <= body.len() && body[cursor] == '-' && body[cursor + 1] == '-' {
+            break
+        }
+        if cursor + 2 <= body.len() && body[cursor] == '\r' && body[cursor + 1] == '\n' {
+            cursor += 2
+        } else {
+            fail .InvalidMultipart
+        }
+        let hdr_end = match find_bytes(body, "\r\n\r\n", cursor) {
+            .Some(p) => p
+            .None => { fail .InvalidMultipart }
+        }
+        let disp = ""
+        let ctype = "text/plain"
+        let hp = cursor
+        while hp < hdr_end {
+            let nl = hp
+            while nl < hdr_end && body[nl] != '\r' {
+                nl += 1
+            }
+            let colon = hp
+            while colon < nl && body[colon] != ':' {
+                colon += 1
+            }
+            if colon < nl {
+                let (ns, ne) = hc_trim(body, hp, colon)
+                let (vs, ve) = hc_trim(body, colon + 1, nl)
+                let hname = hc_ascii_lower(hc_slice_str(body, ns, ne))
+                let hval = hc_slice_str(body, vs, ve)
+                if hname == "content-disposition" {
+                    disp = hval
+                } else if hname == "content-type" {
+                    ctype = hval
+                }
+            }
+            hp = nl + 2
+        }
+        let data_start = hdr_end + 4
+        let next_delim_s = "\r\n--${boundary}"
+        let next_delim: [u8] = next_delim_s
+        let data_end = match find_bytes(body, next_delim, data_start) {
+            .Some(p) => p
+            .None => { fail .InvalidMultipart }
+        }
+        let data_len = data_end - data_start
+        if data_len > limits.max_part_bytes {
+            fail .BodyTooLarge
+        }
+        if parts.len() >= limits.max_parts {
+            fail .PartLimitExceeded
+        }
+        let data: Vec<u8> = Vec.with_capacity(data_len)
+        for i in data_start..data_end {
+            data.push(body[i])
+        }
+        parts.push(MultipartPart {
+            name: extract_disposition_param(disp, "name"),
+            filename: sanitize_upload_filename(extract_disposition_param(disp, "filename")),
+            content_type: ctype,
+            data,
+        })
+        cursor = data_end + 2 + delim.len()
+    }
+    parts
+}
+
+// ---------- Content negotiation, ETag, Range ----------
+
+/// Matches an `If-None-Match` header against `etag` (supports `*` and weak `W/` comparison).
+pub fn etag_matches_if_none_match(header: str, etag: str) -> bool {
+    let raw: [u8] = header
+    let target = strip_weak_prefix(etag)
+    let pos: u64 = 0
+    while pos <= raw.len() {
+        let comma = pos
+        while comma < raw.len() && raw[comma] != ',' {
+            comma += 1
+        }
+        let (s, e) = hc_trim(raw, pos, comma)
+        if e > s {
+            let tok = hc_slice_str(raw, s, e)
+            if tok == "*" {
+                return true
+            }
+            if strip_weak_prefix(tok) == target {
+                return true
+            }
+        }
+        if comma == raw.len() {
+            break
+        }
+        pos = comma + 1
+    }
+    false
+}
+
+fn strip_weak_prefix(tag: str) -> str {
+    let raw: [u8] = tag
+    if raw.len() >= 2 && raw[0] == 'W' && raw[1] == '/' {
+        return hc_slice_str(raw, 2, raw.len())
+    }
+    tag.clone()
+}
+
+/// Parses a single `Range: bytes=start-end` header against `total_len` (RFC 9110 §14.1.2).
+pub fn parse_byte_range(header: str, total_len: u64) -> HttpByteRange fails { HttpError } {
+    if total_len == 0 {
+        fail .InvalidRange
+    }
+    let raw: [u8] = header
+    let (s, e) = hc_trim(raw, 0, raw.len())
+    if e - s < 7 || hc_ascii_lower(hc_slice_str(raw, s, s + 6)) != "bytes=" {
+        fail .InvalidRange
+    }
+    let spec_s = s + 6
+    let dash = spec_s
+    while dash < e && raw[dash] != '-' {
+        dash += 1
+    }
+    if dash == e {
+        fail .InvalidRange
+    }
+    let has_start = dash > spec_s
+    let has_end = dash + 1 < e
+    if !has_start && !has_end {
+        fail .InvalidRange
+    }
+    if !has_start {
+        let suffix = parse_range_u64(raw, dash + 1, e)?
+        if suffix == 0 {
+            fail .InvalidRange
+        }
+        let start = if suffix >= total_len { 0 } else { total_len - suffix }
+        return HttpByteRange { start, end: total_len - 1 }
+    }
+    let start = parse_range_u64(raw, spec_s, dash)?
+    if start >= total_len {
+        fail .InvalidRange
+    }
+    let end = if has_end {
+        let parsed_end = parse_range_u64(raw, dash + 1, e)?
+        if parsed_end < start {
+            fail .InvalidRange
+        }
+        if parsed_end >= total_len { total_len - 1 } else { parsed_end }
+    } else {
+        total_len - 1
+    }
+    HttpByteRange { start, end }
+}
+
+fn parse_range_u64(raw: [u8], start: u64, end: u64) -> u64 fails { HttpError } {
+    let val: u64 = 0
+    for i in start..end {
+        let b = raw[i]
+        if b < '0' || b > '9' {
+            fail .InvalidRange
+        }
+        let d = (b - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10 {
+            fail .InvalidRange
+        }
+        val = val * 10 + d
+    }
+    val
+}
+
+// ---------- Response constructors ----------
+
+/// Creates a JSON `HttpResponse`.
+pub fn json_response(status: u16, json_body: str) -> HttpResponse fails { HttpError } {
+    let headers = HeaderMap.new()
+    headers.set("Content-Type", "application/json; charset=utf-8")?
+    let b: [u8] = json_body
+    HttpResponse { status, headers, body: b.to_vec() }
+}
+
+/// Creates a plain-text `HttpResponse`.
+pub fn text_response(status: u16, text_body: str) -> HttpResponse fails { HttpError } {
+    let headers = HeaderMap.new()
+    headers.set("Content-Type", "text/plain; charset=utf-8")?
+    let b: [u8] = text_body
+    HttpResponse { status, headers, body: b.to_vec() }
+}
+
+/// Creates an HTML `HttpResponse`.
+pub fn html_response(status: u16, html_body: str) -> HttpResponse fails { HttpError } {
+    let headers = HeaderMap.new()
+    headers.set("Content-Type", "text/html; charset=utf-8")?
+    let b: [u8] = html_body
+    HttpResponse { status, headers, body: b.to_vec() }
+}
+
+/// Creates a redirect `HttpResponse` (e.g. `302`, `303`, `307`, `308`).
+pub fn redirect_response(status: u16, location: str) -> HttpResponse fails { HttpError } {
+    let headers = HeaderMap.new()
+    headers.set("Location", location)?
+    HttpResponse { status, headers, body: Vec.new() }
+}

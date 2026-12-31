@@ -1,0 +1,106 @@
+// Pure Blood Finite State Machine / workflow engine with guards, audit log,
+// and Mermaid `stateDiagram-v2` export (`caps: []`, Wasm-ready).
+
+/// Errors returned by FSM transitions.
+@derive(Copy, Eq, Show)
+pub enum FsmError {
+    InvalidTransition
+    GuardRejected
+}
+
+/// Allowed state transition rule `(from, event) -> to`.
+@derive(Eq, Show)
+pub struct TransitionRule {
+    pub from_state: str
+    pub event: str
+    pub to_state: str
+}
+
+/// Immutable audit record emitted for every successful transition.
+@derive(Eq, Show)
+pub struct AuditEntry {
+    pub from_state: str
+    pub event: str
+    pub to_state: str
+    pub actor: str
+    pub timestamp: u64
+}
+
+/// Typed string-state workflow engine with audit history.
+pub struct StateMachine {
+    pub current: str
+    pub rules: Vec<TransitionRule>
+    pub audit: Vec<AuditEntry>
+}
+
+/// Creates a new `StateMachine` starting at `initial_state`.
+pub fn StateMachine.new(initial_state: str) -> StateMachine {
+    StateMachine {
+        current: initial_state.clone(),
+        rules: Vec.new(),
+        audit: Vec.new(),
+    }
+}
+
+/// Registers an allowed transition `(from_state, event) -> to_state`.
+pub fn StateMachine.allow(mut sm: StateMachine, from_state: str, event: str, to_state: str) {
+    sm.rules.push(TransitionRule {
+        from_state: from_state.clone(),
+        event: event.clone(),
+        to_state: to_state.clone(),
+    })
+}
+
+/// Returns `true` if `event` is valid from the current state.
+pub fn StateMachine.can_apply(sm: StateMachine, event: str) -> bool {
+    for i in 0..sm.rules.len() {
+        if sm.rules[i].from_state == sm.current && sm.rules[i].event == event {
+            return true
+        }
+    }
+    false
+}
+
+/// Applies `event` if valid and `guard_ok` is true; appends an immutable `AuditEntry`.
+pub fn StateMachine.apply(
+    mut sm: StateMachine,
+    event: str,
+    guard_ok: bool,
+    actor: str,
+    timestamp: u64,
+) -> str fails { FsmError } {
+    let target_opt: Option<str> = .None
+    for i in 0..sm.rules.len() {
+        if sm.rules[i].from_state == sm.current && sm.rules[i].event == event {
+            target_opt = .Some(sm.rules[i].to_state.clone())
+            break
+        }
+    }
+    let next = match target_opt {
+        .Some(t) => t
+        .None => { fail .InvalidTransition }
+    }
+    if !guard_ok {
+        fail .GuardRejected
+    }
+    let prev = sm.current.clone()
+    sm.current = next.clone()
+    sm.audit.push(AuditEntry {
+        from_state: prev,
+        event: event.clone(),
+        to_state: next.clone(),
+        actor: actor.clone(),
+        timestamp,
+    })
+    next
+}
+
+/// Exports the state machine graph as a Mermaid `stateDiagram-v2` block.
+pub fn StateMachine.to_mermaid(sm: StateMachine) -> str {
+    let out = "stateDiagram-v2\n"
+    for i in 0..sm.rules.len() {
+        let r = sm.rules[i]
+        out.push("    ${r.from_state} --> ${r.to_state}: ${r.event}\n")
+    }
+    out
+}

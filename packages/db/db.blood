@@ -1,0 +1,244 @@
+// Pure Blood dialect-agnostic parameterized SQL query builder & migration planner.
+// Zero FFI, `caps: []`, Wasm-ready.
+// Security invariant: ALL user values are emitted as bound placeholders (`?` or `$N`),
+// never interpolated directly into SQL strings. Identifiers are strictly validated.
+
+/// Errors raised by SQL identifier validation or migration planning.
+@derive(Copy, Eq, Show)
+pub enum DbError {
+    InvalidIdentifier
+    EmptyTable
+    EmptyColumns
+    InvalidMigrationVersion
+    DuplicateMigration
+    ChecksumMismatch
+}
+
+/// SQL placeholder style (`Question` for SQLite/MySQL, `Dollar` for PostgreSQL).
+@derive(Copy, Eq, Show)
+pub enum Dialect {
+    Sqlite
+    Postgres
+}
+
+/// Bound parameter value attached to a compiled SQL query.
+@derive(Eq, Show)
+pub enum SqlParam {
+    Text { value: str }
+    Int { value: i64 }
+    Bool { value: bool }
+    Null
+}
+
+/// Compiled parameterized SQL statement ready for any driver (`bsqlite`, `pg`, `sql`).
+pub struct CompiledQuery {
+    pub sql: str
+    pub params: Vec<SqlParam>
+}
+
+/// `WHERE` predicate condition using bound parameters.
+@derive(Eq, Show)
+pub struct WhereClause {
+    pub column: str
+    pub op: str
+    pub param: SqlParam
+}
+
+/// Parameterized `SELECT` builder.
+pub struct SelectBuilder {
+    pub table: str
+    pub columns: Vec<str>
+    pub wheres: Vec<WhereClause>
+    pub order_by: str
+    pub order_desc: bool
+    pub limit_opt: Option<u64>
+    pub offset_opt: Option<u64>
+}
+
+/// Single migration entry with SHA-256 checksum drift detection.
+@derive(Eq, Show)
+pub struct Migration {
+    pub version: u64
+    pub name: str
+    pub up_sql: str
+    pub down_sql: str
+    pub checksum: str
+}
+
+/// Strictly validates an ASCII SQL identifier (`[A-Za-z_][A-Za-z0-9_]*`, max 63 bytes).
+pub fn validate_ident(name: str) fails { DbError } {
+    let raw: [u8] = name
+    if raw.len() == 0 || raw.len() > 63 {
+        fail .InvalidIdentifier
+    }
+    let first = raw[0]
+    let first_ok = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_'
+    if !first_ok {
+        fail .InvalidIdentifier
+    }
+    for i in 1..raw.len() {
+        let b = raw[i]
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+        if !ok {
+            fail .InvalidIdentifier
+        }
+    }
+}
+
+fn validate_op(op: str) fails { DbError } {
+    if op == "=" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" || op == "LIKE" {
+        return
+    }
+    fail .InvalidIdentifier
+}
+
+fn placeholder(dialect: Dialect, idx: u64) -> str {
+    match dialect {
+        .Sqlite => "?"
+        .Postgres => "$$${idx}"
+    }
+}
+
+/// Creates a new `SELECT` builder for `table`.
+pub fn SelectBuilder.from(table: str) -> SelectBuilder {
+    SelectBuilder {
+        table: table.clone(),
+        columns: Vec.new(),
+        wheres: Vec.new(),
+        order_by: "",
+        order_desc: false,
+        limit_opt: .None,
+        offset_opt: .None,
+    }
+}
+
+/// Adds a column to project (empty list defaults to `*`).
+pub fn SelectBuilder.select(mut q: SelectBuilder, col: str) {
+    q.columns.push(col.clone())
+}
+
+/// Adds a bound `WHERE` predicate (zero SQL injection).
+pub fn SelectBuilder.where_eq(mut q: SelectBuilder, col: str, move param: SqlParam) {
+    q.wheres.push(WhereClause {
+        column: col.clone(),
+        op: "=",
+        param: move param,
+    })
+}
+
+/// Adds a bound `WHERE col op param` predicate.
+pub fn SelectBuilder.where_op(mut q: SelectBuilder, col: str, op: str, move param: SqlParam) {
+    q.wheres.push(WhereClause {
+        column: col.clone(),
+        op: op.clone(),
+        param: move param,
+    })
+}
+
+/// Compiles the `SELECT` statement into parameterized SQL for `dialect`.
+pub fn SelectBuilder.compile(q: SelectBuilder, dialect: Dialect) -> CompiledQuery fails { DbError } {
+    validate_ident(q.table)?
+    let out = "SELECT "
+    if q.columns.len() == 0 {
+        out.push("*")
+    } else {
+        for i in 0..q.columns.len() {
+            validate_ident(q.columns[i])?
+            if i > 0 { out.push(", ") }
+            out.push(q.columns[i])
+        }
+    }
+    out.push(" FROM ${q.table}")
+    let params: Vec<SqlParam> = Vec.new()
+    if q.wheres.len() > 0 {
+        out.push(" WHERE ")
+        for i in 0..q.wheres.len() {
+            let w = q.wheres[i]
+            validate_ident(w.column)?
+            validate_op(w.op)?
+            if i > 0 { out.push(" AND ") }
+            let ph = placeholder(dialect, params.len() + 1)
+            out.push("${w.column} ${w.op} ${ph}")
+            params.push(match w.param {
+                .Text { value } => SqlParam.Text { value: value.clone() }
+                .Int { value } => SqlParam.Int { value }
+                .Bool { value } => SqlParam.Bool { value }
+                .Null => SqlParam.Null
+            })
+        }
+    }
+    if q.order_by.len() > 0 {
+        validate_ident(q.order_by)?
+        let dir = if q.order_desc { "DESC" } else { "ASC" }
+        out.push(" ORDER BY ${q.order_by} ${dir}")
+    }
+    if q.limit_opt is .Some(lim) {
+        let ph = placeholder(dialect, params.len() + 1)
+        out.push(" LIMIT ${ph}")
+        params.push(.Int { value: lim.to_i64() })
+    }
+    if q.offset_opt is .Some(off) {
+        let ph = placeholder(dialect, params.len() + 1)
+        out.push(" OFFSET ${ph}")
+        params.push(.Int { value: off.to_i64() })
+    }
+    CompiledQuery { sql: out, params }
+}
+
+/// Computes a deterministic SHA-256 checksum for a migration's `up_sql`.
+pub fn migration_checksum(up_sql: str) -> str {
+    let b: [u8] = up_sql
+    std.enc.hex_32(std.crypto.sha256(b))
+}
+
+/// Constructs a validated `Migration` with auto-computed SHA-256 checksum.
+pub fn Migration.new(version: u64, name: str, up_sql: str, down_sql: str) -> Migration fails { DbError } {
+    if version == 0 || name.len() == 0 {
+        fail .InvalidMigrationVersion
+    }
+    Migration {
+        version,
+        name: name.clone(),
+        up_sql: up_sql.clone(),
+        down_sql: down_sql.clone(),
+        checksum: migration_checksum(up_sql),
+    }
+}
+
+/// Validates migration ordering/duplicates and detects checksum drift against applied checksums.
+pub fn plan_pending_migrations(
+    all: [Migration],
+    applied_versions: [u64],
+    applied_checksums: [str],
+) -> Vec<u64> fails { DbError } {
+    // Reject duplicate versions
+    for i in 0..all.len() {
+        for j in (i + 1)..all.len() {
+            if all[i].version == all[j].version {
+                fail .DuplicateMigration
+            }
+        }
+    }
+    let pending: Vec<u64> = Vec.new()
+    for i in 0..all.len() {
+        let m = all[i]
+        let found_idx: Option<u64> = .None
+        for a in 0..applied_versions.len() {
+            if applied_versions[a] == m.version {
+                found_idx = .Some(a)
+                break
+            }
+        }
+        if found_idx is .Some(a) {
+            if a < applied_checksums.len() && applied_checksums[a] != m.checksum {
+                fail .ChecksumMismatch
+            }
+        } else {
+            pending.push(m.version)
+        }
+    }
+    pending
+}

@@ -1,0 +1,37 @@
+// Benchmarks for heme/router dispatch performance.
+
+pub fn bench_router_dispatch_static(mut b: std.perf.Bencher) -> u64 {
+    let r = Router.new(.Strip)
+    for i in 0..50 {
+        r.add("GET", "/api/v1/resource_${i}/list", i, "") catch {
+            RouterError.InvalidPattern | RouterError.DuplicateRoute | RouterError.ConflictingParam | RouterError.WildcardNotLast | RouterError.UnknownRouteName | RouterError.MissingParam | RouterError.InvalidParamType => {
+                assert(false)
+            }
+        }
+    }
+    let acc: u64 = 0
+    while b.step() {
+        match r.dispatch("GET", "/api/v1/resource_25/list") {
+            .Found { handler_id, .. } => { acc = acc.wrapping_add(handler_id) }
+            _ => {}
+        }
+    }
+    acc
+}
+
+pub fn bench_router_dispatch_param(mut b: std.perf.Bencher) -> u64 {
+    let r = Router.new(.Strip)
+    r.add("GET", "/api/v1/courses/:slug:slug/lessons/:id:u64", 42, "lesson.show") catch {
+        RouterError.InvalidPattern | RouterError.DuplicateRoute | RouterError.ConflictingParam | RouterError.WildcardNotLast | RouterError.UnknownRouteName | RouterError.MissingParam | RouterError.InvalidParamType => {
+            assert(false)
+        }
+    }
+    let acc: u64 = 0
+    while b.step() {
+        match r.dispatch("GET", "/api/v1/courses/blood-101/lessons/7") {
+            .Found { handler_id, .. } => { acc = acc.wrapping_add(handler_id) }
+            _ => {}
+        }
+    }
+    acc
+}

@@ -1,0 +1,47 @@
+// Benchmarks for heme/webhook signing and verification hot paths.
+
+pub fn bench_verify_github(mut b: std.perf.Bencher) -> u64 {
+    let secret: [u8] = "It's a Secret to Everybody"
+    let body: [u8] = "Hello, World!"
+    let header = "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17"
+    let acc: u64 = 0
+    while b.step() {
+        verify_github(secret, body, header) catch {
+            WebhookError.InvalidSecret | WebhookError.InvalidSignature | WebhookError.SignatureMismatch | WebhookError.TimestampExpired | WebhookError.TimestampInFuture | WebhookError.MissingTimestamp | WebhookError.MalformedHeader | WebhookError.ReplayDetected => {
+                assert(false)
+            }
+        }
+        acc = acc.wrapping_add(1)
+    }
+    acc
+}
+
+pub fn bench_verify_stripe_dual(mut b: std.perf.Bencher) -> u64 {
+    let secret: [u8] = "whsec_new_secret"
+    let body: [u8] = "{\"id\":\"evt_1\",\"type\":\"payment.succeeded\"}"
+    let ts: u64 = 1700000000
+    let sig_old = sign_generic("whsec_old_secret", ts, body) catch {
+        WebhookError.InvalidSecret | WebhookError.InvalidSignature | WebhookError.SignatureMismatch | WebhookError.TimestampExpired | WebhookError.TimestampInFuture | WebhookError.MissingTimestamp | WebhookError.MalformedHeader | WebhookError.ReplayDetected => {
+            assert(false)
+            ""
+        }
+    }
+    let sig_new = sign_generic(secret, ts, body) catch {
+        WebhookError.InvalidSecret | WebhookError.InvalidSignature | WebhookError.SignatureMismatch | WebhookError.TimestampExpired | WebhookError.TimestampInFuture | WebhookError.MissingTimestamp | WebhookError.MalformedHeader | WebhookError.ReplayDetected => {
+            assert(false)
+            ""
+        }
+    }
+    let header = "t=${ts},v1=${sig_old},v1=${sig_new}"
+    let tol = Tolerance.default()
+    let acc: u64 = 0
+    while b.step() {
+        verify_stripe(secret, body, header, ts + 5, tol) catch {
+            WebhookError.InvalidSecret | WebhookError.InvalidSignature | WebhookError.SignatureMismatch | WebhookError.TimestampExpired | WebhookError.TimestampInFuture | WebhookError.MissingTimestamp | WebhookError.MalformedHeader | WebhookError.ReplayDetected => {
+                assert(false)
+            }
+        }
+        acc = acc.wrapping_add(1)
+    }
+    acc
+}

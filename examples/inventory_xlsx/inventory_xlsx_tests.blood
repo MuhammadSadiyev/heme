@@ -1,0 +1,24 @@
+// Real integration example 4: Ombor & Hisobot workflow.
+// Wires: db migrations + observability + testkit + cli scaffold.
+
+test "Inventory workflow: migrations, redacted logs, readiness, TestClient, CLI scaffold" {
+    let m1 = Migration.new(1, "stock_items", "CREATE TABLE stock_items (id INTEGER PRIMARY KEY, sku TEXT);", "DROP TABLE stock_items;")?
+    let all: [Migration; 1] = [m1]
+    let pending = plan_pending_migrations(all, [], [])?
+    assert(pending.len() == 1 && pending[0] == 1)
+
+    assert(redact_field("Authorization", "Bearer topsecret") == "[REDACTED]")
+    let hist = LatencyHistogram.new()
+    hist.observe(450)
+    assert(hist.le_1ms == 1)
+    let checks: [HealthCheck; 1] = [HealthCheck { name: "db", healthy: true, detail: "ok" }]
+    let (status, _body) = readiness_report(checks)
+    assert(status == 200)
+
+    let client = TestClient.new("http://inventory.local")
+    let _req = client.build_request("GET", "/api/v1/stock", "")
+    assert_status(MockResponse { status: 200, content_type: "application/json", body: "{\"items\":[]}" }, 200)
+
+    let files = generate_scaffold("inventory_app", .FullStack)
+    assert(files.len() == 3)
+}

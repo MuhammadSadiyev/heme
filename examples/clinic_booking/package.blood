@@ -1,0 +1,10 @@
+Package {
+    name: "example_clinic_booking"
+    version: "1.0.0"
+    caps: []
+    test_deps: [
+        Dep { name: "fsm" },
+        Dep { name: "queue" },
+        Dep { name: "sse_ws" },
+    ]
+}

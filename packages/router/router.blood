@@ -1,0 +1,488 @@
+// Pure Blood transport-agnostic HTTP Router with a segment radix trie.
+// Supports static > typed param (`:id:u64`, `:slug:slug`) > param (`:name`) > wildcard (`*path`),
+// boot-time conflict detection, trailing-slash policy, 405 + `Allow`, named reverse `url_for`,
+// and nested route groups. Zero FFI, `caps: []`, Wasm-ready.
+
+/// Errors raised when registering routes or generating reverse URLs.
+@derive(Copy, Eq, Show)
+pub enum RouterError {
+    InvalidPattern
+    DuplicateRoute
+    ConflictingParam
+    WildcardNotLast
+    UnknownRouteName
+    MissingParam
+    InvalidParamType
+}
+
+/// Type constraint for parametric segments (`:id:u64`, `:slug:slug`, `:name`).
+@derive(Copy, Eq, Show)
+pub enum ParamKind {
+    Any
+    U64
+    Slug
+}
+
+/// Trailing-slash handling policy during route matching.
+@derive(Copy, Eq, Show)
+pub enum TrailingSlashPolicy {
+    Strict
+    Strip
+}
+
+/// Captured route parameter name/value pair.
+@derive(Eq, Show)
+pub struct RouteParam {
+    pub name: str
+    pub value: str
+}
+
+/// Registered route handler binding inside a trie node.
+@derive(Eq, Show)
+pub struct MethodBinding {
+    pub method: str
+    pub handler_id: u64
+    pub route_name: str
+}
+
+/// Single node in the router segment trie.
+pub struct RouteNode {
+    pub segment: str
+    pub static_children: Vec<u64>
+    pub param_child: Option<u64>
+    pub param_name: str
+    pub param_kind: ParamKind
+    pub wildcard_child: Option<u64>
+    pub wildcard_name: str
+    pub bindings: Vec<MethodBinding>
+}
+
+/// Named route metadata used by `url_for` reverse URL generation.
+@derive(Eq, Show)
+pub struct NamedRoute {
+    pub name: str
+    pub pattern: str
+}
+
+/// Outcome of matching a `(method, path)` against a `Router`.
+@derive(Eq, Show)
+pub enum MatchResult {
+    Found { handler_id: u64, route_name: str, params: Vec<RouteParam> }
+    MethodNotAllowed { allow: str }
+    NotFound
+}
+
+/// Compiled segment-trie HTTP router.
+pub struct Router {
+    pub nodes: Vec<RouteNode>
+    pub named: Vec<NamedRoute>
+    pub trailing_slash: TrailingSlashPolicy
+}
+
+fn empty_node(segment: str) -> RouteNode {
+    RouteNode {
+        segment: segment.clone(),
+        static_children: Vec.new(),
+        param_child: .None,
+        param_name: "",
+        param_kind: .Any,
+        wildcard_child: .None,
+        wildcard_name: "",
+        bindings: Vec.new(),
+    }
+}
+
+/// Creates a new empty `Router` with the given trailing-slash policy.
+pub fn Router.new(trailing_slash: TrailingSlashPolicy) -> Router {
+    let nodes: Vec<RouteNode> = Vec.new()
+    nodes.push(empty_node(""))
+    Router {
+        nodes,
+        named: Vec.new(),
+        trailing_slash,
+    }
+}
+
+fn rt_slice_str(raw: [u8], start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(raw[i])
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+fn rt_split_segments(path: str, trailing_slash: TrailingSlashPolicy) -> Vec<str> {
+    let raw: [u8] = path
+    let end = raw.len()
+    if trailing_slash is .Strip {
+        while end > 1 && raw[end - 1] == '/' {
+            end -= 1
+        }
+    }
+    let segs: Vec<str> = Vec.new()
+    if end == 0 || (end == 1 && raw[0] == '/') {
+        return segs
+    }
+    let pos: u64 = if raw[0] == '/' { 1 } else { 0 }
+    while pos < end {
+        let next = pos
+        while next < end && raw[next] != '/' {
+            next += 1
+        }
+        segs.push(rt_slice_str(raw, pos, next))
+        if next == end {
+            break
+        }
+        pos = next + 1
+    }
+    segs
+}
+
+fn parse_param_spec(seg: str) -> (str, ParamKind) fails { RouterError } {
+    let raw: [u8] = seg
+    if raw.len() < 2 {
+        fail .InvalidPattern
+    }
+    let colon: u64 = 0
+    for i in 1..raw.len() {
+        if raw[i] == ':' {
+            colon = i
+            break
+        }
+    }
+    if colon == 0 {
+        return (rt_slice_str(raw, 1, raw.len()), .Any)
+    }
+    let name = rt_slice_str(raw, 1, colon)
+    let kind_s = rt_slice_str(raw, colon + 1, raw.len())
+    if name.len() == 0 {
+        fail .InvalidPattern
+    }
+    let kind = if kind_s == "u64" {
+        ParamKind.U64
+    } else if kind_s == "slug" {
+        ParamKind.Slug
+    } else if kind_s == "any" {
+        ParamKind.Any
+    } else {
+        fail .InvalidParamType
+    }
+    (name, kind)
+}
+
+fn is_valid_param_value(val: str, kind: ParamKind) -> bool {
+    let raw: [u8] = val
+    if raw.len() == 0 {
+        return false
+    }
+    match kind {
+        .Any => true
+        .U64 => {
+            for b in raw {
+                if b < '0' || b > '9' {
+                    return false
+                }
+            }
+            true
+        }
+        .Slug => {
+            for b in raw {
+                let ok = (b >= 'a' && b <= 'z')
+                    || (b >= '0' && b <= '9')
+                    || b == '-' || b == '_'
+                if !ok {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+/// Joins a group prefix and sub-path into a single normalized route pattern.
+pub fn join_route_prefix(prefix: str, pattern: str) -> str {
+    let pb: [u8] = prefix
+    let patb: [u8] = pattern
+    let pe = pb.len()
+    while pe > 0 && pb[pe - 1] == '/' {
+        pe -= 1
+    }
+    let clean_p = rt_slice_str(pb, 0, pe)
+    if patb.len() == 0 || (patb.len() == 1 && patb[0] == '/') {
+        if clean_p.len() == 0 {
+            return "/"
+        }
+        return clean_p
+    }
+    if patb[0] == '/' {
+        return "${clean_p}${pattern}"
+    }
+    "${clean_p}/${pattern}"
+}
+
+/// Registers a route `(method, pattern) -> handler_id` with optional reverse-URL `route_name`.
+pub fn Router.add(
+    mut r: Router,
+    method: str,
+    pattern: str,
+    handler_id: u64,
+    route_name: str,
+) fails { RouterError } {
+    let pb: [u8] = pattern
+    if pb.len() == 0 || pb[0] != '/' {
+        fail .InvalidPattern
+    }
+    let segs = rt_split_segments(pattern, r.trailing_slash)
+    let cur: u64 = 0
+    for i in 0..segs.len() {
+        let seg = segs[i]
+        let sb: [u8] = seg
+        if sb.len() == 0 {
+            fail .InvalidPattern
+        }
+        if sb[0] == '*' {
+            if i + 1 != segs.len() {
+                fail .WildcardNotLast
+            }
+            let wname = if sb.len() > 1 { rt_slice_str(sb, 1, sb.len()) } else { "path" }
+            if r.nodes[cur].wildcard_child is .Some(existing) {
+                if r.nodes[cur].wildcard_name != wname {
+                    fail .ConflictingParam
+                }
+                cur = existing
+            } else {
+                let nid = r.nodes.len()
+                r.nodes.push(empty_node("*"))
+                r.nodes[cur].wildcard_child = .Some(nid)
+                r.nodes[cur].wildcard_name = wname
+                cur = nid
+            }
+        } else if sb[0] == ':' {
+            let (pname, pkind) = parse_param_spec(seg)?
+            if r.nodes[cur].param_child is .Some(existing) {
+                if r.nodes[cur].param_name != pname || r.nodes[cur].param_kind != pkind {
+                    fail .ConflictingParam
+                }
+                cur = existing
+            } else {
+                let nid = r.nodes.len()
+                r.nodes.push(empty_node(":"))
+                r.nodes[cur].param_child = .Some(nid)
+                r.nodes[cur].param_name = pname
+                r.nodes[cur].param_kind = pkind
+                cur = nid
+            }
+        } else {
+            let found_opt: Option<u64> = .None
+            for c in 0..r.nodes[cur].static_children.len() {
+                let cid = r.nodes[cur].static_children[c]
+                if r.nodes[cid].segment == seg {
+                    found_opt = .Some(cid)
+                    break
+                }
+            }
+            if found_opt is .Some(cid) {
+                cur = cid
+            } else {
+                let nid = r.nodes.len()
+                r.nodes.push(empty_node(seg))
+                r.nodes[cur].static_children.push(nid)
+                cur = nid
+            }
+        }
+    }
+
+    for i in 0..r.nodes[cur].bindings.len() {
+        if r.nodes[cur].bindings[i].method == method {
+            fail .DuplicateRoute
+        }
+    }
+    r.nodes[cur].bindings.push(MethodBinding {
+        method: method.clone(),
+        handler_id,
+        route_name: route_name.clone(),
+    })
+    if route_name.len() > 0 {
+        r.named.push(NamedRoute {
+            name: route_name.clone(),
+            pattern: pattern.clone(),
+        })
+    }
+}
+
+/// Convenience helper for adding a route inside a group prefix.
+pub fn Router.add_grouped(
+    mut r: Router,
+    prefix: str,
+    method: str,
+    sub_pattern: str,
+    handler_id: u64,
+    route_name: str,
+) fails { RouterError } {
+    let full = join_route_prefix(prefix, sub_pattern)
+    r.add(method, full, handler_id, route_name)?
+}
+
+fn join_remaining(segs: Vec<str>, start: u64) -> str {
+    let out = ""
+    for i in start..segs.len() {
+        if i > start {
+            out.push("/")
+        }
+        out.push(segs[i])
+    }
+    out
+}
+
+fn match_node(
+    r: Router,
+    node_id: u64,
+    segs: Vec<str>,
+    depth: u64,
+    mut params: Vec<RouteParam>,
+) -> Option<u64> {
+    if depth == segs.len() {
+        if r.nodes[node_id].bindings.len() > 0 {
+            return .Some(node_id)
+        }
+        if r.nodes[node_id].wildcard_child is .Some(wid) {
+            if r.nodes[wid].bindings.len() > 0 {
+                params.push(RouteParam {
+                    name: r.nodes[wid].wildcard_name.clone(),
+                    value: "",
+                })
+                return .Some(wid)
+            }
+        }
+        return .None
+    }
+    let seg = segs[depth]
+
+    // 1. Static segment (highest priority)
+    for c in 0..r.nodes[node_id].static_children.len() {
+        let cid = r.nodes[node_id].static_children[c]
+        if r.nodes[cid].segment == seg {
+            if match_node(r, cid, segs, depth + 1, mut params) is .Some(hit) {
+                return .Some(hit)
+            }
+        }
+    }
+
+    // 2. Parametric segment
+    if r.nodes[node_id].param_child is .Some(pid) {
+        if is_valid_param_value(seg, r.nodes[node_id].param_kind) {
+            params.push(RouteParam {
+                name: r.nodes[node_id].param_name.clone(),
+                value: seg.clone(),
+            })
+            if match_node(r, pid, segs, depth + 1, mut params) is .Some(hit) {
+                return .Some(hit)
+            }
+            let _ = params.pop() catch {
+                std.NotFound { .. } => {
+                    assert(false)
+                    RouteParam { name: "", value: "" }
+                }
+            }
+        }
+    }
+
+    // 3. Catch-all wildcard segment (lowest priority)
+    if r.nodes[node_id].wildcard_child is .Some(wid) {
+        if r.nodes[wid].bindings.len() > 0 {
+            params.push(RouteParam {
+                name: r.nodes[node_id].wildcard_name.clone(),
+                value: join_remaining(segs, depth),
+            })
+            return .Some(wid)
+        }
+    }
+    .None
+}
+
+/// Matches `(method, path)` against the compiled trie, returning `Found`, `MethodNotAllowed`, or `NotFound`.
+pub fn Router.dispatch(r: Router, method: str, path: str) -> MatchResult {
+    let segs = rt_split_segments(path, r.trailing_slash)
+    let params: Vec<RouteParam> = Vec.new()
+    let hit_opt = match_node(r, 0, segs, 0, mut params)
+    let node_id = match hit_opt {
+        .Some(id) => id
+        .None => { return .NotFound }
+    }
+    let allow = ""
+    for i in 0..r.nodes[node_id].bindings.len() {
+        let b = r.nodes[node_id].bindings[i]
+        if b.method == method {
+            return .Found {
+                handler_id: b.handler_id,
+                route_name: b.route_name.clone(),
+                params,
+            }
+        }
+        if allow.len() > 0 {
+            allow.push(", ")
+        }
+        allow.push(b.method)
+    }
+    .MethodNotAllowed { allow }
+}
+
+fn find_param_value(params: [RouteParam], name: str) -> Option<str> {
+    for i in 0..params.len() {
+        if params[i].name == name {
+            return .Some(params[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Reverse URL generator: resolves a named route pattern substituting `params`.
+pub fn Router.url_for(r: Router, route_name: str, params: [RouteParam]) -> str fails { RouterError } {
+    let pattern_opt: Option<str> = .None
+    for i in 0..r.named.len() {
+        if r.named[i].name == route_name {
+            pattern_opt = .Some(r.named[i].pattern.clone())
+            break
+        }
+    }
+    let pattern = match pattern_opt {
+        .Some(p) => p
+        .None => { fail .UnknownRouteName }
+    }
+    let segs = rt_split_segments(pattern, .Strict)
+    if segs.len() == 0 {
+        return "/"
+    }
+    let out = ""
+    for i in 0..segs.len() {
+        let seg = segs[i]
+        let sb: [u8] = seg
+        out.push("/")
+        if sb.len() > 0 && sb[0] == ':' {
+            let (pname, pkind) = parse_param_spec(seg)?
+            let val = match find_param_value(params, pname) {
+                .Some(v) => v
+                .None => { fail .MissingParam }
+            }
+            if !is_valid_param_value(val, pkind) {
+                fail .InvalidParamType
+            }
+            out.push(val)
+        } else if sb.len() > 0 && sb[0] == '*' {
+            let wname = if sb.len() > 1 { rt_slice_str(sb, 1, sb.len()) } else { "path" }
+            let val = match find_param_value(params, wname) {
+                .Some(v) => v
+                .None => { fail .MissingParam }
+            }
+            out.push(val)
+        } else {
+            out.push(seg)
+        }
+    }
+    out
+}

@@ -1,0 +1,35 @@
+// Benchmarks for heme/adapter_http HTTP/1.1 wire codec.
+
+pub fn bench_parse_http1_get(mut b: std.perf.Bencher) -> u64 {
+    let raw: [u8] = "GET /api/v1/courses/blood-101?page=1 HTTP/1.1\r\nHost: api.heme.dev\r\nAccept: application/json\r\nConnection: keep-alive\r\n\r\n"
+    let lim = WireLimits.default()
+    let acc: u64 = 0
+    while b.step() {
+        let req = parse_http1_request(raw, lim) catch {
+            AdapterError.MalformedRequestLine | AdapterError.UnsupportedMethod | AdapterError.UnsupportedVersion | AdapterError.MissingHostHeader | AdapterError.DuplicateContentLength | AdapterError.InvalidContentLength | AdapterError.InvalidChunkedBody | AdapterError.HeaderTooLarge | AdapterError.BodyTooLarge | AdapterError.UriTooLong | AdapterError.HeaderInjection | AdapterError.IncompleteRequest => {
+                assert(false)
+                WireRequest { method: "", path: "", raw_query: "", version: "", keep_alive: false, headers: Vec.new(), body: Vec.new() }
+            }
+        }
+        acc = acc.wrapping_add(req.path.len())
+    }
+    acc
+}
+
+pub fn bench_encode_http1_response(mut b: std.perf.Bencher) -> u64 {
+    let hdrs: Vec<WireHeader> = Vec.new()
+    hdrs.push(WireHeader { name: "Content-Type", value: "application/json" })
+    let body: [u8] = "{\"ok\":true,\"data\":[]}"
+    let resp = WireResponse { status: 200, reason: "OK", headers: hdrs, body: body.to_vec() }
+    let acc: u64 = 0
+    while b.step() {
+        let wire: Vec<u8> = encode_http1_response(resp, true) catch {
+            AdapterError.MalformedRequestLine | AdapterError.UnsupportedMethod | AdapterError.UnsupportedVersion | AdapterError.MissingHostHeader | AdapterError.DuplicateContentLength | AdapterError.InvalidContentLength | AdapterError.InvalidChunkedBody | AdapterError.HeaderTooLarge | AdapterError.BodyTooLarge | AdapterError.UriTooLong | AdapterError.HeaderInjection | AdapterError.IncompleteRequest => {
+                assert(false)
+                Vec.new()
+            }
+        }
+        acc = acc.wrapping_add(wire.len())
+    }
+    acc
+}

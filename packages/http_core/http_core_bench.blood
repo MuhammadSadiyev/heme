@@ -1,0 +1,42 @@
+// Benchmarks for heme/http_core hot paths.
+
+pub fn bench_query_parse(mut b: std.perf.Bencher) -> u64 {
+    let q = "?page=2&per_page=50&sort=created_at&tag=blood&tag=wasm&search=salom+dunyo"
+    let acc: u64 = 0
+    while b.step() {
+        let parsed = QueryParams.parse(q)
+        acc = acc.wrapping_add(parsed.pairs.len())
+    }
+    acc
+}
+
+pub fn bench_header_set_get(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let m = HeaderMap.new()
+        m.set("Content-Type", "application/json") catch {
+            HttpError.InvalidHeaderName | HttpError.InvalidHeaderValue | HttpError.HeaderInjection | HttpError.TooManyHeaders | HttpError.HeaderTooLarge | HttpError.InvalidUrl | HttpError.PathTraversal | HttpError.InvalidCookie | HttpError.InvalidMultipart | HttpError.PartLimitExceeded | HttpError.BodyTooLarge | HttpError.InvalidRange => {
+                assert(false)
+            }
+        }
+        m.set("X-Request-Id", "01JABCDEF1234567890") catch {
+            HttpError.InvalidHeaderName | HttpError.InvalidHeaderValue | HttpError.HeaderInjection | HttpError.TooManyHeaders | HttpError.HeaderTooLarge | HttpError.InvalidUrl | HttpError.PathTraversal | HttpError.InvalidCookie | HttpError.InvalidMultipart | HttpError.PartLimitExceeded | HttpError.BodyTooLarge | HttpError.InvalidRange => {
+                assert(false)
+            }
+        }
+        if m.get("content-type") is .Some(v) {
+            acc = acc.wrapping_add(v.len())
+        }
+    }
+    acc
+}
+
+pub fn bench_cookie_parse(mut b: std.perf.Bencher) -> u64 {
+    let hdr = "sid=01JABCDEF123456; csrf=xyz987654; theme=dark; lang=uz"
+    let acc: u64 = 0
+    while b.step() {
+        let cs = parse_cookie_header(hdr)
+        acc = acc.wrapping_add(cs.len())
+    }
+    acc
+}

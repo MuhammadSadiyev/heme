@@ -1,0 +1,459 @@
+// Pure Blood HTTP/1.1 wire parser/serializer and trusted-proxy adapter (`caps: []`, Wasm-ready).
+// Bridges raw TCP/TLS byte streams into `heme/http_core`, `heme/router`, and `heme/middleware`
+// without tying framework core to Blood pre-alpha runtime internals.
+// Defenses: CRLF/NUL injection, duplicate Content-Length smuggling rejection, header/URI/body
+// limits, bounded chunked decoding, and right-to-left trusted-proxy `X-Forwarded-For` extraction.
+
+/// Errors returned by HTTP/1.1 wire parsing or serialization.
+@derive(Copy, Eq, Show)
+pub enum AdapterError {
+    MalformedRequestLine
+    UnsupportedMethod
+    UnsupportedVersion
+    MissingHostHeader
+    DuplicateContentLength
+    InvalidContentLength
+    InvalidChunkedBody
+    HeaderTooLarge
+    BodyTooLarge
+    UriTooLong
+    HeaderInjection
+    IncompleteRequest
+}
+
+/// Wire limits enforced during HTTP/1.1 request parsing.
+@derive(Copy, Eq, Show)
+pub struct WireLimits {
+    pub max_uri_bytes: u64
+    pub max_header_bytes: u64
+    pub max_headers: u64
+    pub max_body_bytes: u64
+}
+
+/// Parsed raw HTTP/1.1 header pair.
+@derive(Eq, Show)
+pub struct WireHeader {
+    pub name: str
+    pub value: str
+}
+
+/// Parsed transport-agnostic HTTP/1.1 request.
+pub struct WireRequest {
+    pub method: str
+    pub path: str
+    pub raw_query: str
+    pub version: str
+    pub keep_alive: bool
+    pub headers: Vec<WireHeader>
+    pub body: Vec<u8>
+}
+
+/// Parsed/serializable transport-agnostic HTTP/1.1 response.
+pub struct WireResponse {
+    pub status: u16
+    pub reason: str
+    pub headers: Vec<WireHeader>
+    pub body: Vec<u8>
+}
+
+/// Safe production wire limits (`8 KiB` URI, `32 KiB` headers, `128` headers, `2 MiB` body).
+pub fn WireLimits.default() -> WireLimits {
+    WireLimits {
+        max_uri_bytes: 8192,
+        max_header_bytes: 32768,
+        max_headers: 128,
+        max_body_bytes: 2097152,
+    }
+}
+
+fn ad_slice_str(raw: [u8], start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(raw[i])
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+fn ad_eq_ci(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() {
+        return false
+    }
+    for i in 0..ab.len() {
+        let x = if ab[i] >= 'A' && ab[i] <= 'Z' { ab[i] + 32 } else { ab[i] }
+        let y = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32 } else { bb[i] }
+        if x != y {
+            return false
+        }
+    }
+    true
+}
+
+fn ad_trim(raw: [u8], start: u64, end: u64) -> (u64, u64) {
+    let s = start
+    let e = end
+    while s < e && (raw[s] == ' ' || raw[s] == '\t') {
+        s += 1
+    }
+    while e > s && (raw[e - 1] == ' ' || raw[e - 1] == '\t') {
+        e -= 1
+    }
+    (s, e)
+}
+
+fn ad_parse_u64(raw: [u8], start: u64, end: u64) -> Option<u64> {
+    if end <= start {
+        return .None
+    }
+    let val: u64 = 0
+    for i in start..end {
+        let b = raw[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        val = val * 10 + d
+    }
+    .Some(val)
+}
+
+fn ad_parse_hex_u64(raw: [u8], start: u64, end: u64) -> Option<u64> {
+    if end <= start {
+        return .None
+    }
+    let val: u64 = 0
+    for i in start..end {
+        let b = raw[i]
+        let nib: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10).to_u64()
+        } else {
+            return .None
+        }
+        if val > (std.u64.MAX >> 4) {
+            return .None
+        }
+        val = (val << 4) | nib
+    }
+    .Some(val)
+}
+
+fn ad_find_crlf_crlf(raw: [u8]) -> Option<u64> {
+    if raw.len() < 4 {
+        return .None
+    }
+    let limit = raw.len() - 3
+    for i in 0..limit {
+        if raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn ad_is_valid_method(m: str) -> bool {
+    m == "GET" || m == "HEAD" || m == "POST" || m == "PUT"
+        || m == "PATCH" || m == "DELETE" || m == "OPTIONS"
+        || m == "TRACE" || m == "CONNECT"
+}
+
+fn ad_decode_chunked(raw: [u8], start: u64, max_body: u64) -> Vec<u8> fails { AdapterError } {
+    let out: Vec<u8> = Vec.new()
+    let pos = start
+    while true {
+        let line_end = pos
+        while line_end + 1 < raw.len() && !(raw[line_end] == '\r' && raw[line_end + 1] == '\n') {
+            line_end += 1
+        }
+        if line_end + 1 >= raw.len() {
+            fail .IncompleteRequest
+        }
+        let size_end = pos
+        while size_end < line_end && raw[size_end] != ';' {
+            size_end += 1
+        }
+        let (ss, se) = ad_trim(raw, pos, size_end)
+        let chunk_len = match ad_parse_hex_u64(raw, ss, se) {
+            .Some(n) => n
+            .None => { fail .InvalidChunkedBody }
+        }
+        pos = line_end + 2
+        if chunk_len == 0 {
+            if pos + 2 > raw.len() || raw[pos] != '\r' || raw[pos + 1] != '\n' {
+                fail .InvalidChunkedBody
+            }
+            return out
+        }
+        if chunk_len > max_body || out.len() + chunk_len > max_body {
+            fail .BodyTooLarge
+        }
+        if pos + chunk_len + 2 > raw.len() {
+            fail .IncompleteRequest
+        }
+        for i in 0..chunk_len {
+            out.push(raw[pos + i])
+        }
+        pos += chunk_len
+        if raw[pos] != '\r' || raw[pos + 1] != '\n' {
+            fail .InvalidChunkedBody
+        }
+        pos += 2
+    }
+    out
+}
+
+/// Parses a complete raw HTTP/1.x request buffer with smuggling, CRLF, and size defenses.
+pub fn parse_http1_request(raw: [u8], limits: WireLimits) -> WireRequest fails { AdapterError } {
+    let hdr_end = match ad_find_crlf_crlf(raw) {
+        .Some(p) => p
+        .None => {
+            if raw.len() > limits.max_header_bytes {
+                fail .HeaderTooLarge
+            }
+            fail .IncompleteRequest
+        }
+    }
+    if hdr_end > limits.max_header_bytes {
+        fail .HeaderTooLarge
+    }
+
+    // Request line: METHOD SP target SP HTTP/1.x
+    let rl_end: u64 = 0
+    while rl_end + 1 < hdr_end && !(raw[rl_end] == '\r' && raw[rl_end + 1] == '\n') {
+        rl_end += 1
+    }
+    if rl_end >= hdr_end {
+        // single request line with no headers
+        rl_end = hdr_end
+    }
+    let sp1: u64 = 0
+    while sp1 < rl_end && raw[sp1] != ' ' {
+        sp1 += 1
+    }
+    if sp1 == 0 || sp1 >= rl_end {
+        fail .MalformedRequestLine
+    }
+    let sp2 = sp1 + 1
+    while sp2 < rl_end && raw[sp2] != ' ' {
+        sp2 += 1
+    }
+    if sp2 <= sp1 + 1 || sp2 >= rl_end {
+        fail .MalformedRequestLine
+    }
+    let method = ad_slice_str(raw, 0, sp1)
+    if !ad_is_valid_method(method) {
+        fail .UnsupportedMethod
+    }
+    let target_len = sp2 - (sp1 + 1)
+    if target_len > limits.max_uri_bytes {
+        fail .UriTooLong
+    }
+    let target = ad_slice_str(raw, sp1 + 1, sp2)
+    let version = ad_slice_str(raw, sp2 + 1, rl_end)
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        fail .UnsupportedVersion
+    }
+
+    let tb: [u8] = target
+    let q_idx: u64 = tb.len()
+    for i in 0..tb.len() {
+        if tb[i] == 0 || tb[i] == '\r' || tb[i] == '\n' {
+            fail .MalformedRequestLine
+        }
+        if tb[i] == '?' && q_idx == tb.len() {
+            q_idx = i
+        }
+    }
+    let path = ad_slice_str(tb, 0, q_idx)
+    let raw_query = if q_idx < tb.len() {
+        ad_slice_str(tb, q_idx + 1, tb.len())
+    } else {
+        ""
+    }
+
+    let headers: Vec<WireHeader> = Vec.new()
+    let has_host = false
+    let content_len_opt: Option<u64> = .None
+    let is_chunked = false
+    let keep_alive = version == "HTTP/1.1"
+
+    let pos = if rl_end + 2 <= hdr_end { rl_end + 2 } else { hdr_end }
+    while pos < hdr_end {
+        let nl = pos
+        while nl < hdr_end && raw[nl] != '\r' {
+            nl += 1
+        }
+        let colon = pos
+        while colon < nl && raw[colon] != ':' {
+            colon += 1
+        }
+        if colon == pos || colon >= nl {
+            fail .MalformedRequestLine
+        }
+        if headers.len() >= limits.max_headers {
+            fail .HeaderTooLarge
+        }
+        let (vs, ve) = ad_trim(raw, colon + 1, nl)
+        let hname = ad_slice_str(raw, pos, colon)
+        let hval = ad_slice_str(raw, vs, ve)
+        let hb: [u8] = hval
+        for b in hb {
+            if b == 0 || b == '\r' || b == '\n' {
+                fail .HeaderInjection
+            }
+        }
+        if ad_eq_ci(hname, "host") {
+            has_host = true
+        } else if ad_eq_ci(hname, "content-length") {
+            if content_len_opt is .Some(_) {
+                fail .DuplicateContentLength
+            }
+            let cl = match ad_parse_u64(raw, vs, ve) {
+                .Some(n) => n
+                .None => { fail .InvalidContentLength }
+            }
+            if cl > limits.max_body_bytes {
+                fail .BodyTooLarge
+            }
+            content_len_opt = .Some(cl)
+        } else if ad_eq_ci(hname, "transfer-encoding") {
+            if ad_eq_ci(hval, "chunked") {
+                is_chunked = true
+            }
+        } else if ad_eq_ci(hname, "connection") {
+            if ad_eq_ci(hval, "close") {
+                keep_alive = false
+            } else if ad_eq_ci(hval, "keep-alive") {
+                keep_alive = true
+            }
+        }
+        headers.push(WireHeader { name: hname, value: hval })
+        pos = if nl + 2 <= hdr_end { nl + 2 } else { hdr_end }
+    }
+
+    if version == "HTTP/1.1" && !has_host {
+        fail .MissingHostHeader
+    }
+    // Reject ambiguous Transfer-Encoding + Content-Length (RFC 9112 smuggling defense)
+    if is_chunked && content_len_opt is .Some(_) {
+        fail .DuplicateContentLength
+    }
+
+    let body_start = hdr_end + 4
+    let body: Vec<u8> = if is_chunked {
+        ad_decode_chunked(raw, body_start, limits.max_body_bytes)?
+    } else if content_len_opt is .Some(cl) {
+        if body_start + cl > raw.len() {
+            fail .IncompleteRequest
+        }
+        let b: Vec<u8> = Vec.with_capacity(cl)
+        for i in 0..cl {
+            b.push(raw[body_start + i])
+        }
+        b
+    } else {
+        Vec.new()
+    }
+
+    WireRequest {
+        method,
+        path,
+        raw_query,
+        version,
+        keep_alive,
+        headers,
+        body,
+    }
+}
+
+/// Serializes a `WireResponse` to HTTP/1.1 wire bytes, enforcing CRLF header safety.
+pub fn encode_http1_response(resp: WireResponse, keep_alive: bool) -> Vec<u8> fails { AdapterError } {
+    let conn = if keep_alive { "keep-alive" } else { "close" }
+    let head = "HTTP/1.1 ${resp.status} ${resp.reason}\r\n"
+    for i in 0..resp.headers.len() {
+        let h = resp.headers[i]
+        let nb: [u8] = h.name
+        let vb: [u8] = h.value
+        for b in nb {
+            if b == 0 || b == '\r' || b == '\n' {
+                fail .HeaderInjection
+            }
+        }
+        for b in vb {
+            if b == 0 || b == '\r' || b == '\n' {
+                fail .HeaderInjection
+            }
+        }
+        head.push("${h.name}: ${h.value}\r\n")
+    }
+    head.push("Content-Length: ${resp.body.len()}\r\nConnection: ${conn}\r\n\r\n")
+    let hb: [u8] = head
+    let out: Vec<u8> = Vec.with_capacity(hb.len() + resp.body.len())
+    for b in hb {
+        out.push(b)
+    }
+    for i in 0..resp.body.len() {
+        out.push(resp.body[i])
+    }
+    out
+}
+
+/// Extracts the real client IP from `X-Forwarded-For` right-to-left, skipping only
+/// explicitly listed `trusted_proxies`. Prevents untrusted client IP spoofing.
+pub fn resolve_client_ip(forwarded_for: str, trusted_proxies: [str], peer_ip: str) -> str {
+    let peer_trusted = for i in 0..trusted_proxies.len() {
+        if trusted_proxies[i] == peer_ip {
+            break true
+        }
+    } else {
+        false
+    }
+    if !peer_trusted || forwarded_for.len() == 0 {
+        return peer_ip.clone()
+    }
+    let raw: [u8] = forwarded_for
+    let hops: Vec<str> = Vec.new()
+    let pos: u64 = 0
+    while pos <= raw.len() {
+        let comma = pos
+        while comma < raw.len() && raw[comma] != ',' {
+            comma += 1
+        }
+        let (s, e) = ad_trim(raw, pos, comma)
+        if e > s {
+            hops.push(ad_slice_str(raw, s, e))
+        }
+        if comma == raw.len() {
+            break
+        }
+        pos = comma + 1
+    }
+    let idx = hops.len()
+    while idx > 0 {
+        idx -= 1
+        let cand = hops[idx]
+        let is_proxy = for i in 0..trusted_proxies.len() {
+            if trusted_proxies[i] == cand {
+                break true
+            }
+        } else {
+            false
+        }
+        if !is_proxy {
+            return cand.clone()
+        }
+    }
+    peer_ip.clone()
+}

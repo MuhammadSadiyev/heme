@@ -1,0 +1,43 @@
+// Tests for heme/observability PII redaction, JSON logs, latency histograms, and readiness.
+
+test "Sensitive field redaction and structured JSON access log" {
+    assert(redact_field("Authorization", "Bearer secret") == "[REDACTED]")
+    assert(redact_field("COOKIE", "sid=abc") == "[REDACTED]")
+    assert(redact_field("password", "1234") == "[REDACTED]")
+    assert(redact_field("content-type", "application/json") == "application/json")
+
+    let entry = AccessLog {
+        timestamp: 1700000000,
+        request_id: "01JABC",
+        method: "GET",
+        path: "/healthz",
+        status: 200,
+        duration_us: 420,
+        client_ip: "127.0.0.1",
+    }
+    let j = entry.to_json()
+    let _parsed = std.json.decode<std.json.Value>(j)?
+    assert(j.len() > 60)
+}
+
+test "LatencyHistogram buckets and /readyz degraded status" {
+    let h = LatencyHistogram.new()
+    h.observe(500)
+    h.observe(3000)
+    h.observe(800000)
+    assert(h.le_1ms == 1 && h.le_5ms == 1 && h.gt_500ms == 1 && h.total == 3)
+
+    let ok_checks: [HealthCheck; 2] = [
+        HealthCheck { name: "db", healthy: true, detail: "ok" },
+        HealthCheck { name: "queue", healthy: true, detail: "ok" },
+    ]
+    let (c1, j1) = readiness_report(ok_checks)
+    assert(c1 == 200 && j1.len() > 20)
+
+    let bad_checks: [HealthCheck; 2] = [
+        HealthCheck { name: "db", healthy: true, detail: "ok" },
+        HealthCheck { name: "queue", healthy: false, detail: "timeout" },
+    ]
+    let (c2, _j2) = readiness_report(bad_checks)
+    assert(c2 == 503)
+}

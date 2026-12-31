@@ -1,0 +1,59 @@
+// Tests for heme/sse_ws: WHATWG SSE events and RFC 6455 WebSocket handshake & framing.
+
+test "Encode multi-line SSE event and heartbeat" {
+    let ev = SseEvent {
+        id: "42",
+        event: "lesson.updated",
+        data: "line1\nline2",
+        retry_ms: .Some(3000),
+    }
+    let wire = encode_sse_event(ev)?
+    assert(wire == "id: 42\nevent: lesson.updated\nretry: 3000\ndata: line1\ndata: line2\n\n")
+    assert(sse_heartbeat("ping")? == ": ping\n\n")
+}
+
+test "Reject CRLF injection in SSE id/event fields" {
+    let bad = SseEvent {
+        id: "1\nevent: fake",
+        event: "ok",
+        data: "hi",
+        retry_ms: .None,
+    }
+    let rejected = false
+    let _ = encode_sse_event(bad) catch {
+        SseError.InvalidFieldValue => {
+            rejected = true
+            ""
+        }
+        SseError.InvalidWsKey | SseError.InvalidFrame | SseError.PayloadTooLarge | SseError.IncompleteFrame => {
+            assert(false)
+            ""
+        }
+    }
+    assert(rejected)
+}
+
+test "RFC 6455 §1.3 official Sec-WebSocket-Accept handshake vector" {
+    // Official RFC 6455 §1.3 example vector
+    let accept = ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==")?
+    assert(accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+}
+
+test "RFC 6455 WebSocket frame encode/decode (unmasked & masked)" {
+    let msg: [u8] = "Hello"
+    let encoded = encode_ws_frame(true, .Text, msg)
+    let (frame, consumed) = decode_ws_frame(encoded, 1024)?
+    assert(consumed == encoded.len())
+    assert(frame.fin && frame.opcode == .Text && !frame.masked)
+    assert(frame.payload.view_of() == msg)
+
+    // RFC 6455 §5.7 masked client "Hello" example frame
+    let masked_hello: [u8; 11] = [
+        0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d,
+        0x7f, 0x9f, 0x4d, 0x51, 0x58,
+    ]
+    let (mf, mc) = decode_ws_frame(masked_hello, 1024)?
+    assert(mc == 11)
+    assert(mf.fin && mf.opcode == .Text && mf.masked)
+    assert(mf.payload.view_of() == msg)
+}

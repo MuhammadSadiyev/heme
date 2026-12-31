@@ -1,0 +1,47 @@
+// Tests for heme/paginate: offset/limit, signed opaque cursor round-trip, tamper guard, RFC 8288 Link.
+
+test "OffsetPage computes offset and total_pages with max guard" {
+    let p = OffsetPage.compute(3, 25, 100, 101)?
+    assert(p.offset == 50)
+    assert(p.total_pages == 5)
+
+    let too_big = false
+    let _ = OffsetPage.compute(1, 500, 100, 1000) catch {
+        PaginateError.PerPageTooLarge => {
+            too_big = true
+            p
+        }
+        PaginateError.InvalidPage | PaginateError.InvalidPerPage | PaginateError.InvalidSecret | PaginateError.InvalidCursor | PaginateError.CursorTampered => {
+            assert(false)
+            p
+        }
+    }
+    assert(too_big)
+}
+
+test "Signed opaque cursor round-trip and tamper rejection" {
+    let secret: [u8] = "pagination_signing_secret_32byte"
+    let cur = CursorToken { sort_value: "2027-01-01T00:00:00Z", tie_id: 42 }
+    let tok = encode_cursor(secret, cur)?
+    let dec = decode_cursor(secret, tok)?
+    assert(dec.tie_id == 42)
+    assert(dec.sort_value == "2027-01-01T00:00:00Z")
+
+    let tampered = false
+    let _ = decode_cursor("other_signing_secret_32_bytes_xx", tok) catch {
+        PaginateError.CursorTampered => {
+            tampered = true
+            dec
+        }
+        PaginateError.InvalidPage | PaginateError.InvalidPerPage | PaginateError.PerPageTooLarge | PaginateError.InvalidSecret | PaginateError.InvalidCursor => {
+            assert(false)
+            dec
+        }
+    }
+    assert(tampered)
+}
+
+test "RFC 8288 Link header formatting" {
+    let l = build_link_header("/items?page=3", "/items?page=1")
+    assert(l == "</items?page=1>; rel=\"prev\", </items?page=3>; rel=\"next\"")
+}

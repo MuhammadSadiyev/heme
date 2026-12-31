@@ -1,0 +1,31 @@
+// Benchmarks for heme/middleware hot paths.
+
+pub fn bench_token_bucket_check(mut b: std.perf.Bencher) -> u64 {
+    let tb = TokenBucket.new(1000000, 100000, 0)
+    let t: u64 = 0
+    let acc: u64 = 0
+    while b.step() {
+        let d = tb.check(t)
+        if d.allowed {
+            acc = acc.wrapping_add(1)
+        }
+        t += 1
+    }
+    acc
+}
+
+pub fn bench_problem_to_json(mut b: std.perf.Bencher) -> u64 {
+    let p = ProblemDetails {
+        problem_type: "https://heme.dev/errors/not-found",
+        title: "Not Found",
+        status: 404,
+        detail: "Resource was not found",
+        instance: "/api/v1/courses/42",
+        request_id: "01JABCDEF123456",
+    }
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(p.to_json().len())
+    }
+    acc
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "observability"
+    version: "0.1.0"
+    caps: []
+}

@@ -1,0 +1,301 @@
+// Official RFC 4226 Appendix D & RFC 6238 Appendix B test vectors,
+// Base32 codec, `otpauth://` URI round-trip, replay guard, and recovery code tests.
+
+test "RFC 4226 Appendix D HOTP vectors (counters 0..9)" {
+    let secret: [u8] = "12345678901234567890"
+    let expected: [str; 10] = [
+        "755224",
+        "287082",
+        "359152",
+        "969429",
+        "338314",
+        "254676",
+        "287922",
+        "162583",
+        "399871",
+        "520489",
+    ]
+    for i in 0..10 {
+        let code = hotp_str(secret, i, .Sha1, 6)?
+        assert(code == expected[i])
+    }
+}
+
+test "RFC 6238 Appendix B TOTP vectors (SHA-1, SHA-256, SHA-512)" {
+    let key_sha1: [u8] = "12345678901234567890"
+    let key_sha256: [u8] = "12345678901234567890123456789012"
+    let key_sha512: [u8] = "1234567890123456789012345678901234567890123456789012345678901234"
+    let times: [u64; 6] = [
+        59,
+        1111111109,
+        1111111111,
+        1234567890,
+        2000000000,
+        20000000000,
+    ]
+    let exp_sha1: [str; 6] = [
+        "94287082",
+        "07081804",
+        "14050471",
+        "89005924",
+        "69279037",
+        "65353130",
+    ]
+    let exp_sha256: [str; 6] = [
+        "46119246",
+        "68084774",
+        "67062674",
+        "91819424",
+        "90698825",
+        "77737706",
+    ]
+    let exp_sha512: [str; 6] = [
+        "90693936",
+        "25091201",
+        "99943326",
+        "93441116",
+        "38618901",
+        "47863826",
+    ]
+
+    for i in 0..6 {
+        let c1 = totp_str(key_sha1, times[i], 30, .Sha1, 8)?
+        assert(c1 == exp_sha1[i])
+
+        let c2 = totp_str(key_sha256, times[i], 30, .Sha256, 8)?
+        assert(c2 == exp_sha256[i])
+
+        let c5 = totp_str(key_sha512, times[i], 30, .Sha512, 8)?
+        assert(c5 == exp_sha512[i])
+    }
+}
+
+test "TOTP skew window and RFC 6238 replay protection" {
+    let secret: [u8] = "12345678901234567890"
+    let t: u64 = 1234567890
+    let step = totp_step(t, 30)?
+    let prev_code = totp_str(secret, t - 30, 30, .Sha1, 6)?
+    let cur_code = totp_str(secret, t, 30, .Sha1, 6)?
+    let next_code = totp_str(secret, t + 30, 30, .Sha1, 6)?
+
+    let rem = seconds_remaining(t, 30)?
+    assert(rem == 30 - (t % 30))
+
+    let m_prev = totp_verify(secret, t, 30, .Sha1, 6, prev_code, 1)?
+    assert(m_prev == .Some(step - 1))
+
+    let m_next = totp_verify(secret, t, 30, .Sha1, 6, next_code, 1)?
+    assert(m_next == .Some(step + 1))
+
+    let m_strict = totp_verify(secret, t, 30, .Sha1, 6, prev_code, 0)?
+    assert(m_strict == .None)
+
+    let first_use = totp_verify_no_replay(secret, t, 30, .Sha1, 6, cur_code, 1, .None)?
+    assert(first_use == .Some(step))
+
+    let replay = totp_verify_no_replay(secret, t, 30, .Sha1, 6, cur_code, 1, first_use)?
+    assert(replay == .None)
+
+    let replay_older = totp_verify_no_replay(secret, t, 30, .Sha1, 6, prev_code, 1, first_use)?
+    assert(replay_older == .None)
+}
+
+test "HOTP look-ahead verification returns matched counter" {
+    let secret: [u8] = "12345678901234567890"
+    let m = hotp_verify(secret, 2, .Sha1, 6, "338314", 5)?
+    assert(m == .Some(4))
+
+    let miss = hotp_verify(secret, 0, .Sha1, 6, "520489", 5)?
+    assert(miss == .None)
+
+    let bad_fmt = hotp_verify(secret, 0, .Sha1, 6, "12345a", 5)?
+    assert(bad_fmt == .None)
+}
+
+test "Base32 secret codec handles case, spacing, padding, and rejects invalid chars" {
+    let secret: [u8] = "12345678901234567890"
+    let b32 = encode_secret_base32(secret)
+    assert(b32 == "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+
+    let decoded = decode_secret_base32("gezd-gnbv gy3t-qojq gezd gnbv gy3t qojq====")?
+    assert(decoded.view_of() == secret)
+
+    let bad: Vec<u8> = decode_secret_base32("NOT!BASE32") catch {
+        TotpError.InvalidBase32 => Vec.new()
+        _ => {
+            assert(false)
+            Vec.new()
+        }
+    }
+    assert(bad.len() == 0)
+}
+
+test "otpauth URI round-trip for TOTP and HOTP including encoded labels" {
+    let secret_bytes: [u8] = "12345678901234567890"
+    let totp_u = OtpAuthUri {
+        kind: .Totp,
+        issuer: "Heme Academy",
+        account: "alice+work@example.com",
+        secret: secret_bytes.to_vec(),
+        algorithm: .Sha256,
+        digits: 8,
+        period: 60,
+        counter: 0,
+    }
+    let uri = OtpAuthUri.to_uri(totp_u)?
+    let parsed = OtpAuthUri.parse(uri)?
+    assert(parsed.kind == .Totp)
+    assert(parsed.issuer == "Heme Academy")
+    assert(parsed.account == "alice+work@example.com")
+    assert(parsed.algorithm == .Sha256)
+    assert(parsed.digits == 8)
+    assert(parsed.period == 60)
+    assert(parsed.secret.view_of() == secret_bytes)
+
+    let hotp_u = OtpAuthUri {
+        kind: .Hotp,
+        issuer: "Heme",
+        account: "user1",
+        secret: secret_bytes.to_vec(),
+        algorithm: .Sha1,
+        digits: 6,
+        period: 30,
+        counter: 42,
+    }
+    let h_uri = OtpAuthUri.to_uri(hotp_u)?
+    let h_parsed = OtpAuthUri.parse(h_uri)?
+    assert(h_parsed.kind == .Hotp)
+    assert(h_parsed.counter == 42)
+}
+
+test "Error validation guards (empty secret, digits, period, bad uri)" {
+    let empty: [u8] = ""
+    let e1 = hotp_str(empty, 0, .Sha1, 6) catch {
+        TotpError.EmptySecret => "ERR"
+        TotpError.InvalidBase32 | TotpError.InvalidDigits | TotpError.InvalidPeriod | TotpError.InvalidAlgorithm | TotpError.InvalidUri | TotpError.InvalidCodeFormat | TotpError.InvalidRecoveryCode => "WRONG"
+    }
+    assert(e1 == "ERR")
+
+    let key: [u8] = "12345678901234567890"
+    let e2 = hotp_str(key, 0, .Sha1, 5) catch {
+        TotpError.InvalidDigits => "ERR"
+        TotpError.EmptySecret | TotpError.InvalidBase32 | TotpError.InvalidPeriod | TotpError.InvalidAlgorithm | TotpError.InvalidUri | TotpError.InvalidCodeFormat | TotpError.InvalidRecoveryCode => "WRONG"
+    }
+    assert(e2 == "ERR")
+
+    let e3 = totp_str(key, 100, 0, .Sha1, 6) catch {
+        TotpError.InvalidPeriod => "ERR"
+        TotpError.EmptySecret | TotpError.InvalidBase32 | TotpError.InvalidDigits | TotpError.InvalidAlgorithm | TotpError.InvalidUri | TotpError.InvalidCodeFormat | TotpError.InvalidRecoveryCode => "WRONG"
+    }
+    assert(e3 == "ERR")
+
+    let e4 = OtpAuthUri.parse("https://example.com?secret=GEZD") catch {
+        TotpError.InvalidUri => OtpAuthUri {
+            kind: .Totp,
+            issuer: "ERR",
+            account: "",
+            secret: Vec.new(),
+            algorithm: .Sha1,
+            digits: 6,
+            period: 30,
+            counter: 0,
+        }
+        TotpError.EmptySecret | TotpError.InvalidBase32 | TotpError.InvalidDigits | TotpError.InvalidPeriod | TotpError.InvalidAlgorithm | TotpError.InvalidCodeFormat | TotpError.InvalidRecoveryCode => OtpAuthUri {
+            kind: .Totp,
+            issuer: "WRONG",
+            account: "",
+            secret: Vec.new(),
+            algorithm: .Sha1,
+            digits: 6,
+            period: 30,
+            counter: 0,
+        }
+    }
+    assert(e4.issuer == "ERR")
+}
+
+test "Recovery codes normalize, format, hash at rest, and consume single-use" {
+    assert(normalize_recovery_code("ab12-cd34 ef") == "AB12CD34EF")
+    assert(format_recovery_code("ab12cd34") == "AB12-CD34")
+
+    let h1 = hash_recovery_code("ABCD-1234")?
+    let h2 = hash_recovery_code("WXYZ-9876")?
+    let codes = Vec.new()
+    codes.push(h1)
+    codes.push(h2)
+
+    let ok1 = verify_and_consume_recovery_code(mut codes, "abcd 1234")?
+    assert(ok1)
+    assert(codes.len() == 1)
+
+    let replay = verify_and_consume_recovery_code(mut codes, "ABCD-1234")?
+    assert(!replay)
+    assert(codes.len() == 1)
+
+    let ok2 = verify_and_consume_recovery_code(mut codes, "wxyz-9876")?
+    assert(ok2)
+    assert(codes.len() == 0)
+}
+
+test "Entropy helpers produce valid secret and formatted single-use recovery codes" {
+    let ent: [u8; 20] = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+        11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+    ]
+    let secret = secret_from_entropy(ent)?
+    assert(secret.len() == 20)
+
+    let short_ent: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    let short_res: Vec<u8> = secret_from_entropy(short_ent) catch {
+        TotpError.EmptySecret => Vec.new()
+        TotpError.InvalidBase32 | TotpError.InvalidDigits | TotpError.InvalidPeriod | TotpError.InvalidAlgorithm | TotpError.InvalidUri | TotpError.InvalidCodeFormat | TotpError.InvalidRecoveryCode => {
+            assert(false)
+            Vec.new()
+        }
+    }
+    assert(short_res.len() == 0)
+
+    let rec_ent: [u8; 16] = [
+        0, 1, 2, 3, 4, 5, 6, 7,
+        31, 30, 29, 28, 27, 26, 25, 24,
+    ]
+    let plain_codes = recovery_codes_from_entropy(rec_ent, 2)?
+    assert(plain_codes.len() == 2)
+    assert(plain_codes[0] == "ABCD-EFGH")
+    assert(plain_codes[1] == "7654-32ZY")
+
+    let hashed: Vec<str> = Vec.new()
+    for i in 0..plain_codes.len() {
+        hashed.push(hash_recovery_code(plain_codes[i])?)
+    }
+    assert(verify_and_consume_recovery_code(mut hashed, plain_codes[0])?)
+    assert(!verify_and_consume_recovery_code(mut hashed, plain_codes[0])?)
+    assert(hashed.len() == 1)
+}
+
+test "Property tests: Base32 round-trip and TOTP/replay invariants" {
+    let state: u64 = 0x9e3779b97f4a7c15
+    for case in 0..100 {
+        let len = (case % 64) + 1
+        let data: Vec<u8> = Vec.with_capacity(len)
+        for _ in 0..len {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            data.push(((state >> 33) & 0xff).to_u8())
+        }
+        let enc = encode_secret_base32(data)
+        let dec = decode_secret_base32(enc)?
+        assert(dec.view_of() == data.view_of())
+
+        if case < 50 {
+            let unix_secs = (state >> 20) & 0x7fffffff
+            let digits = (6 + (case % 3)).to_u8()
+            let code = totp_str(data, unix_secs, 30, .Sha1, digits)?
+            assert(code.len() == digits.to_u64())
+            let step = totp_step(unix_secs, 30)?
+            let m = totp_verify_no_replay(data, unix_secs, 30, .Sha1, digits, code, 1, .None)?
+            assert(m == .Some(step))
+            let r = totp_verify_no_replay(data, unix_secs, 30, .Sha1, digits, code, 1, m)?
+            assert(r == .None)
+        }
+    }
+}

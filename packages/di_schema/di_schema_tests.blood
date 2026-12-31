@@ -1,0 +1,41 @@
+// Tests for heme/di_schema topological boot order and cycle/missing dependency detection.
+
+test "DI container resolves topological order and detects circular dependencies" {
+    let c = DiContainer.new()
+    c.register("config", .Singleton, move Vec.new())?
+
+    let db_deps: Vec<str> = Vec.new()
+    db_deps.push("config")
+    c.register("db", .Singleton, move db_deps)?
+
+    let svc_deps: Vec<str> = Vec.new()
+    svc_deps.push("db")
+    c.register("course_service", .RequestScoped, move svc_deps)?
+
+    let order = c.resolve_boot_order()?
+    assert(order.len() == 3)
+    assert(order[0] == "config")
+    assert(order[1] == "db")
+    assert(order[2] == "course_service")
+
+    let cyc = DiContainer.new()
+    let a_deps: Vec<str> = Vec.new()
+    a_deps.push("b")
+    let b_deps: Vec<str> = Vec.new()
+    b_deps.push("a")
+    cyc.register("a", .Singleton, move a_deps)?
+    cyc.register("b", .Singleton, move b_deps)?
+
+    let detected = false
+    let _: Vec<str> = cyc.resolve_boot_order() catch {
+        DiError.CircularDependency => {
+            detected = true
+            Vec.new()
+        }
+        DiError.DuplicateService | DiError.UnknownService => {
+            assert(false)
+            Vec.new()
+        }
+    }
+    assert(detected)
+}

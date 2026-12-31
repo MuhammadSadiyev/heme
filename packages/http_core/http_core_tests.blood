@@ -1,0 +1,115 @@
+// Tests for heme/http_core: HeaderMap (CRLF injection + limits), QueryParams, path traversal,
+// RFC 6265 cookies, RFC 7578 multipart/form-data, ETag matching, and ByteRange.
+
+test "HeaderMap case-insensitive ops and CRLF injection guard" {
+    let m = HeaderMap.new()
+    m.set("Content-Type", "application/json")?
+    assert(m.contains("content-type"))
+    assert(m.get("CONTENT-TYPE") == .Some("application/json"))
+
+    m.append("Set-Cookie", "a=1")?
+    m.append("set-cookie", "b=2")?
+    let all = m.get_all("SET-COOKIE")
+    assert(all.len() == 2)
+
+    m.remove("set-cookie")
+    assert(!m.contains("Set-Cookie"))
+
+    let injected = false
+    m.set("X-Test", "ok\r\nEvil: 1") catch {
+        HttpError.HeaderInjection => { injected = true }
+        HttpError.InvalidHeaderName | HttpError.InvalidHeaderValue | HttpError.TooManyHeaders | HttpError.HeaderTooLarge | HttpError.InvalidUrl | HttpError.PathTraversal | HttpError.InvalidCookie | HttpError.InvalidMultipart | HttpError.PartLimitExceeded | HttpError.BodyTooLarge | HttpError.InvalidRange => {
+            assert(false)
+        }
+    }
+    assert(injected)
+}
+
+test "QueryParams percent-decoding, duplicate keys, and encode" {
+    let q = QueryParams.parse("?name=Ali+Vali&tag=blood&tag=wasm&empty")
+    assert(q.get("name") == .Some("Ali Vali"))
+    assert(q.get("empty") == .Some(""))
+    let tags = q.get_all("tag")
+    assert(tags.len() == 2)
+    assert(tags[0] == "blood")
+    assert(tags[1] == "wasm")
+    let enc = q.encode()
+    assert(enc.len() > 20)
+}
+
+test "validate_request_path rejects traversal and control bytes" {
+    validate_request_path("/api/v1/users/42")?
+    let bad = false
+    validate_request_path("/static/../etc/passwd") catch {
+        HttpError.PathTraversal => { bad = true }
+        HttpError.InvalidHeaderName | HttpError.InvalidHeaderValue | HttpError.HeaderInjection | HttpError.TooManyHeaders | HttpError.HeaderTooLarge | HttpError.InvalidUrl | HttpError.InvalidCookie | HttpError.InvalidMultipart | HttpError.PartLimitExceeded | HttpError.BodyTooLarge | HttpError.InvalidRange => {
+            assert(false)
+        }
+    }
+    assert(bad)
+}
+
+test "RFC 6265 Cookie parsing and secure SetCookie serialization" {
+    let cs = parse_cookie_header("sid=abc123; theme=dark; lang=uz")
+    assert(cs.len() == 3)
+    assert(cs[0].name == "sid" && cs[0].value == "abc123")
+    assert(cs[2].name == "lang" && cs[2].value == "uz")
+
+    let sc = SetCookie.new("session", "tok_xyz")
+    let hdr = sc.to_header_value()?
+    assert(hdr == "session=tok_xyz; Path=/; HttpOnly; Secure; SameSite=Lax")
+
+    let bad_sc = SetCookie {
+        name: "s",
+        value: "v",
+        path: "/",
+        domain: "",
+        max_age: .None,
+        http_only: true,
+        secure: false,
+        same_site: .None,
+    }
+    let rejected = false
+    let _ = bad_sc.to_header_value() catch {
+        HttpError.InvalidCookie => {
+            rejected = true
+            ""
+        }
+        HttpError.InvalidHeaderName | HttpError.InvalidHeaderValue | HttpError.HeaderInjection | HttpError.TooManyHeaders | HttpError.HeaderTooLarge | HttpError.InvalidUrl | HttpError.PathTraversal | HttpError.InvalidMultipart | HttpError.PartLimitExceeded | HttpError.BodyTooLarge | HttpError.InvalidRange => {
+            assert(false)
+            ""
+        }
+    }
+    assert(rejected)
+}
+
+test "RFC 7578 multipart/form-data parser sanitizes traversal filenames" {
+    let body = "--bnd\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nLesson 1\r\n--bnd\r\nContent-Disposition: form-data; name=\"file\"; filename=\"../../evil/report.xlsx\"\r\nContent-Type: application/octet-stream\r\n\r\nPKDATA\r\n--bnd--\r\n"
+    let parts = parse_multipart("multipart/form-data; boundary=bnd", body, MultipartLimits.default())?
+    assert(parts.len() == 2)
+    assert(parts[0].name == "title")
+    assert(parts[1].name == "file")
+    assert(parts[1].filename == "report.xlsx")
+    let want: [u8] = "PKDATA"
+    assert(parts[1].data.view_of() == want)
+}
+
+test "ETag If-None-Match and ByteRange parsing" {
+    assert(etag_matches_if_none_match("W/\"abc\", \"def\"", "\"abc\""))
+    assert(etag_matches_if_none_match("*", "\"xyz\""))
+    assert(!etag_matches_if_none_match("\"111\"", "\"222\""))
+
+    let r1 = parse_byte_range("bytes=0-99", 1000)?
+    assert(r1.start == 0 && r1.end == 99)
+
+    let r2 = parse_byte_range("bytes=500-", 1000)?
+    assert(r2.start == 500 && r2.end == 999)
+
+    let r3 = parse_byte_range("bytes=-128", 1000)?
+    assert(r3.start == 872 && r3.end == 999)
+
+    let resp = json_response(201, "{\"ok\":true}")?
+    assert(resp.status == 201)
+    assert(status_reason(201) == "Created")
+    assert(resp.headers.contains("content-type"))
+}

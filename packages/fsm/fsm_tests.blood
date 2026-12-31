@@ -1,0 +1,31 @@
+// Tests for heme/fsm transitions, guards, audit log, and Mermaid export.
+
+test "FSM transitions, guard rejection, audit log, and Mermaid export" {
+    let sm = StateMachine.new("draft")
+    sm.allow("draft", "submit", "pending_review")
+    sm.allow("pending_review", "approve", "published")
+    sm.allow("pending_review", "reject", "draft")
+
+    assert(sm.can_apply("submit"))
+    assert(!sm.can_apply("approve"))
+
+    let blocked = false
+    let _ = sm.apply("submit", false, "teacher_1", 100) catch {
+        FsmError.GuardRejected => {
+            blocked = true
+            ""
+        }
+        FsmError.InvalidTransition => {
+            assert(false)
+            ""
+        }
+    }
+    assert(blocked && sm.current == "draft" && sm.audit.len() == 0)
+
+    assert(sm.apply("submit", true, "teacher_1", 101)? == "pending_review")
+    assert(sm.apply("approve", true, "admin_1", 200)? == "published")
+    assert(sm.audit.len() == 2)
+
+    let m = sm.to_mermaid()
+    assert(m.len() > 60)
+}

@@ -1,0 +1,131 @@
+// Pure Blood explicit `ModelAdmin` descriptor & mass-assignment-safe field filter
+// (`caps: []`, Wasm-ready). No runtime reflection magic — every editable/readonly/list field
+// is explicitly allowlisted.
+
+/// Errors returned by admin field validation or mass-assignment checks.
+@derive(Copy, Eq, Show)
+pub enum AdminError {
+    FieldNotEditable
+    UnknownField
+}
+
+/// Explicit field configuration inside a `ModelAdmin`.
+@derive(Eq, Show)
+pub struct AdminField {
+    pub name: str
+    pub label: str
+    pub in_list: bool
+    pub editable: bool
+    pub searchable: bool
+}
+
+/// Explicit Django-style CRUD descriptor for a model.
+pub struct ModelAdmin {
+    pub model_name: str
+    pub title: str
+    pub fields: Vec<AdminField>
+    pub per_page: u64
+}
+
+/// Creates a new `ModelAdmin` descriptor.
+pub fn ModelAdmin.new(model_name: str, title: str, per_page: u64) -> ModelAdmin {
+    ModelAdmin {
+        model_name: model_name.clone(),
+        title: title.clone(),
+        fields: Vec.new(),
+        per_page: if per_page == 0 { 25 } else { per_page },
+    }
+}
+
+/// Visibility/editability flags for an admin field.
+@derive(Copy, Eq, Show)
+pub struct FieldFlags {
+    pub in_list: bool
+    pub editable: bool
+    pub searchable: bool
+}
+
+/// Registers a field with explicit list/edit/search permissions.
+pub fn ModelAdmin.add_field(
+    mut a: ModelAdmin,
+    name: str,
+    label: str,
+    flags: FieldFlags,
+) {
+    a.fields.push(AdminField {
+        name: name.clone(),
+        label: label.clone(),
+        in_list: flags.in_list,
+        editable: flags.editable,
+        searchable: flags.searchable,
+    })
+}
+
+/// Defends against mass-assignment: verifies that every submitted field name is explicitly `editable`.
+pub fn ModelAdmin.assert_editable(a: ModelAdmin, submitted_fields: [str]) fails { AdminError } {
+    for i in 0..submitted_fields.len() {
+        let name = submitted_fields[i]
+        let found = false
+        let allowed = false
+        for j in 0..a.fields.len() {
+            if a.fields[j].name == name {
+                found = true
+                allowed = a.fields[j].editable
+                break
+            }
+        }
+        if !found {
+            fail .UnknownField
+        }
+        if !allowed {
+            fail .FieldNotEditable
+        }
+    }
+}
+
+fn adm_html_esc(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b == '&' {
+            out.push_byte('&'); out.push_byte('a'); out.push_byte('m'); out.push_byte('p'); out.push_byte(';')
+        } else if b == '<' {
+            out.push_byte('&'); out.push_byte('l'); out.push_byte('t'); out.push_byte(';')
+        } else if b == '>' {
+            out.push_byte('&'); out.push_byte('g'); out.push_byte('t'); out.push_byte(';')
+        } else if b == '"' {
+            out.push_byte('&'); out.push_byte('q'); out.push_byte('u'); out.push_byte('o'); out.push_byte('t'); out.push_byte(';')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+/// Renders an accessible, XSS-safe HTML table header and rows for `in_list` fields.
+pub fn ModelAdmin.render_list_html(a: ModelAdmin, rows: [Vec<str>]) -> str {
+    let title = adm_html_esc(a.title)
+    let out = "<section><h1>${title}</h1><table><thead><tr>"
+    for i in 0..a.fields.len() {
+        if a.fields[i].in_list {
+            let lbl = adm_html_esc(a.fields[i].label)
+            out.push("<th>${lbl}</th>")
+        }
+    }
+    out.push("</tr></thead><tbody>")
+    for r in 0..rows.len() {
+        out.push("<tr>")
+        for c in 0..rows[r].len() {
+            let cell = adm_html_esc(rows[r][c])
+            out.push("<td>${cell}</td>")
+        }
+        out.push("</tr>")
+    }
+    out.push("</tbody></table></section>")
+    out
+}

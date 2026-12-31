@@ -1,0 +1,108 @@
+// Tests for heme/router: priority matching, typed params, wildcards, conflicts,
+// 405 Method Not Allowed, trailing-slash policy, groups, and reverse url_for.
+
+test "Priority: static > typed param > wildcard" {
+    let r = Router.new(.Strip)
+    r.add("GET", "/users/me", 1, "users.me")?
+    r.add("GET", "/users/:id:u64", 2, "users.by_id")?
+    r.add("GET", "/files/*path", 3, "files.serve")?
+    r.add("POST", "/users/:id:u64", 4, "users.update")?
+
+    match r.dispatch("GET", "/users/me") {
+        .Found { handler_id, route_name, .. } => {
+            assert(handler_id == 1)
+            assert(route_name == "users.me")
+        }
+        _ => { assert(false) }
+    }
+
+    match r.dispatch("GET", "/users/42/") {
+        .Found { handler_id, params, .. } => {
+            assert(handler_id == 2)
+            assert(params.len() == 1)
+            assert(params[0].name == "id" && params[0].value == "42")
+        }
+        _ => { assert(false) }
+    }
+
+    // Non-u64 rejected by typed param
+    assert(r.dispatch("GET", "/users/notanumber") == .NotFound)
+
+    match r.dispatch("GET", "/files/docs/2027/report.xlsx") {
+        .Found { handler_id, params, .. } => {
+            assert(handler_id == 3)
+            assert(params.len() == 1)
+            assert(params[0].value == "docs/2027/report.xlsx")
+        }
+        _ => { assert(false) }
+    }
+
+    // 405 Method Not Allowed with exact Allow header
+    match r.dispatch("DELETE", "/users/42") {
+        .MethodNotAllowed { allow } => {
+            assert(allow == "GET, POST")
+        }
+        _ => { assert(false) }
+    }
+}
+
+test "Grouped routes and reverse url_for generation" {
+    let r = Router.new(.Strip)
+    r.add_grouped("/api/v1", "GET", "/courses/:slug:slug/lessons/:id:u64", 10, "lesson.show")?
+
+    let ps: [RouteParam; 2] = [
+        RouteParam { name: "slug", value: "blood-101" },
+        RouteParam { name: "id", value: "7" },
+    ]
+    let url = r.url_for("lesson.show", ps)?
+    assert(url == "/api/v1/courses/blood-101/lessons/7")
+
+    let bad_ps: [RouteParam; 2] = [
+        RouteParam { name: "slug", value: "blood-101" },
+        RouteParam { name: "id", value: "abc" },
+    ]
+    let invalid = false
+    let _ = r.url_for("lesson.show", bad_ps) catch {
+        RouterError.InvalidParamType => {
+            invalid = true
+            ""
+        }
+        RouterError.InvalidPattern | RouterError.DuplicateRoute | RouterError.ConflictingParam | RouterError.WildcardNotLast | RouterError.UnknownRouteName | RouterError.MissingParam => {
+            assert(false)
+            ""
+        }
+    }
+    assert(invalid)
+}
+
+test "Boot-time conflict detection: duplicate, conflicting param, wildcard not last" {
+    let r = Router.new(.Strict)
+    r.add("GET", "/items/:id:u64", 1, "")?
+
+    let dup = false
+    r.add("GET", "/items/:id:u64", 2, "") catch {
+        RouterError.DuplicateRoute => { dup = true }
+        RouterError.InvalidPattern | RouterError.ConflictingParam | RouterError.WildcardNotLast | RouterError.UnknownRouteName | RouterError.MissingParam | RouterError.InvalidParamType => {
+            assert(false)
+        }
+    }
+    assert(dup)
+
+    let conflict = false
+    r.add("GET", "/items/:item_id:u64", 3, "") catch {
+        RouterError.ConflictingParam => { conflict = true }
+        RouterError.InvalidPattern | RouterError.DuplicateRoute | RouterError.WildcardNotLast | RouterError.UnknownRouteName | RouterError.MissingParam | RouterError.InvalidParamType => {
+            assert(false)
+        }
+    }
+    assert(conflict)
+
+    let bad_wild = false
+    r.add("GET", "/assets/*rest/extra", 4, "") catch {
+        RouterError.WildcardNotLast => { bad_wild = true }
+        RouterError.InvalidPattern | RouterError.DuplicateRoute | RouterError.ConflictingParam | RouterError.UnknownRouteName | RouterError.MissingParam | RouterError.InvalidParamType => {
+            assert(false)
+        }
+    }
+    assert(bad_wild)
+}

@@ -1,0 +1,46 @@
+// Real integration example 2: Halol SaaS API security & OpenAPI workflow.
+// Wires: config_ext + kdf + totp + webhook + middleware + openapi.
+
+test "SaaS API end-to-end: config, Argon2id PHC, TOTP 2FA, Stripe webhook, CORS/rate-limit, OpenAPI" {
+    // 1. Fail-fast prod config
+    let cfg = AppConfig {
+        env: .Prod,
+        host: "0.0.0.0",
+        port: 8080,
+        debug: false,
+        secret_key: "0123456789abcdef0123456789abcdef",
+        cookie_secure: true,
+        cors_origin: "https://app.heme.dev",
+        database_url: "postgres://db/saas",
+    }
+    cfg.validate()?
+
+    // 2. Password hashing PHC (test preset for fast CI)
+    let salt: [u8] = "0123456789abcdef"
+    let phc = hash_argon2id("Cedar-Harbor-84!", salt, Argon2idConfig.insecure_test_only())?
+    assert(verify_phc("Cedar-Harbor-84!", phc)?)
+    assert(needs_rehash_argon2id(phc, Argon2idConfig.owasp_19m())?)
+
+    // 3. TOTP 2FA + replay protection
+    let totp_secret: [u8] = "12345678901234567890"
+    let code = totp_str(totp_secret, 1234567890, 30, .Sha1, 6)?
+    let step = totp_verify_no_replay(totp_secret, 1234567890, 30, .Sha1, 6, code, 1, .None)?
+    assert(step is .Some(_))
+    assert(totp_verify_no_replay(totp_secret, 1234567890, 30, .Sha1, 6, code, 1, step)? == .None)
+
+    // 4. Stripe webhook + replay nonce window
+    let wh_secret: [u8] = "whsec_live_example"
+    let body: [u8] = "{\"id\":\"evt_99\"}"
+    let hdr = sign_stripe(wh_secret, 1700000000, body)?
+    verify_stripe(wh_secret, body, hdr, 1700000010, Tolerance.default())?
+    let nonces = NonceWindow.new(300)
+    nonces.record("evt_99", 1700000010)?
+
+    // 5. Rate limit + OpenAPI 3.1.0 spec
+    let tb = TokenBucket.new(5, 1, 1000)
+    assert(tb.check(1000).allowed)
+    let spec = OpenApiSpec.new("SaaS API", "1.0.0", "https://api.heme.dev")
+    spec.has_bearer_auth = true
+    let oa_json = spec.to_json()
+    let _parsed = std.json.decode<std.json.Value>(oa_json)?
+}

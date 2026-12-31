@@ -1,0 +1,21 @@
+// Tests for heme/testkit in-process TestClient, cookie jar, and assertions.
+
+test "TestClient cookie jar, bearer header, and JSON assertion" {
+    let client = TestClient.new("http://test.local")
+    client.default_bearer = "tok_abc"
+    client.set_cookie("sid", "s123")
+    client.set_cookie("csrf", "c456")
+
+    let req = client.build_request("POST", "/api/v1/courses", "{\"title\":\"Blood\"}")
+    assert(client.request_count == 1)
+    assert(req.headers.len() == 2)
+    assert(client.cookie_header() == "sid=s123; csrf=c456")
+
+    let resp = MockResponse {
+        status: 201,
+        content_type: "application/json",
+        body: "{\"id\":1,\"ok\":true}",
+    }
+    assert_status(resp, 201)
+    assert_valid_json(resp)?
+}

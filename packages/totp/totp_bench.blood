@@ -1,0 +1,65 @@
+// Benchmarks for heme/totp hot paths.
+
+pub fn bench_totp_sha1_generate(mut b: std.perf.Bencher) -> u64 {
+    let secret: [u8] = "12345678901234567890"
+    let t: u64 = 1234567890
+    let acc: u64 = 0
+    while b.step() {
+        let code = hotp_code(secret, t / 30, .Sha1, 6) catch {
+            TotpError.EmptySecret | TotpError.InvalidBase32 | TotpError.InvalidDigits | TotpError.InvalidPeriod | TotpError.InvalidAlgorithm | TotpError.InvalidUri | TotpError.InvalidCodeFormat | TotpError.InvalidRecoveryCode => 0u32
+        }
+        acc = acc.wrapping_add(code.to_u64())
+        t = (t + 30) & 0x7fffffff
+    }
+    acc
+}
+
+pub fn bench_totp_sha256_generate(mut b: std.perf.Bencher) -> u64 {
+    let secret: [u8] = "12345678901234567890123456789012"
+    let t: u64 = 1234567890
+    let acc: u64 = 0
+    while b.step() {
+        let code = hotp_code(secret, t / 30, .Sha256, 8) catch {
+            TotpError.EmptySecret | TotpError.InvalidBase32 | TotpError.InvalidDigits | TotpError.InvalidPeriod | TotpError.InvalidAlgorithm | TotpError.InvalidUri | TotpError.InvalidCodeFormat | TotpError.InvalidRecoveryCode => 0u32
+        }
+        acc = acc.wrapping_add(code.to_u64())
+        t = (t + 30) & 0x7fffffff
+    }
+    acc
+}
+
+pub fn bench_totp_verify_skew1(mut b: std.perf.Bencher) -> u64 {
+    let secret: [u8] = "12345678901234567890"
+    let t: u64 = 1234567890
+    let acc: u64 = 0
+    while b.step() {
+        let res = totp_verify(secret, t, 30, .Sha1, 6, "005924", 1) catch {
+            TotpError.EmptySecret | TotpError.InvalidBase32 | TotpError.InvalidDigits | TotpError.InvalidPeriod | TotpError.InvalidAlgorithm | TotpError.InvalidUri | TotpError.InvalidCodeFormat | TotpError.InvalidRecoveryCode => .None
+        }
+        if res is .Some(s) {
+            acc = acc.wrapping_add(s)
+        }
+    }
+    acc
+}
+
+pub fn bench_otpauth_parse(mut b: std.perf.Bencher) -> u64 {
+    let uri = "otpauth://totp/Heme%20Academy:alice%2Bwork%40example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Heme%20Academy&algorithm=SHA256&digits=8&period=60"
+    let acc: u64 = 0
+    while b.step() {
+        let parsed = OtpAuthUri.parse(uri) catch {
+            TotpError.EmptySecret | TotpError.InvalidBase32 | TotpError.InvalidDigits | TotpError.InvalidPeriod | TotpError.InvalidAlgorithm | TotpError.InvalidUri | TotpError.InvalidCodeFormat | TotpError.InvalidRecoveryCode => OtpAuthUri {
+                kind: .Totp,
+                issuer: "",
+                account: "",
+                secret: Vec.new(),
+                algorithm: .Sha1,
+                digits: 6,
+                period: 30,
+                counter: 0,
+            }
+        }
+        acc = acc.wrapping_add(parsed.period)
+    }
+    acc
+}

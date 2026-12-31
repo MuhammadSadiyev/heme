@@ -1,0 +1,129 @@
+// Tests for heme/kdf PHC formatting, parsing, verification, and upgrade detection.
+
+test "Argon2id PHC round-trip, verify, and wrong-password rejection" {
+    let salt: [u8] = "0123456789abcdef"
+    let cfg = Argon2idConfig.insecure_test_only()
+    let phc = hash_argon2id("Cedar-Harbor-84!", salt, cfg)?
+    assert(phc.len() > 50)
+
+    let parsed = PhcHash.parse(phc)?
+    assert(parsed.algo == .Argon2id)
+    assert(parsed.version == 19)
+    assert(parsed.mem_kib == 64)
+    assert(parsed.iterations == 1)
+    assert(parsed.parallelism == 1)
+    assert(parsed.salt.view_of() == salt)
+    assert(parsed.hash.len() == 32)
+    assert(PhcHash.format(parsed)? == phc)
+
+    assert(verify_phc("Cedar-Harbor-84!", phc)?)
+    assert(!verify_phc("Wrong-Password-84!", phc)?)
+
+    assert(needs_rehash_argon2id(phc, Argon2idConfig.owasp_19m())?)
+    assert(!needs_rehash_argon2id(phc, cfg)?)
+}
+
+test "scrypt PHC round-trip, verify, and needs_rehash" {
+    let salt: [u8] = "scrypt-salt-1234"
+    let phc = hash_scrypt("correct-horse", salt, 10, 8, 1, 32)?
+    let parsed = PhcHash.parse(phc)?
+    assert(parsed.algo == .Scrypt)
+    assert(parsed.log_n == 10)
+    assert(parsed.block_size_r == 8)
+    assert(parsed.parallelism == 1)
+
+    assert(verify_phc("correct-horse", phc)?)
+    assert(!verify_phc("wrong-horse", phc)?)
+    assert(needs_rehash_argon2id(phc, Argon2idConfig.owasp_19m())?)
+}
+
+test "PBKDF2 SHA-256 and SHA-512 PHC round-trip and verify" {
+    let salt: [u8] = "pbkdf2-salt-5678"
+    let cfg = Pbkdf2Config { iterations: 1000, out_len: 32 }
+
+    let phc256 = hash_pbkdf2_sha256("salom-dunyo", salt, cfg)?
+    assert(verify_phc("salom-dunyo", phc256)?)
+    assert(!verify_phc("salom-xato", phc256)?)
+    assert(needs_rehash_argon2id(phc256, Argon2idConfig.owasp_19m())?)
+
+    let phc512 = hash_pbkdf2_sha512("salom-dunyo", salt, cfg)?
+    assert(verify_phc("salom-dunyo", phc512)?)
+    assert(!verify_phc("salom-xato", phc512)?)
+}
+
+test "PHC parser rejects malformed strings, short salt, and unsupported algorithms" {
+    let dummy = PhcHash {
+        algo: .Argon2id,
+        version: 99,
+        mem_kib: 0,
+        iterations: 0,
+        parallelism: 0,
+        log_n: 0,
+        block_size_r: 0,
+        salt: Vec.new(),
+        hash: Vec.new(),
+    }
+    let wrong = PhcHash {
+        algo: .Argon2id,
+        version: 0,
+        mem_kib: 0,
+        iterations: 0,
+        parallelism: 0,
+        log_n: 0,
+        block_size_r: 0,
+        salt: Vec.new(),
+        hash: Vec.new(),
+    }
+    let e1 = PhcHash.parse("not-a-phc") catch {
+        KdfError.InvalidPhc => dummy
+        KdfError.UnsupportedAlgorithm | KdfError.InvalidParams | KdfError.InvalidSalt | KdfError.CryptoFailure => wrong
+    }
+    assert(e1.version == 99)
+
+    let dummy2 = PhcHash {
+        algo: .Argon2id,
+        version: 99,
+        mem_kib: 0,
+        iterations: 0,
+        parallelism: 0,
+        log_n: 0,
+        block_size_r: 0,
+        salt: Vec.new(),
+        hash: Vec.new(),
+    }
+    let wrong2 = PhcHash {
+        algo: .Argon2id,
+        version: 0,
+        mem_kib: 0,
+        iterations: 0,
+        parallelism: 0,
+        log_n: 0,
+        block_size_r: 0,
+        salt: Vec.new(),
+        hash: Vec.new(),
+    }
+    let e2 = PhcHash.parse("$$bcrypt$$v=2$$rounds=10$$YWJjZGVmZ2g$$YWJjZGVmZ2g") catch {
+        KdfError.UnsupportedAlgorithm => dummy2
+        KdfError.InvalidPhc | KdfError.InvalidParams | KdfError.InvalidSalt | KdfError.CryptoFailure => wrong2
+    }
+    assert(e2.version == 99)
+
+    let short_salt: [u8] = "1234"
+    let e3 = hash_argon2id("pw", short_salt, Argon2idConfig.insecure_test_only()) catch {
+        KdfError.InvalidSalt => "ERR"
+        KdfError.InvalidPhc | KdfError.UnsupportedAlgorithm | KdfError.InvalidParams | KdfError.CryptoFailure => "WRONG"
+    }
+    assert(e3 == "ERR")
+
+    let dup_a2 = PhcHash.parse("$$argon2id$$v=19$$m=64,m=128,t=1,p=1$$MDEyMzQ1Njc4OWFiY2RlZg$$YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXoxMjM0NTY") catch {
+        KdfError.InvalidPhc => dummy
+        KdfError.UnsupportedAlgorithm | KdfError.InvalidParams | KdfError.InvalidSalt | KdfError.CryptoFailure => wrong
+    }
+    assert(dup_a2.version == 99)
+
+    let dup_sc = PhcHash.parse("$$scrypt$$ln=10,ln=12,r=8,p=1$$MDEyMzQ1Njc4OWFiY2RlZg$$YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXoxMjM0NTY") catch {
+        KdfError.InvalidPhc => dummy
+        KdfError.UnsupportedAlgorithm | KdfError.InvalidParams | KdfError.InvalidSalt | KdfError.CryptoFailure => wrong
+    }
+    assert(dup_sc.version == 99)
+}

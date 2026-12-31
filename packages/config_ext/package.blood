@@ -1,0 +1,5 @@
+Package {
+    name: "config_ext"
+    version: "0.1.0"
+    caps: []
+}

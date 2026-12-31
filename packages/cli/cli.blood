@@ -1,0 +1,66 @@
+// Pure Blood scaffold & CLI command generator for `heme` apps (`caps: []`, Wasm-ready).
+// Generates deterministic `package.blood`, `app.blood`, and `.env.example` templates for
+// API-only and Full-Stack applications, plus CLI subcommand dispatch.
+
+/// Scaffold template mode for `heme new`.
+@derive(Copy, Eq, Show)
+pub enum AppTemplate {
+    ApiOnly
+    FullStack
+}
+
+/// Generated file entry `(relative_path, contents)`.
+@derive(Eq, Show)
+pub struct ScaffoldFile {
+    pub path: str
+    pub content: str
+}
+
+/// Parsed `heme` CLI command.
+@derive(Eq, Show)
+pub enum HemeCommand {
+    NewApp { name: str, template: AppTemplate }
+    Routes
+    OpenApiExport
+    MigrateStatus
+    Doctor
+    Help
+}
+
+/// Parses a `heme` CLI argument slice into a structured `HemeCommand`.
+pub fn parse_cli_args(args: [str]) -> HemeCommand {
+    if args.len() == 0 {
+        return .Help
+    }
+    let cmd = args[0]
+    if cmd == "new" && args.len() >= 2 {
+        let tmpl = if args.len() >= 3 && args[2] == "--api" {
+            AppTemplate.ApiOnly
+        } else {
+            AppTemplate.FullStack
+        }
+        return .NewApp { name: args[1].clone(), template: tmpl }
+    }
+    if cmd == "routes" { return .Routes }
+    if cmd == "openapi" { return .OpenApiExport }
+    if cmd == "migrate" { return .MigrateStatus }
+    if cmd == "doctor" { return .Doctor }
+    .Help
+}
+
+/// Generates deterministic scaffold files for a new `heme` project.
+pub fn generate_scaffold(app_name: str, template: AppTemplate) -> Vec<ScaffoldFile> {
+    let files: Vec<ScaffoldFile> = Vec.new()
+    let pkg = "Package {\n    name: \"${app_name}\"\n    version: \"0.1.0\"\n    caps: []\n}\n"
+    files.push(ScaffoldFile { path: "${app_name}/package.blood", content: pkg })
+
+    let env_ex = "APP_ENV=dev\nHOST=127.0.0.1\nPORT=8080\nSECRET_KEY=replace-with-32-plus-random-bytes\nDATABASE_URL=sqlite://./dev.db\n"
+    files.push(ScaffoldFile { path: "${app_name}/.env.example", content: env_ex })
+
+    let main_src = match template {
+        .ApiOnly => "// ${app_name} — heme API-only starter\n// Includes router, middleware, OpenAPI 3.1, and RFC 9457 error handling.\n"
+        .FullStack => "// ${app_name} — heme Full-Stack starter\n// Includes router, templates, sessions, CSRF, RBAC, i18n, storage, and admin.\n"
+    }
+    files.push(ScaffoldFile { path: "${app_name}/main.blood", content: main_src })
+    files
+}
