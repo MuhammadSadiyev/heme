@@ -1,0 +1,155 @@
+// KSUID (K-Sortable Unique Identifier) following the Segment KSUID spec.
+// 20 bytes = 4-byte big-endian timestamp (seconds since epoch 1400000000) + 16-byte random payload.
+// Encoded as a canonical 27-character Base62 string (`0-9A-Za-z`).
+
+/// Segment KSUID epoch offset (2014-05-13T16:53:20Z in Unix seconds).
+pub const KSUID_EPOCH: u64 = 1400000000
+
+const BASE62: [u8; 62] = [
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J',
+    'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T',
+    'U', 'V', 'W', 'X', 'Y', 'Z',
+    'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j',
+    'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't',
+    'u', 'v', 'w', 'x', 'y', 'z',
+]
+
+@inline(always)
+fn base62_decode(b: u8) -> i32 {
+    if b >= '0' && b <= '9' {
+        return (b - '0').to_i32()
+    }
+    if b >= 'A' && b <= 'Z' {
+        return (b - 'A' + 10).to_i32()
+    }
+    if b >= 'a' && b <= 'z' {
+        return (b - 'a' + 36).to_i32()
+    }
+    -1
+}
+
+/// A 160-bit K-Sortable Unique Identifier (Segment KSUID spec).
+@derive(Copy, Eq, Ord)
+pub struct Ksuid {
+    priv bytes: [u8; 20]
+}
+
+/// The nil KSUID (20 zero bytes, `"000000000000000000000000000"`).
+pub const KSUID_NIL: Ksuid = Ksuid { bytes: [0; 20] }
+
+/// The max KSUID (20 `0xff` bytes).
+pub const KSUID_MAX: Ksuid = Ksuid { bytes: [0xff; 20] }
+
+pub fn Ksuid.from_bytes(b: [u8; 20]) -> Ksuid {
+    Ksuid { bytes: b }
+}
+
+pub fn Ksuid.as_bytes(k: Ksuid) -> [u8; 20] {
+    k.bytes
+}
+
+/// Constructs a KSUID from a Unix timestamp in seconds and 16 random payload bytes.
+pub fn Ksuid.from_parts(unix_secs: u64, payload: [u8; 16]) -> Ksuid fails { IdError } {
+    if unix_secs < KSUID_EPOCH {
+        fail .Overflow
+    }
+    let rel = unix_secs - KSUID_EPOCH
+    if rel > 0xffffffff {
+        fail .Overflow
+    }
+    let b: [u8; 20] = [0; 20]
+    b[0] = ((rel >> 24) & 0xff).to_u8()
+    b[1] = ((rel >> 16) & 0xff).to_u8()
+    b[2] = ((rel >> 8) & 0xff).to_u8()
+    b[3] = (rel & 0xff).to_u8()
+    for i in 0..16 {
+        b[4 + i] = payload[i]
+    }
+    Ksuid { bytes: b }
+}
+
+/// Generates a new KSUID using `std.sys.Clock` and `std.sys.Random`.
+pub fn Ksuid.new() -> Ksuid needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno, IdError } {
+    let unix_secs = now_unix_ms() / 1000
+    Ksuid.from_parts(unix_secs, fill_random_16()?)?
+}
+
+/// Returns the embedded Unix timestamp in seconds.
+pub fn Ksuid.timestamp_secs(k: Ksuid) -> u64 {
+    let rel: u64 = (k.bytes[0].to_u64() << 24)
+        | (k.bytes[1].to_u64() << 16)
+        | (k.bytes[2].to_u64() << 8)
+        | k.bytes[3].to_u64()
+    rel + KSUID_EPOCH
+}
+
+/// Encodes the KSUID as a canonical 27-character zero-padded Base62 string.
+pub fn Ksuid.to_str(k: Ksuid) -> str {
+    // Convert 20-byte big-endian integer (5 x u32 limbs) to Base62.
+    let limbs: [u32; 5] = [0; 5]
+    for i in 0..5 {
+        let off = i * 4
+        limbs[i] = (k.bytes[off].to_u32() << 24)
+            | (k.bytes[off + 1].to_u32() << 16)
+            | (k.bytes[off + 2].to_u32() << 8)
+            | k.bytes[off + 3].to_u32()
+    }
+
+    let chars: [u8; 27] = ['0'; 27]
+    let out_idx: u64 = 27
+    while out_idx > 0 {
+        let rem: u64 = 0
+        for i in 0..5 {
+            let cur = (rem << 32) | limbs[i].to_u64()
+            limbs[i] = (cur / 62).to_u32()
+            rem = cur % 62
+        }
+        out_idx -= 1
+        chars[out_idx] = BASE62[rem]
+    }
+
+    let out = std.bytes.Bytes.with_capacity(27)
+    for i in 0..27 {
+        out.push_byte(chars[i])
+    }
+    ascii_bytes_to_str(out)
+}
+
+/// Parses a canonical 27-character Base62 KSUID string.
+/// Rejects wrong length, non-Base62 characters, and values overflowing 160 bits.
+pub fn Ksuid.parse(s: str) -> Ksuid fails { IdError } {
+    let raw: [u8] = s
+    if raw.len() != 27 {
+        fail .InvalidLength
+    }
+    let limbs: [u32; 5] = [0; 5]
+    for i in 0..27 {
+        let d = base62_decode(raw[i])
+        if d < 0 {
+            fail .InvalidChar { at: i }
+        }
+        let carry: u64 = d.to_u64()
+        let j: u64 = 5
+        while j > 0 {
+            j -= 1
+            let val = limbs[j].to_u64() * 62 + carry
+            limbs[j] = (val & 0xffffffff).to_u32()
+            carry = val >> 32
+        }
+        if carry > 0 {
+            fail .Overflow
+        }
+    }
+
+    let b: [u8; 20] = [0; 20]
+    for i in 0..5 {
+        let off = i * 4
+        let v = limbs[i]
+        b[off] = ((v >> 24) & 0xff).to_u8()
+        b[off + 1] = ((v >> 16) & 0xff).to_u8()
+        b[off + 2] = ((v >> 8) & 0xff).to_u8()
+        b[off + 3] = (v & 0xff).to_u8()
+    }
+    Ksuid { bytes: b }
+}

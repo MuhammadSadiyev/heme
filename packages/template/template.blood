@@ -1,0 +1,665 @@
+// Auto-escaping HTML / text template engine (inspired by MiniJinja / Tera / Jinja2).
+// Compiles template source once into a flat node list and renders against any `Context`.
+// 100% pure Blood, zero dependencies, `caps: []`, Wasm-ready.
+
+const MAX_RENDER_DEPTH: u64 = 32
+
+/// Error raised during template compilation or rendering.
+@derive(Copy, Eq, Show)
+pub enum TemplateError {
+    UnclosedTag { at: u64 }
+    UnexpectedTag { at: u64 }
+    SyntaxError { at: u64 }
+    UnknownFilter { at: u64 }
+    MaxDepthExceeded
+}
+
+@derive(Copy, Eq)
+pub enum OutputMode {
+    Html
+    Text
+}
+
+enum RawNode {
+    Literal { text: str }
+    Expr { raw: str }
+    Block { raw: str }
+}
+
+/// A compiled template (parse once, render many times).
+pub struct Template {
+    priv mode: OutputMode
+    priv nodes: Vec<RawNode>
+}
+
+/// Compiles a template with HTML auto-escaping enabled (`&`, `<`, `>`, `"`, `'`).
+pub fn Template.compile_html(src: str) -> Template fails { TemplateError } {
+    Template.compile_with_mode(src, OutputMode.Html)?
+}
+
+/// Compiles a plain-text template without automatic HTML escaping.
+pub fn Template.compile_text(src: str) -> Template fails { TemplateError } {
+    Template.compile_with_mode(src, OutputMode.Text)?
+}
+
+fn find_pair(raw: [u8], from: u64, c0: u8, c1: u8) -> Option<u64> {
+    let len = raw.len()
+    let i = from
+    while i + 1 < len {
+        if raw[i] == c0 && raw[i + 1] == c1 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn trim_trailing_ws(s: str) -> str {
+    let raw: [u8] = s
+    let end = raw.len()
+    while end > 0 {
+        let b = raw[end - 1]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    if end == raw.len() {
+        return s.clone()
+    }
+    s[0..end].clone()
+}
+
+fn trim_leading_ws(s: str) -> str {
+    let raw: [u8] = s
+    let start: u64 = 0
+    while start < raw.len() {
+        let b = raw[start]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            start += 1
+        } else {
+            break
+        }
+    }
+    s[start..raw.len()].clone()
+}
+
+/// Compiles `src` with an explicit `OutputMode`.
+pub fn Template.compile_with_mode(src: str, mode: OutputMode) -> Template fails { TemplateError } {
+    let raw: [u8] = src
+    let len = raw.len()
+    let nodes: Vec<RawNode> = Vec.new()
+    let pos: u64 = 0
+    let trim_next = false
+
+    while pos < len {
+        // Scan for next `{{`, `{%`, or `{#`.
+        let scan = pos
+        let tag_kind: u8 = 0
+        while scan + 1 < len {
+            if raw[scan] == '{' {
+                let n = raw[scan + 1]
+                if n == '{' || n == '%' || n == '#' {
+                    tag_kind = n
+                    break
+                }
+            }
+            scan += 1
+        }
+        if tag_kind == 0 {
+            let tail = src[pos..len].clone()
+            if trim_next {
+                tail = trim_leading_ws(tail)
+            }
+            if tail.len() > 0 {
+                nodes.push(RawNode.Literal { text: tail })
+            }
+            break
+        }
+
+        if scan > pos {
+            let lit = src[pos..scan].clone()
+            if trim_next {
+                lit = trim_leading_ws(lit)
+                trim_next = false
+            }
+            // Check left whitespace-trim marker (`{{-`, `{%-`, `{#-`).
+            if scan + 2 < len && raw[scan + 2] == '-' {
+                lit = trim_trailing_ws(lit)
+            }
+            if lit.len() > 0 {
+                nodes.push(RawNode.Literal { text: lit })
+            }
+        } else if scan + 2 < len && raw[scan + 2] == '-' {
+            // Trim trailing ws on previous literal node if present.
+            if nodes.len() > 0 {
+                let last_idx = nodes.len() - 1
+                let replaced: Option<str> = match nodes.get_view(last_idx) {
+                    .Some(n) => match n {
+                        RawNode.Literal { text } => .Some(trim_trailing_ws(text.clone())),
+                        _ => .None,
+                    },
+                    .None => .None,
+                }
+                if replaced is .Some(t) {
+                    nodes[last_idx] = RawNode.Literal { text: t }
+                }
+            }
+            trim_next = false
+        } else {
+            trim_next = false
+        }
+
+        let close_c0: u8 = if tag_kind == '{' { '}' } else if tag_kind == '%' { '%' } else { '#' }
+        let close = match find_pair(raw, scan + 2, close_c0, '}') {
+            .Some(idx) => idx,
+            .None => fail .UnclosedTag { at: scan },
+        }
+
+        let inner_start = scan + 2
+        if inner_start < close && raw[inner_start] == '-' {
+            inner_start += 1
+        }
+        let inner_end = close
+        if inner_end > inner_start && raw[inner_end - 1] == '-' {
+            inner_end -= 1
+            trim_next = true
+        }
+        let body = src[inner_start..inner_end].trim().clone()
+
+        if tag_kind == '{' {
+            nodes.push(RawNode.Expr { raw: body })
+        } else if tag_kind == '%' {
+            nodes.push(RawNode.Block { raw: body })
+        }
+        // Comments `{# ... #}` are skipped completely.
+        pos = close + 2
+    }
+
+    Template { mode: mode, nodes: nodes }
+}
+
+fn unquote_str(s: str) -> str {
+    let t = s.trim()
+    let raw: [u8] = t
+    let len = raw.len()
+    if len >= 2 && ((raw[0] == '"' && raw[len - 1] == '"') || (raw[0] == '\'' && raw[len - 1] == '\'')) {
+        return t[1..(len - 1)].clone()
+    }
+    t.clone()
+}
+
+fn eval_atom(expr: str, ctx: Context) -> Value {
+    let t = expr.trim()
+    let raw: [u8] = t
+    let len = raw.len()
+    if len == 0 {
+        return Value.Null
+    }
+    if t == "true" { return Value.Bool { val: true } }
+    if t == "false" { return Value.Bool { val: false } }
+    if t == "null" || t == "none" { return Value.Null }
+    if len >= 2 && ((raw[0] == '"' && raw[len - 1] == '"') || (raw[0] == '\'' && raw[len - 1] == '\'')) {
+        return Value.Str { val: t[1..(len - 1)].clone() }
+    }
+    if (raw[0] >= '0' && raw[0] <= '9') || (raw[0] == '-' && len > 1 && raw[1] >= '0' && raw[1] <= '9') {
+        let n = std.num.parse_i64(t) catch {
+            std.Malformed { .. } => return ctx.resolve(t),
+            std.Overflow => return ctx.resolve(t),
+        }
+        return Value.Int { val: n }
+    }
+    ctx.resolve(t)
+}
+
+priv fn split_outside_quotes(s: str, sep: u8) -> Vec<str> {
+    let raw: [u8] = s
+    let len = raw.len()
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < len {
+        let b = raw[i]
+        if quote != 0 {
+            if b == '\\' && i + 1 < len {
+                i += 2
+                continue
+            }
+            if b == quote {
+                quote = 0
+            }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == sep {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(s[start..len].clone())
+    out
+}
+
+priv fn find_op_outside_quotes(s: str, op: str) -> Option<u64> {
+    let raw: [u8] = s
+    let opb: [u8] = op
+    let len = raw.len()
+    let olen = opb.len()
+    if olen == 0 || olen > len {
+        return .None
+    }
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i + olen <= len {
+        let b = raw[i]
+        if quote != 0 {
+            if b == '\\' && i + 1 < len {
+                i += 2
+                continue
+            }
+            if b == quote {
+                quote = 0
+            }
+            i += 1
+            continue
+        }
+        if b == '"' || b == '\'' {
+            quote = b
+            i += 1
+            continue
+        }
+        let ok = true
+        for j in 0..olen {
+            if raw[i + j] != opb[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn split_filter_args(s: str) -> (str, str) {
+    let raw: [u8] = s
+    let paren: u64 = raw.len()
+    for i in 0..raw.len() {
+        if raw[i] == '(' {
+            paren = i
+            break
+        }
+    }
+    if paren == raw.len() {
+        return (s.trim().clone(), "")
+    }
+    let name = s[0..paren].trim().clone()
+    let end = raw.len()
+    if end > paren + 1 && raw[end - 1] == ')' {
+        end -= 1
+    }
+    (name, s[(paren + 1)..end].trim().clone())
+}
+
+priv fn apply_filter(move val: Value, filter_spec: str, mut is_safe: bool, mut force_escape: bool) -> Value fails { TemplateError } {
+    let (name, args) = split_filter_args(filter_spec)
+    if name == "safe" {
+        is_safe = true
+        return val
+    }
+    if name == "escape" || name == "e" {
+        force_escape = true
+        return val
+    }
+    if name == "upper" {
+        let s = val.to_text()
+        let out = std.bytes.Bytes.with_capacity(s.len())
+        let raw: [u8] = s
+        for b in raw {
+            out.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+        }
+        let res = out.to_str() catch { std.Malformed { .. } => s }
+        return Value.Str { val: res }
+    }
+    if name == "lower" {
+        return Value.Str { val: std.text.ascii_lower_str(val.to_text()) }
+    }
+    if name == "trim" {
+        return Value.Str { val: val.to_text().trim().clone() }
+    }
+    if name == "len" || name == "length" {
+        let n: i64 = match val {
+            Value.Str { val: sv } => sv.len().to_i64(),
+            Value.List { items } => items.len().to_i64(),
+            Value.Obj { fields } => fields.len().to_i64(),
+            _ => 0,
+        }
+        return Value.Int { val: n }
+    }
+    if name == "default" {
+        if !val.is_truthy() {
+            return Value.Str { val: unquote_str(args) }
+        }
+        return val
+    }
+    if name == "capitalize" {
+        let s = val.to_text()
+        if s.len() == 0 {
+            return Value.Str { val: "" }
+        }
+        let raw: [u8] = s
+        let first = if raw[0] >= 'a' && raw[0] <= 'z' { raw[0] - 32 } else { raw[0] }
+        let out = std.bytes.Bytes.with_capacity(s.len())
+        out.push_byte(first)
+        if raw.len() > 1 {
+            out.push_bytes(raw[1..raw.len()])
+        }
+        let res = out.to_str() catch { std.Malformed { .. } => s }
+        return Value.Str { val: res }
+    }
+    if name == "truncate" {
+        let n = std.num.parse_u64(args) catch {
+            std.Malformed { .. } => fail .SyntaxError { at: 0 },
+            std.Overflow => fail .SyntaxError { at: 0 },
+        }
+        let s = val.to_text()
+        if s.len() <= n {
+            return Value.Str { val: s }
+        }
+        return Value.Str { val: s[0..n].clone() }
+    }
+    if name == "replace" {
+        let parts = split_outside_quotes(args, ',')
+        if parts.len() != 2 {
+            fail .SyntaxError { at: 0 }
+        }
+        let from_s = unquote_str(parts[0])
+        let to_s = unquote_str(parts[1])
+        return Value.Str { val: val.to_text().replace(from_s, to_s) }
+    }
+    fail .UnknownFilter { at: 0 }
+}
+
+priv fn eval_expr(expr: str, ctx: Context) -> (Value, bool, bool) fails { TemplateError } {
+    let parts = split_outside_quotes(expr, '|')
+    let val = eval_atom(parts[0], ctx)
+    let is_safe = false
+    let force_escape = false
+    for i in 1..parts.len() {
+        let flt = parts[i].trim()
+        if flt.len() > 0 {
+            val = apply_filter(move val, flt, mut is_safe, mut force_escape)?
+        }
+    }
+    (val, is_safe, force_escape)
+}
+
+priv fn eval_condition(cond_in: str, ctx: Context) -> bool {
+    let cond = cond_in.trim()
+    let negate = false
+    if cond.starts_with("not ") {
+        negate = true
+        cond = cond[4..cond.len()].trim()
+    } else if cond.starts_with("!") {
+        negate = true
+        cond = cond[1..cond.len()].trim()
+    }
+
+    let res = if find_op_outside_quotes(cond, "==") is .Some(pos) {
+        let a = eval_atom(cond[0..pos], ctx)
+        let b = eval_atom(cond[(pos + 2)..cond.len()], ctx)
+        a.to_text() == b.to_text()
+    } else if find_op_outside_quotes(cond, "!=") is .Some(pos) {
+        let a = eval_atom(cond[0..pos], ctx)
+        let b = eval_atom(cond[(pos + 2)..cond.len()], ctx)
+        a.to_text() != b.to_text()
+    } else if find_op_outside_quotes(cond, "<=") is .Some(pos) {
+        let a = eval_atom(cond[0..pos], ctx)
+        let b = eval_atom(cond[(pos + 2)..cond.len()], ctx)
+        match (a, b) {
+            (Value.Int { val: x }, Value.Int { val: y }) => x <= y,
+            _ => a.to_text() <= b.to_text(),
+        }
+    } else if find_op_outside_quotes(cond, ">=") is .Some(pos) {
+        let a = eval_atom(cond[0..pos], ctx)
+        let b = eval_atom(cond[(pos + 2)..cond.len()], ctx)
+        match (a, b) {
+            (Value.Int { val: x }, Value.Int { val: y }) => x >= y,
+            _ => a.to_text() >= b.to_text(),
+        }
+    } else if find_op_outside_quotes(cond, "<") is .Some(pos) {
+        let a = eval_atom(cond[0..pos], ctx)
+        let b = eval_atom(cond[(pos + 1)..cond.len()], ctx)
+        match (a, b) {
+            (Value.Int { val: x }, Value.Int { val: y }) => x < y,
+            _ => a.to_text() < b.to_text(),
+        }
+    } else if find_op_outside_quotes(cond, ">") is .Some(pos) {
+        let a = eval_atom(cond[0..pos], ctx)
+        let b = eval_atom(cond[(pos + 1)..cond.len()], ctx)
+        match (a, b) {
+            (Value.Int { val: x }, Value.Int { val: y }) => x > y,
+            _ => a.to_text() > b.to_text(),
+        }
+    } else {
+        eval_atom(cond, ctx).is_truthy()
+    }
+
+    if negate { !res } else { res }
+}
+
+fn find_matching_block_end(nodes: [RawNode], start: u64, open_kw: str, close_kw: str) -> u64 fails { TemplateError } {
+    let depth: u64 = 1
+    let i = start
+    while i < nodes.len() {
+        match nodes[i] {
+            RawNode.Block { raw } => {
+                if raw.starts_with(open_kw) {
+                    depth += 1
+                } else if raw == close_kw {
+                    depth -= 1
+                    if depth == 0 {
+                        return i
+                    }
+                }
+            },
+            _ => {},
+        }
+        i += 1
+    }
+    fail .UnclosedTag { at: start }
+}
+
+fn render_range(
+    nodes: [RawNode],
+    from: u64,
+    to: u64,
+    mode: OutputMode,
+    mut ctx: Context,
+    mut out: std.bytes.Bytes,
+    depth: u64,
+) fails { TemplateError } {
+    if depth > MAX_RENDER_DEPTH {
+        fail .MaxDepthExceeded
+    }
+    let i = from
+    while i < to {
+        match nodes[i] {
+            RawNode.Literal { text } => {
+                out.push_str(text)
+                i += 1
+            },
+            RawNode.Expr { raw } => {
+                let (val, is_safe, force_escape) = eval_expr(raw, ctx)?
+                let text = val.to_text()
+                let should_escape = (mode == OutputMode.Html && !is_safe) || force_escape
+                if should_escape {
+                    push_html_escaped(mut out, text)
+                } else {
+                    out.push_str(text)
+                }
+                i += 1
+            },
+            RawNode.Block { raw } => {
+                if raw.starts_with("if ") {
+                    let end_idx = find_matching_block_end(nodes, i + 1, "if ", "endif")?
+                    // Collect top-level branches (`if`, `elif`, `else`) up to `end_idx`.
+                    let b_conds: Vec<str> = Vec.new()
+                    let b_starts: Vec<u64> = Vec.new()
+                    let b_ends: Vec<u64> = Vec.new()
+                    b_conds.push(raw[3..raw.len()].clone())
+                    b_starts.push(i + 1)
+
+                    let nest: u64 = 0
+                    let scan = i + 1
+                    while scan < end_idx {
+                        match nodes[scan] {
+                            RawNode.Block { raw: br } => {
+                                if br.starts_with("if ") || br.starts_with("for ") {
+                                    nest += 1
+                                } else if br == "endif" || br == "endfor" {
+                                    if nest > 0 {
+                                        nest -= 1
+                                    }
+                                } else if nest == 0 && br.starts_with("elif ") {
+                                    b_ends.push(scan)
+                                    b_conds.push(br[5..br.len()].clone())
+                                    b_starts.push(scan + 1)
+                                } else if nest == 0 && br == "else" {
+                                    b_ends.push(scan)
+                                    b_conds.push("true")
+                                    b_starts.push(scan + 1)
+                                }
+                            },
+                            _ => {},
+                        }
+                        scan += 1
+                    }
+                    b_ends.push(end_idx)
+
+                    for bi in 0..b_conds.len() {
+                        if eval_condition(b_conds[bi], ctx) {
+                            render_range(nodes, b_starts[bi], b_ends[bi], mode, mut ctx, mut out, depth + 1)?
+                            break
+                        }
+                    }
+                    i = end_idx + 1
+                } else if raw.starts_with("for ") {
+                    let end_idx = find_matching_block_end(nodes, i + 1, "for ", "endfor")?
+                    let header = raw[4..raw.len()].trim()
+                    if !header.contains(" in ") {
+                        fail .SyntaxError { at: i }
+                    }
+                    let hp = header.split(" in ")
+                    let var_name = hp[0].trim().clone()
+                    let list_expr = hp[1].trim()
+
+                    // Optional `{% else %}` branch for empty lists.
+                    let else_idx = end_idx
+                    let nest: u64 = 0
+                    let scan = i + 1
+                    while scan < end_idx {
+                        match nodes[scan] {
+                            RawNode.Block { raw: br } => {
+                                if br.starts_with("if ") || br.starts_with("for ") {
+                                    nest += 1
+                                } else if br == "endif" || br == "endfor" {
+                                    if nest > 0 {
+                                        nest -= 1
+                                    }
+                                } else if nest == 0 && br == "else" {
+                                    else_idx = scan
+                                    break
+                                }
+                            },
+                            _ => {},
+                        }
+                        scan += 1
+                    }
+
+                    let iterable = ctx.resolve(list_expr)
+                    let items: Vec<Value> = match iterable {
+                        Value.List { items } => items,
+                        _ => Vec.new(),
+                    }
+
+                    if items.len() == 0 {
+                        if else_idx < end_idx {
+                            render_range(nodes, else_idx + 1, end_idx, mode, mut ctx, mut out, depth + 1)?
+                        }
+                    } else {
+                        let total = items.len()
+                        let saved_item = ctx.map.get_view(var_name) is .Some(_)
+                        let prev_item = match ctx.map.get_view(var_name) {
+                            .Some(pv) => pv.deep_clone(),
+                            .None => Value.Null,
+                        }
+                        let saved_loop = ctx.map.get_view("loop") is .Some(_)
+                        let prev_loop = match ctx.map.get_view("loop") {
+                            .Some(pl) => pl.deep_clone(),
+                            .None => Value.Null,
+                        }
+
+                        for idx in 0..total {
+                            if items.get_view(idx) is .Some(el) {
+                                ctx.set(var_name, el.deep_clone())
+                            }
+                            let lm: Map<str, Value> = Map.new()
+                            lm.insert("index", Value.Int { val: (idx + 1).to_i64() })
+                            lm.insert("index0", Value.Int { val: idx.to_i64() })
+                            lm.insert("len", Value.Int { val: total.to_i64() })
+                            lm.insert("first", Value.Bool { val: idx == 0 })
+                            lm.insert("last", Value.Bool { val: idx + 1 == total })
+                            ctx.set_obj("loop", move lm)
+                            render_range(nodes, i + 1, else_idx, mode, mut ctx, mut out, depth + 1)?
+                        }
+
+                        if saved_item {
+                            ctx.set(var_name, move prev_item)
+                        } else {
+                            let _ = ctx.map.remove(var_name)
+                        }
+                        if saved_loop {
+                            ctx.set("loop", move prev_loop)
+                        } else {
+                            let _ = ctx.map.remove("loop")
+                        }
+                    }
+                    i = end_idx + 1
+                } else {
+                    fail .UnexpectedTag { at: i }
+                }
+            },
+        }
+    }
+}
+
+/// Renders the compiled template against `ctx`.
+pub fn Template.render(t: Template, ctx: Context) -> str fails { TemplateError } {
+    let local_ctx = Context { map: Map.new() }
+    ctx.map.for_each { k, v =>
+        local_ctx.map.insert(k.clone(), v.deep_clone())
+    }
+    let out = std.bytes.Bytes.new()
+    render_range(t.nodes, 0, t.nodes.len(), t.mode, mut local_ctx, mut out, 0)?
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+/// One-shot HTML auto-escaping render convenience function.
+pub fn render_html(src: str, ctx: Context) -> str fails { TemplateError } {
+    Template.compile_html(src)?.render(ctx)?
+}
+
+/// One-shot plain-text render convenience function.
+pub fn render_text(src: str, ctx: Context) -> str fails { TemplateError } {
+    Template.compile_text(src)?.render(ctx)?
+}

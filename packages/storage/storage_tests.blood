@@ -1,0 +1,169 @@
+test "ObjectKey rejects traversal, leading slash, empty, and backslashes" {
+    assert(ObjectKey.parse("dir/file.parquet")?.as_str() == "dir/file.parquet")
+
+    let bad_keys: [str; 6] = ["", "/abs/path", "a/../b", "a/./b", "a//b", "a\\b"]
+    for k in bad_keys {
+        let res = try {
+            let _ = ObjectKey.parse(k)?
+            "OK"
+        } catch {
+            StorageError.InvalidKey { .. } => "INVALID",
+            StorageError.NotFound { .. } => "NF",
+            StorageError.AlreadyExists { .. } => "AE",
+            StorageError.PreconditionFailed { .. } => "PF",
+            StorageError.InvalidUri { .. } => "IU",
+            StorageError.InvalidRange { .. } => "IR",
+            StorageError.UnsupportedProvider { .. } => "UP",
+        }
+        assert(res == "INVALID")
+    }
+}
+
+test "StoreUri parses S3, R2, GCS, Azure, MinIO, Memory, and File URIs" {
+    let s3 = StoreUri.parse("s3://my-bucket/data/part-0.parquet")?
+    assert(s3.provider == Provider.S3)
+    assert(s3.bucket == "my-bucket")
+    assert(s3.key == "data/part-0.parquet")
+
+    let r2 = StoreUri.parse("r2://assets/img.png")?
+    assert(r2.provider == Provider.R2)
+    assert(r2.bucket == "assets")
+
+    let gs = StoreUri.parse("gs://lake/events.csv")?
+    assert(gs.provider == Provider.Gcs)
+
+    let az = StoreUri.parse("az://container/blob.bin")?
+    assert(az.provider == Provider.Azure)
+
+    let local = StoreUri.parse("file:///tmp/data.json")?
+    assert(local.provider == Provider.Local)
+    assert(local.key == "/tmp/data.json")
+}
+
+test "EndpointConfig builds URLs for S3, R2, MinIO, GCS, and Azure" {
+    let s3 = EndpointConfig {
+        provider: Provider.S3,
+        bucket: "analytics",
+        aws_region: "us-east-1",
+        account_id: "",
+        custom_endpoint: "",
+        path_style: false,
+    }
+    assert(s3.object_url("logs/a b.parquet")? == "https://analytics.s3.us-east-1.amazonaws.com/logs/a%20b.parquet")
+
+    let r2 = EndpointConfig {
+        provider: Provider.R2,
+        bucket: "media",
+        aws_region: "auto",
+        account_id: "acct123",
+        custom_endpoint: "",
+        path_style: true,
+    }
+    assert(r2.object_url("u/1.png")? == "https://acct123.r2.cloudflarestorage.com/media/u/1.png")
+
+    let gcs = EndpointConfig {
+        provider: Provider.Gcs,
+        bucket: "my-lake",
+        aws_region: "",
+        account_id: "",
+        custom_endpoint: "",
+        path_style: true,
+    }
+    assert(gcs.object_url("a/b.csv")? == "https://storage.googleapis.com/my-lake/a/b.csv")
+
+    let az = EndpointConfig {
+        provider: Provider.Azure,
+        bucket: "container1",
+        aws_region: "",
+        account_id: "myacct",
+        custom_endpoint: "",
+        path_style: true,
+    }
+    assert(az.object_url("blob.txt")? == "https://myacct.blob.core.windows.net/container1/blob.txt")
+}
+
+test "MemStore CRUD, range read, conditional ETag writes, copy, rename, and list" {
+    let store = MemStore.new()
+    store.set_clock_ms(1700000000000)
+
+    let m1 = store.put("logs/2027/01.txt", std.bytes.of_str("hello world"), default_put_options())?
+    assert(m1.size == 11)
+    assert(m1.last_modified_ms == 1700000000000)
+    assert(m1.etag.starts_with("\""))
+
+    // Range read & HTTP header.
+    let br = ByteRange { start: 6, end_exclusive: .Some(11) }
+    assert(br.to_http_header() == "bytes=6-10")
+    let part = store.get_range("logs/2027/01.txt", br)?
+    assert(std.text.from_utf8(part)? == "world")
+
+    // if_none_match_any rejects overwrite.
+    let exists_err = try {
+        let _ = store.put("logs/2027/01.txt", std.bytes.of_str("x"), PutOptions {
+            content_type: "text/plain",
+            if_match: .None,
+            if_none_match_any: true,
+        })?
+        "OK"
+    } catch {
+        StorageError.AlreadyExists { .. } => "EXISTS",
+        StorageError.NotFound { .. } => "NF",
+        StorageError.PreconditionFailed { .. } => "PF",
+        StorageError.InvalidKey { .. } => "IK",
+        StorageError.InvalidUri { .. } => "IU",
+        StorageError.InvalidRange { .. } => "IR",
+        StorageError.UnsupportedProvider { .. } => "UP",
+    }
+    assert(exists_err == "EXISTS")
+
+    // if_match succeeds only with matching ETag.
+    let m2 = store.put("logs/2027/01.txt", std.bytes.of_str("updated"), PutOptions {
+        content_type: "text/plain",
+        if_match: .Some(m1.etag.clone()),
+        if_none_match_any: false,
+    })?
+    assert(m2.etag != m1.etag)
+
+    // Copy, rename, and delimiter listing.
+    let _ = store.copy_object("logs/2027/01.txt", "logs/2027/02.txt")?
+    let _ = store.put("logs/root.txt", std.bytes.of_str("r"), default_put_options())?
+    let listing = store.list("logs/", "/")
+    assert(listing.objects.len() == 1)
+    assert(listing.common_prefixes.len() == 1)
+    assert(listing.common_prefixes[0] == "logs/2027/")
+
+    let _ = store.rename("logs/root.txt", "logs/root-moved.txt")?
+    assert(store.head("logs/root-moved.txt")?.size == 1)
+    assert(store.len() == 3)
+}
+
+test "MemStore.list returns keys and common_prefixes in lexicographical order" {
+    let store = MemStore.new()
+    let payload = std.bytes.of_str("x")
+    let _ = store.put("z.txt", payload, default_put_options())?
+    let _ = store.put("a.txt", payload, default_put_options())?
+    let _ = store.put("m.txt", payload, default_put_options())?
+    let _ = store.put("p2/f.txt", payload, default_put_options())?
+    let _ = store.put("p1/f.txt", payload, default_put_options())?
+
+    let res = store.list("", "/")
+    assert(res.objects.len() == 3)
+    assert(res.objects[0].key == "a.txt")
+    assert(res.objects[1].key == "m.txt")
+    assert(res.objects[2].key == "z.txt")
+    assert(res.common_prefixes.len() == 2)
+    assert(res.common_prefixes[0] == "p1/")
+    assert(res.common_prefixes[1] == "p2/")
+}
+
+test "LocalStore works deterministically with std.sys.MemFs" {
+    provide { std.sys.MemFs } {
+        let store = LocalStore.new("/bucket")
+        let meta = store.put("data/hello.txt", std.bytes.of_str("hello local"), default_put_options())?
+        assert(meta.size == 11)
+        assert(store.exists("data/hello.txt")?)
+        let part = store.get_range("data/hello.txt", ByteRange { start: 6, end_exclusive: .Some(11) })?
+        assert(std.text.from_utf8(part)? == "local")
+        assert(store.head("data/hello.txt")?.etag == meta.etag)
+    }
+}

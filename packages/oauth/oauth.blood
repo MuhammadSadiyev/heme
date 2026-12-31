@@ -1,0 +1,488 @@
+// Pure Blood OAuth 2.0 (RFC 6749), PKCE (RFC 7636), Device Flow (RFC 8628),
+// and OpenID Connect Discovery (RFC 8414) protocol core.
+// Transport-agnostic (`caps: []`, Wasm-ready): works with `http`, CLI, browser, or mock tests.
+
+/// Errors returned by OAuth 2.0 / PKCE / OIDC parsing and verification helpers.
+@derive(Eq, Show)
+pub enum OAuthError {
+    InvalidVerifier
+    InvalidChallenge
+    InvalidState
+    StateMismatch
+    MissingCode
+    ProviderError { code: str, description: str }
+    MalformedResponse { message: str }
+    MissingField { name: str }
+}
+
+/// PKCE code challenge method (RFC 7636 §4.2).
+@derive(Copy, Eq, Show)
+pub enum PkceMethod {
+    S256
+    Plain
+}
+
+/// A generated PKCE verifier/challenge pair.
+@derive(Eq, Show)
+pub struct PkceChallenge {
+    pub verifier: str
+    pub challenge: str
+    pub method: PkceMethod
+}
+
+/// Parameters for building an RFC 6749 authorization URL.
+pub struct AuthRequest {
+    pub auth_endpoint: str
+    pub client_id: str
+    pub redirect_uri: str
+    pub scope: str
+    pub state: str
+    pub nonce: str
+    pub pkce: Option<PkceChallenge>
+}
+
+/// Parsed authorization callback result.
+@derive(Eq, Show)
+pub struct CallbackResult {
+    pub code: str
+    pub state: str
+}
+
+/// Parsed OAuth 2.0 token endpoint response (RFC 6749 §5.1).
+@derive(Eq, Show)
+pub struct TokenResponse {
+    pub access_token: str
+    pub token_type: str
+    pub expires_in: Option<u64>
+    pub refresh_token: str
+    pub scope: str
+    pub id_token: str
+}
+
+/// Parameters for `grant_type=authorization_code` token exchange.
+pub struct AuthCodeParams {
+    pub client_id: str
+    pub client_secret: str
+    pub code: str
+    pub redirect_uri: str
+    pub code_verifier: str
+}
+
+/// Parameters for `grant_type=refresh_token` token exchange.
+pub struct RefreshParams {
+    pub client_id: str
+    pub client_secret: str
+    pub refresh_token: str
+    pub scope: str
+}
+
+/// Parsed OpenID Connect / OAuth 2.0 Authorization Server Metadata (RFC 8414).
+@derive(Eq, Show)
+pub struct OidcDiscovery {
+    pub issuer: str
+    pub authorization_endpoint: str
+    pub token_endpoint: str
+    pub jwks_uri: str
+    pub userinfo_endpoint: str
+    pub revocation_endpoint: str
+    pub device_authorization_endpoint: str
+}
+
+const HEX_UPPER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+]
+
+// Base64URL encoding without padding (RFC 4648 §5, used by RFC 7636 PKCE).
+pub fn base64url_encode_no_pad(data: [u8]) -> str {
+    let s = std.enc.base64_str(data, std.enc.Base64.UrlNoPad)
+    s
+}
+
+// Constant-time byte slice equality (prevents timing side channels on CSRF state & PKCE).
+pub fn constant_time_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i]
+    }
+    diff == 0
+}
+
+@inline(always)
+fn is_unreserved_rfc3986(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '.'
+        || b == '_'
+        || b == '~'
+}
+
+/// RFC 3986 percent-encoding for OAuth query strings and `application/x-www-form-urlencoded` bodies.
+pub fn percent_encode(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if is_unreserved_rfc3986(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(HEX_UPPER[(b >> 4).to_u64()])
+            out.push_byte(HEX_UPPER[(b & 0x0f).to_u64()])
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+/// Decodes `application/x-www-form-urlencoded` (treating `+` as space and `%XX`).
+pub fn percent_decode(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_form_lossy(mut out, s)
+    out
+}
+
+fn is_valid_verifier(v: str) -> bool {
+    let raw: [u8] = v
+    if raw.len() < 43 || raw.len() > 128 {
+        return false
+    }
+    for b in raw {
+        if !is_unreserved_rfc3986(b) {
+            return false
+        }
+    }
+    true
+}
+
+/// Computes the RFC 7636 `S256` PKCE code challenge: `BASE64URL_NOPAD(SHA256(verifier))`.
+pub fn pkce_s256_challenge(verifier: str) -> str fails { OAuthError } {
+    if !is_valid_verifier(verifier) {
+        fail .InvalidVerifier
+    }
+    let raw: [u8] = verifier
+    let digest = std.crypto.sha256(raw)
+    base64url_encode_no_pad(digest)
+}
+
+/// Deterministically derives an `S256` PKCE challenge from caller-supplied random bytes (32..=96 bytes).
+pub fn PkceChallenge.from_random_bytes(rand: [u8]) -> PkceChallenge fails { OAuthError } {
+    if rand.len() < 32 || rand.len() > 96 {
+        fail .InvalidVerifier
+    }
+    let verifier = base64url_encode_no_pad(rand)
+    let challenge = pkce_s256_challenge(verifier)?
+    PkceChallenge {
+        verifier: verifier,
+        challenge: challenge,
+        method: PkceMethod.S256,
+    }
+}
+
+/// Generates a fresh 32-byte cryptographically random `S256` PKCE challenge.
+pub fn PkceChallenge.generate() -> PkceChallenge needs { std.sys.Random } fails { std.os.Errno, OAuthError } {
+    let rand = std.sys.Random.bytes(32)?
+    PkceChallenge.from_random_bytes(rand)?
+}
+
+/// Constant-time verification of a PKCE `verifier` against a stored `challenge`.
+pub fn pkce_verify(verifier: str, challenge: str, method: PkceMethod) -> bool {
+    if !is_valid_verifier(verifier) {
+        return false
+    }
+    let computed = match method {
+        PkceMethod.S256 => {
+            let raw: [u8] = verifier
+            base64url_encode_no_pad(std.crypto.sha256(raw))
+        },
+        PkceMethod.Plain => verifier.clone(),
+    }
+    let a: [u8] = computed
+    let b: [u8] = challenge
+    constant_time_eq(a, b)
+}
+
+/// Builds a complete RFC 6749 authorization URL with percent-encoded parameters.
+pub fn AuthRequest.build_url(req: AuthRequest) -> str {
+    let out = req.auth_endpoint.clone()
+    if out.contains("?") {
+        out.push("&")
+    } else {
+        out.push("?")
+    }
+    out.push("response_type=code&client_id=")
+    out.push(percent_encode(req.client_id))
+    if req.redirect_uri.len() > 0 {
+        out.push("&redirect_uri=")
+        out.push(percent_encode(req.redirect_uri))
+    }
+    if req.scope.len() > 0 {
+        out.push("&scope=")
+        out.push(percent_encode(req.scope))
+    }
+    if req.state.len() > 0 {
+        out.push("&state=")
+        out.push(percent_encode(req.state))
+    }
+    if req.nonce.len() > 0 {
+        out.push("&nonce=")
+        out.push(percent_encode(req.nonce))
+    }
+    if req.pkce is .Some(p) {
+        out.push("&code_challenge=")
+        out.push(percent_encode(p.challenge))
+        out.push("&code_challenge_method=")
+        out.push(match p.method {
+            PkceMethod.S256 => "S256",
+            PkceMethod.Plain => "plain",
+        })
+    }
+    out
+}
+
+/// Parses an OAuth 2.0 redirect query string (with or without leading `?`) and
+/// validates `state` using constant-time comparison to prevent CSRF attacks.
+pub fn parse_callback(query_in: str, expected_state: str) -> CallbackResult fails { OAuthError } {
+    let query = if query_in.starts_with("?") { query_in[1..query_in.len()].clone() } else { query_in.clone() }
+    let code = ""
+    let state = ""
+    let err_code = ""
+    let err_desc = ""
+
+    if query.len() > 0 {
+        let pairs = query.split("&")
+        for pair in pairs {
+            if pair.len() == 0 {
+                continue
+            }
+            if pair.contains("=") {
+                let eq = pair.find("=") catch { std.NotFound => pair.len() }
+                let k = percent_decode(pair[0..eq])
+                let v = percent_decode(pair[(eq + 1)..pair.len()])
+                if k == "code" {
+                    code = v
+                } else if k == "state" {
+                    state = v
+                } else if k == "error" {
+                    err_code = v
+                } else if k == "error_description" {
+                    err_desc = v
+                }
+            }
+        }
+    }
+
+    if err_code.len() > 0 {
+        fail .ProviderError { code: err_code, description: err_desc }
+    }
+    if expected_state.len() > 0 {
+        let sb: [u8] = state
+        let eb: [u8] = expected_state
+        if !constant_time_eq(sb, eb) {
+            fail .StateMismatch
+        }
+    }
+    if code.len() == 0 {
+        fail .MissingCode
+    }
+    CallbackResult { code: code, state: state }
+}
+
+/// Builds an `Authorization: Basic ...` header value (RFC 6749 §2.3.1).
+pub fn basic_auth_header(client_id: str, client_secret: str) -> str {
+    let creds = "${percent_encode(client_id)}:${percent_encode(client_secret)}"
+    let raw: [u8] = creds
+    let enc = std.enc.base64_str(raw, std.enc.Base64.Standard)
+    "Basic $enc"
+}
+
+/// Builds the form body for `grant_type=authorization_code`.
+pub fn build_auth_code_body(p: AuthCodeParams) -> str {
+    let out = "grant_type=authorization_code&code="
+    out.push(percent_encode(p.code))
+    if p.redirect_uri.len() > 0 {
+        out.push("&redirect_uri=")
+        out.push(percent_encode(p.redirect_uri))
+    }
+    if p.client_id.len() > 0 {
+        out.push("&client_id=")
+        out.push(percent_encode(p.client_id))
+    }
+    if p.client_secret.len() > 0 {
+        out.push("&client_secret=")
+        out.push(percent_encode(p.client_secret))
+    }
+    if p.code_verifier.len() > 0 {
+        out.push("&code_verifier=")
+        out.push(percent_encode(p.code_verifier))
+    }
+    out
+}
+
+/// Builds the form body for `grant_type=refresh_token`.
+pub fn build_refresh_body(p: RefreshParams) -> str {
+    let out = "grant_type=refresh_token&refresh_token="
+    out.push(percent_encode(p.refresh_token))
+    if p.client_id.len() > 0 {
+        out.push("&client_id=")
+        out.push(percent_encode(p.client_id))
+    }
+    if p.client_secret.len() > 0 {
+        out.push("&client_secret=")
+        out.push(percent_encode(p.client_secret))
+    }
+    if p.scope.len() > 0 {
+        out.push("&scope=")
+        out.push(percent_encode(p.scope))
+    }
+    out
+}
+
+/// Builds the form body for `grant_type=client_credentials`.
+pub fn build_client_credentials_body(client_id: str, client_secret: str, scope: str) -> str {
+    let out = "grant_type=client_credentials"
+    if client_id.len() > 0 {
+        out.push("&client_id=")
+        out.push(percent_encode(client_id))
+    }
+    if client_secret.len() > 0 {
+        out.push("&client_secret=")
+        out.push(percent_encode(client_secret))
+    }
+    if scope.len() > 0 {
+        out.push("&scope=")
+        out.push(percent_encode(scope))
+    }
+    out
+}
+
+/// Builds the form body for RFC 8628 device authorization requests.
+pub fn build_device_code_body(client_id: str, scope: str) -> str {
+    let out = "client_id="
+    out.push(percent_encode(client_id))
+    if scope.len() > 0 {
+        out.push("&scope=")
+        out.push(percent_encode(scope))
+    }
+    out
+}
+
+/// Builds the form body for RFC 8628 device token polling.
+pub fn build_device_token_body(client_id: str, device_code: str) -> str {
+    let out = "grant_type="
+    out.push(percent_encode("urn:ietf:params:oauth:grant-type:device_code"))
+    out.push("&device_code=")
+    out.push(percent_encode(device_code))
+    out.push("&client_id=")
+    out.push(percent_encode(client_id))
+    out
+}
+
+priv fn json_opt_str(json_bytes: [u8], field_name: str) -> Option<str> {
+    let c = std.json.Cursor.new(json_bytes)
+    let fc = c.field(field_name) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let s = fc.as_str() catch {
+        std.json.Bad { .. } => return .None,
+    }
+    .Some(s)
+}
+
+priv fn json_opt_u64(json_bytes: [u8], field_name: str) -> Option<u64> {
+    let c = std.json.Cursor.new(json_bytes)
+    let fc = c.field(field_name) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let n = fc.as_u64() catch {
+        std.json.Bad { .. } => return .None,
+    }
+    .Some(n)
+}
+
+priv fn require_json_object(json_body: str) fails { OAuthError } {
+    let t = json_body.trim()
+    if t.len() < 2 || !t.starts_with("{") || !t.ends_with("}") {
+        fail .MalformedResponse { message: "expected JSON object" }
+    }
+    let raw: [u8] = t
+    let _ = std.json.format_pretty(t) catch {
+        std.json.Bad { .. } => fail .MalformedResponse { message: "invalid JSON syntax" },
+    }
+    if raw[0] != '{' {
+        fail .MalformedResponse { message: "expected JSON object" }
+    }
+}
+
+/// Parses an OAuth 2.0 token response JSON body (or returns `ProviderError` on `{"error": ...}`).
+pub fn parse_token_response(json_body: str) -> TokenResponse fails { OAuthError } {
+    require_json_object(json_body)?
+    let raw: [u8] = json_body
+    if json_opt_str(raw, "error") is .Some(err_code) {
+        if err_code.len() > 0 {
+            let err_desc = json_opt_str(raw, "error_description") ?? ""
+            fail .ProviderError { code: err_code, description: err_desc }
+        }
+    }
+    let access_token = match json_opt_str(raw, "access_token") {
+        .Some(v) if v.len() > 0 => v,
+        _ => fail .MissingField { name: "access_token" },
+    }
+    let token_type = json_opt_str(raw, "token_type") ?? ""
+    let expires_in = json_opt_u64(raw, "expires_in")
+    let refresh_token = json_opt_str(raw, "refresh_token") ?? ""
+    let scope = json_opt_str(raw, "scope") ?? ""
+    let id_token = json_opt_str(raw, "id_token") ?? ""
+    TokenResponse {
+        access_token: access_token,
+        token_type: token_type,
+        expires_in: expires_in,
+        refresh_token: refresh_token,
+        scope: scope,
+        id_token: id_token,
+    }
+}
+
+/// Returns `true` if the token has expired (or will expire within `skew_secs`).
+/// Tokens without `expires_in` (`.None`) are treated as non-expiring; `.Some(0)` is immediately expired.
+pub fn TokenResponse.is_expired(tok: TokenResponse, obtained_at_secs: u64, now_secs: u64, skew_secs: u64) -> bool {
+    match tok.expires_in {
+        .None => false,
+        .Some(ttl) => now_secs + skew_secs >= obtained_at_secs + ttl,
+    }
+}
+
+/// Parses an OpenID Connect / RFC 8414 discovery document JSON body.
+pub fn parse_discovery(json_body: str) -> OidcDiscovery fails { OAuthError } {
+    require_json_object(json_body)?
+    let raw: [u8] = json_body
+    let issuer = match json_opt_str(raw, "issuer") {
+        .Some(v) if v.len() > 0 => v,
+        _ => fail .MissingField { name: "issuer" },
+    }
+    let auth_ep = match json_opt_str(raw, "authorization_endpoint") {
+        .Some(v) if v.len() > 0 => v,
+        _ => fail .MissingField { name: "authorization_endpoint" },
+    }
+    let tok_ep = match json_opt_str(raw, "token_endpoint") {
+        .Some(v) if v.len() > 0 => v,
+        _ => fail .MissingField { name: "token_endpoint" },
+    }
+    OidcDiscovery {
+        issuer: issuer,
+        authorization_endpoint: auth_ep,
+        token_endpoint: tok_ep,
+        jwks_uri: json_opt_str(raw, "jwks_uri") ?? "",
+        userinfo_endpoint: json_opt_str(raw, "userinfo_endpoint") ?? "",
+        revocation_endpoint: json_opt_str(raw, "revocation_endpoint") ?? "",
+        device_authorization_endpoint: json_opt_str(raw, "device_authorization_endpoint") ?? "",
+    }
+}

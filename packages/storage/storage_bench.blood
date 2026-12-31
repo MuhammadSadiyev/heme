@@ -1,0 +1,70 @@
+pub fn bench_object_key_parse(mut b: std.perf.Bencher) -> u64 {
+    let keys: [str; 2] = ["warehouse/db/table/part-0001.parquet", "logs/2027/01/01/app.log.zst"]
+    let acc: u64 = 0
+    while b.step() {
+        let k = ObjectKey.parse(keys[(acc & 1).black_box()]) catch {
+            StorageError.InvalidKey { .. } => return 0,
+            StorageError.NotFound { .. } => return 0,
+            StorageError.AlreadyExists { .. } => return 0,
+            StorageError.PreconditionFailed { .. } => return 0,
+            StorageError.InvalidUri { .. } => return 0,
+            StorageError.InvalidRange { .. } => return 0,
+            StorageError.UnsupportedProvider { .. } => return 0,
+        }
+        acc = acc.wrapping_add(k.as_str().len())
+    }
+    acc
+}
+
+pub fn bench_memstore_put_get(mut b: std.perf.Bencher) -> u64 {
+    let store = MemStore.new()
+    let data = std.bytes.of_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    let acc: u64 = 0
+    while b.step() {
+        let _ = store.put("k/obj.bin", data, default_put_options()) catch {
+            StorageError.InvalidKey { .. } => return 0,
+            StorageError.NotFound { .. } => return 0,
+            StorageError.AlreadyExists { .. } => return 0,
+            StorageError.PreconditionFailed { .. } => return 0,
+            StorageError.InvalidUri { .. } => return 0,
+            StorageError.InvalidRange { .. } => return 0,
+            StorageError.UnsupportedProvider { .. } => return 0,
+        }
+        let got = store.get("k/obj.bin") catch {
+            StorageError.InvalidKey { .. } => return 0,
+            StorageError.NotFound { .. } => return 0,
+            StorageError.AlreadyExists { .. } => return 0,
+            StorageError.PreconditionFailed { .. } => return 0,
+            StorageError.InvalidUri { .. } => return 0,
+            StorageError.InvalidRange { .. } => return 0,
+            StorageError.UnsupportedProvider { .. } => return 0,
+        }
+        acc = acc.wrapping_add(got.len())
+    }
+    acc
+}
+
+pub fn bench_memstore_list_100(mut b: std.perf.Bencher) -> u64 {
+    let store = MemStore.new()
+    let data = std.bytes.of_str("x")
+    for i in 0..100 {
+        let k = "dir/"
+        std.text.push_u64(mut k, i)
+        k.push(".txt")
+        let _ = store.put(k, data, default_put_options()) catch {
+            StorageError.InvalidKey { .. } => return 0,
+            StorageError.NotFound { .. } => return 0,
+            StorageError.AlreadyExists { .. } => return 0,
+            StorageError.PreconditionFailed { .. } => return 0,
+            StorageError.InvalidUri { .. } => return 0,
+            StorageError.InvalidRange { .. } => return 0,
+            StorageError.UnsupportedProvider { .. } => return 0,
+        }
+    }
+    let acc: u64 = 0
+    while b.step() {
+        let res = store.list("dir/", "/")
+        acc = acc.wrapping_add(res.objects.len())
+    }
+    acc
+}

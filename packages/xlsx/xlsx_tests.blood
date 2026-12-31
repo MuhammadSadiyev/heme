@@ -1,0 +1,123 @@
+test "A1 cell reference and column letter conversion" {
+    assert(col_to_letters(0) == "A")
+    assert(col_to_letters(25) == "Z")
+    assert(col_to_letters(26) == "AA")
+    assert(col_to_letters(702) == "AAA")
+    assert(col_to_letters(16383) == "XFD")
+
+    assert(letters_to_col("A")? == 0)
+    assert(letters_to_col("z")? == 25)
+    assert(letters_to_col("AA")? == 26)
+    assert(letters_to_col("XFD")? == 16383)
+
+    let r = CellRef.parse("B12")?
+    assert(r.row == 11)
+    assert(r.col == 1)
+    assert(r.to_a1() == "B12")
+}
+
+test "Excel 1900 serial date round-trip including Lotus leap-year offset" {
+    assert(date_to_serial(1900, 1, 1)? == 1)
+    assert(serial_to_date(1)? == (1900, 1, 1))
+    assert(serial_to_date(60)? == (1900, 2, 29))
+    assert(date_to_serial(1900, 3, 1)? == 61)
+    assert(serial_to_date(61)? == (1900, 3, 1))
+
+    let s = date_to_serial(2027, 1, 1)?
+    assert(serial_to_date(s)? == (2027, 1, 1))
+}
+
+test "Workbook and Sheet XML round-trip with escaping, bools, numbers, and formulas" {
+    let sh = Sheet.new("Sales & Ops")
+    sh.set_a1("A1", CellValue.Text { val: "Item <1>" })?
+    sh.set_a1("B1", CellValue.Int { val: 42 })?
+    sh.set_a1("C1", CellValue.Bool { val: true })?
+    sh.set_a1("A2", CellValue.Formula { expr: "B1*2", cached: "84" })?
+    assert(sh.dimensions() == (2, 3))
+
+    let xml = build_sheet_xml(sh)
+    assert(xml.contains("Item &lt;1&gt;"))
+
+    let parsed = parse_sheet_xml("Sales & Ops", xml, [])?
+    let c_a1 = parsed.get_a1("A1")?
+    assert(match c_a1 { CellValue.Text { val } => val == "Item <1>", _ => false })
+    let c_b1 = parsed.get_a1("B1")?
+    assert(match c_b1 { CellValue.Int { val } => val == 42, _ => false })
+    let c_c1 = parsed.get_a1("C1")?
+    assert(match c_c1 { CellValue.Bool { val } => val, _ => false })
+    let c_a2 = parsed.get_a1("A2")?
+    assert(match c_a2 { CellValue.Formula { expr, cached } => expr == "B1*2" && cached == "84", _ => false })
+
+    let wb = Workbook.new()
+    wb.add_sheet(move sh)
+    let wb_xml = build_workbook_xml(wb)
+    assert(wb_xml.contains("name=\"Sales &amp; Ops\""))
+    let ct_xml = build_content_types_xml(wb)
+    assert(ct_xml.contains("/xl/worksheets/sheet1.xml"))
+}
+
+test "parse_shared_strings_xml and shared string cell lookup" {
+    let ss_xml = "<sst><si><t>Hello</t></si><si><t>A &amp; B</t></si></sst>"
+    let ss = parse_shared_strings_xml(ss_xml)
+    assert(ss.len() == 2)
+    assert(ss[0] == "Hello")
+    assert(ss[1] == "A & B")
+
+    let sh_xml = "<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>1</v></c></row></sheetData></worksheet>"
+    let sh = parse_sheet_xml("S", sh_xml, ss)?
+    let v = sh.get_a1("A1")?
+    assert(match v { CellValue.Text { val } => val == "A & B", _ => false })
+}
+
+test "build_rels_xml and build_workbook_rels_xml generate valid OOXML relationships" {
+    let rels = build_rels_xml()
+    assert(rels.contains("Target=\"xl/workbook.xml\""))
+    assert(rels.contains("Id=\"rId1\""))
+
+    let wb = Workbook.new()
+    wb.add_sheet(Sheet.new("One"))
+    wb.add_sheet(Sheet.new("Two"))
+    let wb_rels = build_workbook_rels_xml(wb)
+    assert(wb_rels.contains("Target=\"worksheets/sheet1.xml\""))
+    assert(wb_rels.contains("Target=\"worksheets/sheet2.xml\""))
+}
+
+test "real .xlsx ZIP archive end-to-end round-trip via Blood zip package" {
+    let sh = Sheet.new("Invoices")
+    sh.set_a1("A1", CellValue.Text { val: "Client" })?
+    sh.set_a1("B1", CellValue.Text { val: "Amount" })?
+    sh.set_a1("A2", CellValue.Text { val: "Acme & Co" })?
+    sh.set_a1("B2", CellValue.Int { val: 1250 })?
+    sh.set_a1("B3", CellValue.Formula { expr: "SUM(B2:B2)", cached: "1250" })?
+
+    let sheet_xml = build_sheet_xml(sh)
+    let wb = Workbook.new()
+    wb.add_sheet(move sh)
+
+    let arch = zip.Archive.new()
+    arch.put("[Content_Types].xml", std.bytes.of_str(build_content_types_xml(wb)), zip.Method.Deflated)?
+    arch.put("_rels/.rels", std.bytes.of_str(build_rels_xml()), zip.Method.Deflated)?
+    arch.put("xl/_rels/workbook.xml.rels", std.bytes.of_str(build_workbook_rels_xml(wb)), zip.Method.Deflated)?
+    arch.put("xl/workbook.xml", std.bytes.of_str(build_workbook_xml(wb)), zip.Method.Deflated)?
+    arch.put("xl/worksheets/sheet1.xml", std.bytes.of_str(sheet_xml), zip.Method.Deflated)?
+
+    let xlsx_bytes = arch.to_bytes()
+    assert(xlsx_bytes.len() > 200)
+    // ZIP local file header magic: PK\x03\x04
+    assert(xlsx_bytes[0] == 0x50 && xlsx_bytes[1] == 0x4b && xlsx_bytes[2] == 0x03 && xlsx_bytes[3] == 0x04)
+
+    let reopened = zip.Archive.from_bytes(xlsx_bytes)?
+    assert(reopened.find("[Content_Types].xml") is .Some(_))
+    assert(reopened.find("_rels/.rels") is .Some(_))
+    assert(reopened.find("xl/_rels/workbook.xml.rels") is .Some(_))
+    assert(reopened.find("xl/workbook.xml") is .Some(_))
+    assert(reopened.find("xl/worksheets/sheet1.xml") is .Some(_))
+
+    let raw_sheet = reopened.bytes("xl/worksheets/sheet1.xml", zip.Options.default())?
+    let read_sheet_xml = std.text.from_utf8(raw_sheet)?
+    let parsed = parse_sheet_xml("Invoices", read_sheet_xml, [])?
+
+    assert(match parsed.get_a1("A2")? { CellValue.Text { val } => val == "Acme & Co", _ => false })
+    assert(match parsed.get_a1("B2")? { CellValue.Int { val } => val == 1250, _ => false })
+    assert(match parsed.get_a1("B3")? { CellValue.Formula { expr, cached } => expr == "SUM(B2:B2)" && cached == "1250", _ => false })
+}

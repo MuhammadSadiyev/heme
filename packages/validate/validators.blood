@@ -1,0 +1,530 @@
+// Pure Blood, linear-time O(n), zero-allocation string & format validators.
+// No regex dependency, no host capabilities (`caps: []`), Wasm-ready.
+
+@inline(always)
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+@inline(always)
+fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+@inline(always)
+fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+@inline(always)
+fn is_ascii_hex(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+@inline(always)
+fn is_email_local_char(b: u8) -> bool {
+    is_ascii_alnum(b)
+        || b == '.'
+        || b == '!'
+        || b == '#'
+        || b == '$'
+        || b == '%'
+        || b == '&'
+        || b == '\''
+        || b == '*'
+        || b == '+'
+        || b == '-'
+        || b == '/'
+        || b == '='
+        || b == '?'
+        || b == '^'
+        || b == '_'
+        || b == '`'
+        || b == '{'
+        || b == '|'
+        || b == '}'
+        || b == '~'
+}
+
+/// Returns `true` if `s` has at least one byte.
+pub fn is_non_empty(s: str) -> bool {
+    s.len() > 0
+}
+
+/// Returns `true` if `s` contains at least one non-whitespace ASCII byte.
+pub fn is_not_blank(s: str) -> bool {
+    let raw: [u8] = s
+    for b in raw {
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if every byte in `s` is ASCII (`< 128`).
+pub fn is_ascii(s: str) -> bool {
+    let raw: [u8] = s
+    for b in raw {
+        if b >= 128 {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` if `s` is non-empty and contains only ASCII letters `[a-zA-Z]`.
+pub fn is_alpha(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() == 0 {
+        return false
+    }
+    for b in raw {
+        if !is_ascii_alpha(b) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` if `s` is non-empty and contains only ASCII letters and digits `[a-zA-Z0-9]`.
+pub fn is_alphanumeric(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() == 0 {
+        return false
+    }
+    for b in raw {
+        if !is_ascii_alnum(b) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` if `s` is non-empty and contains only ASCII digits `[0-9]`.
+pub fn is_digits(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() == 0 {
+        return false
+    }
+    for b in raw {
+        if !is_ascii_digit(b) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` if `s` is non-empty and contains only hex digits `[0-9a-fA-F]`.
+pub fn is_hex(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() == 0 {
+        return false
+    }
+    for b in raw {
+        if !is_ascii_hex(b) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` if `s` is a valid lowercase URL slug (`[a-z0-9]+(-[a-z0-9]+)*`).
+pub fn is_slug(s: str) -> bool {
+    let raw: [u8] = s
+    let len = raw.len()
+    if len == 0 {
+        return false
+    }
+    if raw[0] == '-' || raw[len - 1] == '-' {
+        return false
+    }
+    let prev_dash = false
+    for b in raw {
+        if b == '-' {
+            if prev_dash {
+                return false
+            }
+            prev_dash = true
+        } else if (b >= 'a' && b <= 'z') || is_ascii_digit(b) {
+            prev_dash = false
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a practical RFC 5321/5322 email address.
+/// Enforces max total length 254, local part 1..=64, no leading/trailing/consecutive dots,
+/// valid domain labels 1..=63, and an alphabetic TLD of length >= 2.
+pub fn is_email(s: str) -> bool {
+    let raw: [u8] = s
+    let len = raw.len()
+    if len < 5 || len > 254 {
+        return false
+    }
+
+    let at_pos: u64 = len
+    for i in 0..len {
+        let b = raw[i]
+        if b == '@' {
+            if at_pos != len {
+                return false
+            }
+            at_pos = i
+        }
+    }
+    if at_pos == 0 || at_pos == len || at_pos > 64 {
+        return false
+    }
+
+    // Local part check.
+    if raw[0] == '.' || raw[at_pos - 1] == '.' {
+        return false
+    }
+    let prev_dot = false
+    for i in 0..at_pos {
+        let b = raw[i]
+        if !is_email_local_char(b) {
+            return false
+        }
+        if b == '.' {
+            if prev_dot {
+                return false
+            }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+    }
+
+    // Domain part check.
+    let dom_start = at_pos + 1
+    let dom_len = len - dom_start
+    if dom_len < 3 || dom_len > 253 {
+        return false
+    }
+    if raw[dom_start] == '.' || raw[len - 1] == '.' {
+        return false
+    }
+
+    let label_len: u64 = 0
+    let labels: u64 = 0
+    let last_label_start = dom_start
+    let prev_char: u8 = 0
+    for i in dom_start..len {
+        let b = raw[i]
+        if b == '.' {
+            if label_len == 0 || label_len > 63 || prev_char == '-' {
+                return false
+            }
+            labels += 1
+            label_len = 0
+            last_label_start = i + 1
+            prev_char = b
+        } else if is_ascii_alnum(b) || b == '-' {
+            if label_len == 0 && b == '-' {
+                return false
+            }
+            label_len += 1
+            prev_char = b
+        } else {
+            return false
+        }
+    }
+    if label_len == 0 || label_len > 63 || prev_char == '-' {
+        return false
+    }
+    labels += 1
+    if labels < 2 {
+        return false
+    }
+    // TLD must be >= 2 ASCII letters.
+    if label_len < 2 {
+        return false
+    }
+    for i in last_label_start..len {
+        if !is_ascii_alpha(raw[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates an HTTP/HTTPS URL (scheme, non-empty host, optional port 1..=65535, no spaces/controls).
+pub fn is_http_url(s: str) -> bool {
+    let raw: [u8] = s
+    let len = raw.len()
+    let host_start: u64 = if s.starts_with("https://") {
+        8
+    } else if s.starts_with("http://") {
+        7
+    } else {
+        return false
+    }
+    if host_start >= len {
+        return false
+    }
+
+    // Reject whitespace and ASCII control chars anywhere in URL.
+    for i in 0..len {
+        let b = raw[i]
+        if b <= 32 || b == 127 {
+            return false
+        }
+    }
+
+    // Find end of authority (`/`, `?`, `#`).
+    let auth_end = len
+    for i in host_start..len {
+        let b = raw[i]
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+    }
+    if auth_end == host_start {
+        return false
+    }
+
+    // Reject empty host before `:port`.
+    let colon_pos = auth_end
+    for i in host_start..auth_end {
+        if raw[i] == ':' {
+            colon_pos = i
+            break
+        }
+    }
+    if colon_pos == host_start {
+        return false
+    }
+    if colon_pos < auth_end {
+        let port_start = colon_pos + 1
+        if port_start == auth_end || auth_end - port_start > 5 {
+            return false
+        }
+        let port: u32 = 0
+        for i in port_start..auth_end {
+            let b = raw[i]
+            if !is_ascii_digit(b) {
+                return false
+            }
+            port = port * 10 + (b - '0').to_u32()
+        }
+        if port == 0 || port > 65535 {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a dotted-decimal IPv4 address (`0..=255`, no leading zeros like `01`).
+pub fn is_ipv4(s: str) -> bool {
+    let raw: [u8] = s
+    let len = raw.len()
+    if len < 7 || len > 15 {
+        return false
+    }
+    let octets: u64 = 0
+    let pos: u64 = 0
+    while pos < len {
+        if octets >= 4 {
+            return false
+        }
+        let start = pos
+        let val: u32 = 0
+        while pos < len && raw[pos] != '.' {
+            let b = raw[pos]
+            if !is_ascii_digit(b) {
+                return false
+            }
+            if pos > start && raw[start] == '0' {
+                return false
+            }
+            val = val * 10 + (b - '0').to_u32()
+            if val > 255 {
+                return false
+            }
+            pos += 1
+        }
+        if pos == start {
+            return false
+        }
+        octets += 1
+        if pos < len {
+            if octets == 4 {
+                return false
+            }
+            pos += 1
+            if pos == len {
+                return false
+            }
+        }
+    }
+    octets == 4
+}
+
+/// Validates an RFC 4291 IPv6 address (supports full 8 groups and single `::` compression).
+pub fn is_ipv6(s: str) -> bool {
+    let raw: [u8] = s
+    let len = raw.len()
+    if len < 2 || len > 39 {
+        return false
+    }
+    let groups: u64 = 0
+    let has_compress = false
+    let pos: u64 = 0
+
+    if raw[0] == ':' {
+        if raw[1] != ':' {
+            return false
+        }
+        has_compress = true
+        pos = 2
+        if pos == len {
+            return true
+        }
+    }
+
+    while pos < len {
+        if groups >= 8 {
+            return false
+        }
+        let digits: u64 = 0
+        while pos < len && raw[pos] != ':' {
+            if !is_ascii_hex(raw[pos]) {
+                return false
+            }
+            digits += 1
+            if digits > 4 {
+                return false
+            }
+            pos += 1
+        }
+        if digits == 0 {
+            return false
+        }
+        groups += 1
+        if pos < len {
+            pos += 1
+            if pos == len {
+                return false
+            }
+            if raw[pos] == ':' {
+                if has_compress {
+                    return false
+                }
+                has_compress = true
+                pos += 1
+            }
+        }
+    }
+
+    if has_compress { groups < 8 } else { groups == 8 }
+}
+
+/// Validates a canonical hyphenated 36-char UUID (`8-4-4-4-12`).
+pub fn is_uuid(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() != 36 {
+        return false
+    }
+    for i in 0..36 {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if raw[i] != '-' {
+                return false
+            }
+        } else if !is_ascii_hex(raw[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a compact 32-char hexadecimal UUID.
+pub fn is_uuid_simple(s: str) -> bool {
+    s.len() == 32 && is_hex(s)
+}
+
+/// Validates a number using the Luhn checksum algorithm (spaces and hyphens allowed).
+/// Rejects empty strings, single digits, and any non-digit/space/hyphen character.
+pub fn is_luhn(s: str) -> bool {
+    let raw: [u8] = s
+    let sum: u32 = 0
+    let count: u64 = 0
+    let double = false
+    let i = raw.len()
+    while i > 0 {
+        i -= 1
+        let b = raw[i]
+        if b == ' ' || b == '-' {
+            continue
+        }
+        if !is_ascii_digit(b) {
+            return false
+        }
+        let d = (b - '0').to_u32()
+        if double {
+            d *= 2
+            if d > 9 {
+                d -= 9
+            }
+        }
+        sum += d
+        double = !double
+        count += 1
+    }
+    count >= 2 && (sum % 10) == 0
+}
+
+/// Validates an ITU-T E.164 phone number (`+` followed by 7..=15 digits, first digit `1..=9`).
+pub fn is_e164_phone(s: str) -> bool {
+    let raw: [u8] = s
+    let len = raw.len()
+    if len < 8 || len > 16 || raw[0] != '+' {
+        return false
+    }
+    if raw[1] < '1' || raw[1] > '9' {
+        return false
+    }
+    for i in 2..len {
+        if !is_ascii_digit(raw[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_leap_year(year: u32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+/// Validates an ISO-8601 calendar date (`YYYY-MM-DD`) including exact leap-year day checks.
+pub fn is_iso_date(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() != 10 || raw[4] != '-' || raw[7] != '-' {
+        return false
+    }
+    for i in 0..10 {
+        if i != 4 && i != 7 && !is_ascii_digit(raw[i]) {
+            return false
+        }
+    }
+    let year: u32 = (raw[0] - '0').to_u32() * 1000
+        + (raw[1] - '0').to_u32() * 100
+        + (raw[2] - '0').to_u32() * 10
+        + (raw[3] - '0').to_u32()
+    let month: u32 = (raw[5] - '0').to_u32() * 10 + (raw[6] - '0').to_u32()
+    let day: u32 = (raw[8] - '0').to_u32() * 10 + (raw[9] - '0').to_u32()
+
+    if year == 0 || month == 0 || month > 12 || day == 0 {
+        return false
+    }
+    let max_day: u32 = match month {
+        2 => if is_leap_year(year) { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+    day <= max_day
+}

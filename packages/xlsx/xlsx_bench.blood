@@ -1,0 +1,37 @@
+pub fn bench_cell_ref_parse(mut b: std.perf.Bencher) -> u64 {
+    let refs: [str; 2] = ["B12", "XFD1048576"]
+    let acc: u64 = 0
+    while b.step() {
+        let r = CellRef.parse(refs[(acc & 1).black_box()]) catch {
+            XlsxError.InvalidCellRef => return 0,
+            XlsxError.InvalidColumn => return 0,
+            XlsxError.InvalidDate => return 0,
+            XlsxError.MalformedXml { .. } => return 0,
+        }
+        acc = acc.wrapping_add(r.row + r.col)
+    }
+    acc
+}
+
+pub fn bench_sheet_xml_roundtrip(mut b: std.perf.Bencher) -> u64 {
+    let sh = Sheet.new("Data")
+    sh.set_cell(0, 0, CellValue.Text { val: "Name" })
+    sh.set_cell(0, 1, CellValue.Text { val: "Score" })
+    for r in 1..20 {
+        sh.set_cell(r, 0, CellValue.Text { val: "Row" })
+        sh.set_cell(r, 1, CellValue.Int { val: (r * 10).to_i64() })
+    }
+    let acc: u64 = 0
+    while b.step() {
+        let xml = build_sheet_xml(sh)
+        let parsed = parse_sheet_xml("Data", xml, []) catch {
+            XlsxError.InvalidCellRef => return 0,
+            XlsxError.InvalidColumn => return 0,
+            XlsxError.InvalidDate => return 0,
+            XlsxError.MalformedXml { .. } => return 0,
+        }
+        let (rows, cols) = parsed.dimensions()
+        acc = acc.wrapping_add(rows + cols)
+    }
+    acc
+}

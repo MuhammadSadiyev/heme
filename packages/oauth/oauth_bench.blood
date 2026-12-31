@@ -1,0 +1,56 @@
+pub fn bench_pkce_s256(mut b: std.perf.Bencher) -> u64 {
+    let ver = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    let acc: u64 = 0
+    while b.step() {
+        let ch = pkce_s256_challenge(ver) catch {
+            OAuthError.InvalidVerifier => "!",
+            OAuthError.InvalidChallenge => "!",
+            OAuthError.InvalidState => "!",
+            OAuthError.StateMismatch => "!",
+            OAuthError.MissingCode => "!",
+            OAuthError.ProviderError { .. } => "!",
+            OAuthError.MalformedResponse { .. } => "!",
+            OAuthError.MissingField { .. } => "!",
+        }
+        acc = acc.wrapping_add(ch.len())
+    }
+    acc
+}
+
+pub fn bench_parse_callback(mut b: std.perf.Bencher) -> u64 {
+    let q = "?code=abc123def456&state=xyz789token"
+    let acc: u64 = 0
+    while b.step() {
+        let cb = parse_callback(q, "xyz789token") catch {
+            OAuthError.InvalidVerifier => CallbackResult { code: "!", state: "!" },
+            OAuthError.InvalidChallenge => CallbackResult { code: "!", state: "!" },
+            OAuthError.InvalidState => CallbackResult { code: "!", state: "!" },
+            OAuthError.StateMismatch => CallbackResult { code: "!", state: "!" },
+            OAuthError.MissingCode => CallbackResult { code: "!", state: "!" },
+            OAuthError.ProviderError { .. } => CallbackResult { code: "!", state: "!" },
+            OAuthError.MalformedResponse { .. } => CallbackResult { code: "!", state: "!" },
+            OAuthError.MissingField { .. } => CallbackResult { code: "!", state: "!" },
+        }
+        acc = acc.wrapping_add(cb.code.len())
+    }
+    acc
+}
+
+pub fn bench_parse_token_response(mut b: std.perf.Bencher) -> u64 {
+    let body = "{\"access_token\":\"tok_1234567890\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"refresh_token\":\"ref_456\",\"scope\":\"openid email\"}"
+    let acc: u64 = 0
+    while b.step() {
+        let tok = parse_token_response(body) catch {
+            OAuthError.InvalidVerifier => TokenResponse { access_token: "!", token_type: "", expires_in: .None, refresh_token: "", scope: "", id_token: "" },
+            OAuthError.InvalidChallenge => TokenResponse { access_token: "!", token_type: "", expires_in: .None, refresh_token: "", scope: "", id_token: "" },
+            OAuthError.InvalidState => TokenResponse { access_token: "!", token_type: "", expires_in: .None, refresh_token: "", scope: "", id_token: "" },
+            OAuthError.StateMismatch => TokenResponse { access_token: "!", token_type: "", expires_in: .None, refresh_token: "", scope: "", id_token: "" },
+            OAuthError.MissingCode => TokenResponse { access_token: "!", token_type: "", expires_in: .None, refresh_token: "", scope: "", id_token: "" },
+            OAuthError.ProviderError { .. } => TokenResponse { access_token: "!", token_type: "", expires_in: .None, refresh_token: "", scope: "", id_token: "" },
+            OAuthError.MalformedResponse { .. } => TokenResponse { access_token: "!", token_type: "", expires_in: .None, refresh_token: "", scope: "", id_token: "" },
+            OAuthError.MissingField { .. } => TokenResponse { access_token: "!", token_type: "", expires_in: .None, refresh_token: "", scope: "", id_token: "" },
+        }
+        acc = acc.wrapping_add(tok.expires_in ?? 0)
+    }
+    acc
+}

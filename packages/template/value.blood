@@ -1,0 +1,165 @@
+// Dynamic value model and Context map for `heme/template`.
+// 100% pure Blood, zero host capabilities (`caps: []`), Wasm-ready.
+
+/// Dynamic value passed into a template context.
+pub enum Value {
+    Null
+    Bool { val: bool }
+    Int { val: i64 }
+    Float { val: f64 }
+    Str { val: str }
+    List { items: Vec<Value> }
+    Obj { fields: Map<str, Value> }
+}
+
+/// Returns a deep copy of a `Value`.
+pub fn Value.deep_clone(v: Value) -> Value {
+    match v {
+        Value.Null => Value.Null,
+        Value.Bool { val } => Value.Bool { val: val },
+        Value.Int { val } => Value.Int { val: val },
+        Value.Float { val } => Value.Float { val: val },
+        Value.Str { val } => Value.Str { val: val.clone() },
+        Value.List { items } => {
+            let out: Vec<Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                if items.get_view(i) is .Some(el) {
+                    out.push(el.deep_clone())
+                }
+            }
+            Value.List { items: out }
+        },
+        Value.Obj { fields } => {
+            let out: Map<str, Value> = Map.new()
+            fields.for_each { k, fv =>
+                out.insert(k.clone(), fv.deep_clone())
+            }
+            Value.Obj { fields: out }
+        },
+    }
+}
+
+/// Jinja2-style truthiness check.
+pub fn Value.is_truthy(v: Value) -> bool {
+    match v {
+        Value.Null => false,
+        Value.Bool { val } => val,
+        Value.Int { val } => val != 0,
+        Value.Float { val } => val != 0.0 && val == val,
+        Value.Str { val } => val.len() > 0,
+        Value.List { items } => items.len() > 0,
+        Value.Obj { fields } => fields.len() > 0,
+    }
+}
+
+/// Converts a `Value` to its unescaped textual representation.
+pub fn Value.to_text(v: Value) -> str {
+    match v {
+        Value.Null => "",
+        Value.Bool { val } => if val { "true" } else { "false" },
+        Value.Int { val } => {
+            let s = ""
+            std.text.push_i64(mut s, val)
+            s
+        },
+        Value.Float { val } => std.text.show(val),
+        Value.Str { val } => val.clone(),
+        Value.List { .. } => "[list]",
+        Value.Obj { .. } => "{object}",
+    }
+}
+
+/// Top-level template rendering context (key-value store).
+pub struct Context {
+    priv map: Map<str, Value>
+}
+
+pub fn Context.new() -> Context {
+    Context { map: Map.new() }
+}
+
+pub fn Context.set(mut c: Context, key: str, move val: Value) {
+    c.map.insert(key.clone(), move val)
+}
+
+pub fn Context.set_str(mut c: Context, key: str, val: str) {
+    c.map.insert(key.clone(), Value.Str { val: val.clone() })
+}
+
+pub fn Context.set_int(mut c: Context, key: str, val: i64) {
+    c.map.insert(key.clone(), Value.Int { val: val })
+}
+
+pub fn Context.set_float(mut c: Context, key: str, val: f64) {
+    c.map.insert(key.clone(), Value.Float { val: val })
+}
+
+pub fn Context.set_bool(mut c: Context, key: str, val: bool) {
+    c.map.insert(key.clone(), Value.Bool { val: val })
+}
+
+pub fn Context.set_null(mut c: Context, key: str) {
+    c.map.insert(key.clone(), Value.Null)
+}
+
+pub fn Context.set_list(mut c: Context, key: str, move items: Vec<Value>) {
+    c.map.insert(key.clone(), Value.List { items: move items })
+}
+
+pub fn Context.set_obj(mut c: Context, key: str, move fields: Map<str, Value>) {
+    c.map.insert(key.clone(), Value.Obj { fields: move fields })
+}
+
+/// Resolves a dotted path like `"user.address.city"` or `"items.0"` returning a cloned `Value`.
+pub fn Context.resolve(c: Context, path: str) -> Value {
+    let parts = path.split(".")
+    if parts.len() == 0 {
+        return Value.Null
+    }
+    let root_key = parts[0].trim()
+    let cur = match c.map.get_view(root_key) {
+        .Some(v) => v.deep_clone(),
+        .None => return Value.Null,
+    }
+    for i in 1..parts.len() {
+        let seg = parts[i].trim()
+        cur = match cur {
+            Value.Obj { fields } => match fields.get_view(seg) {
+                .Some(fv) => fv.deep_clone(),
+                .None => return Value.Null,
+            },
+            Value.List { items } => {
+                let idx = std.num.parse_u64(seg) catch {
+                    std.Malformed { .. } => return Value.Null,
+                    std.Overflow => return Value.Null,
+                }
+                match items.get_view(idx) {
+                    .Some(ev) => ev.deep_clone(),
+                    .None => return Value.Null,
+                }
+            },
+            _ => return Value.Null,
+        }
+    }
+    cur
+}
+
+/// Writes HTML-escaped text (`&`, `<`, `>`, `"`, `'`) into `out`.
+pub fn push_html_escaped(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    for b in raw {
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == '"' {
+            out.push_str("&quot;")
+        } else if b == '\'' {
+            out.push_str("&#x27;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}

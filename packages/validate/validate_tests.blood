@@ -1,0 +1,119 @@
+test "email validator edge cases" {
+    assert(is_email("alice@example.com"))
+    assert(is_email("first.last+tag@sub.domain.org"))
+    assert(!is_email(""))
+    assert(!is_email("not-an-email"))
+    assert(!is_email(".alice@example.com"))
+    assert(!is_email("alice.@example.com"))
+    assert(!is_email("a..b@example.com"))
+    assert(!is_email("alice@-example.com"))
+    assert(!is_email("alice@example-.com"))
+    assert(!is_email("alice@localhost"))
+    assert(!is_email("alice@example.c"))
+    assert(!is_email("alice@example.12"))
+    assert(!is_email("a@b@c.com"))
+}
+
+test "http url validator" {
+    assert(is_http_url("https://example.com"))
+    assert(is_http_url("http://localhost:8080/api?x=1#top"))
+    assert(!is_http_url("ftp://example.com"))
+    assert(!is_http_url("https://"))
+    assert(!is_http_url("https://:8080"))
+    assert(!is_http_url("https://example.com:0"))
+    assert(!is_http_url("https://example.com:70000"))
+    assert(!is_http_url("https://example.com/has space"))
+}
+
+test "ipv4 and ipv6 validators" {
+    assert(is_ipv4("0.0.0.0"))
+    assert(is_ipv4("127.0.0.1"))
+    assert(is_ipv4("255.255.255.255"))
+    assert(!is_ipv4("256.0.0.1"))
+    assert(!is_ipv4("01.2.3.4"))
+    assert(!is_ipv4("1.2.3"))
+    assert(!is_ipv4("1.2.3.4."))
+
+    assert(is_ipv6("::"))
+    assert(is_ipv6("::1"))
+    assert(is_ipv6("2001:0db8:85a3:0000:0000:8a2e:0370:7334"))
+    assert(is_ipv6("2001:db8::1"))
+    assert(!is_ipv6("2001::db8::1"))
+    assert(!is_ipv6("2001:0db8:85a3:0000:0000:8a2e:0370:7334:1234"))
+    assert(!is_ipv6("gggg::1"))
+}
+
+test "slug, luhn, uuid, e164, and iso_date" {
+    assert(is_slug("hello-world-2027"))
+    assert(!is_slug("-leading"))
+    assert(!is_slug("trailing-"))
+    assert(!is_slug("double--dash"))
+    assert(!is_slug("UpperCase"))
+
+    assert(is_luhn("4532 0151 1283 0366"))
+    assert(is_luhn("79927398713"))
+    assert(!is_luhn("79927398710"))
+    assert(!is_luhn("1"))
+    assert(!is_luhn("abc"))
+
+    assert(is_uuid("2ed6657d-e927-568b-95e1-2665a8aea6a2"))
+    assert(!is_uuid("2ed6657d-e927-568b-95e1-2665a8aea6zz"))
+    assert(is_uuid_simple("2ed6657de927568b95e12665a8aea6a2"))
+
+    assert(is_e164_phone("+998901234567"))
+    assert(!is_e164_phone("998901234567"))
+    assert(!is_e164_phone("+0123456789"))
+
+    assert(is_iso_date("2024-02-29"))
+    assert(!is_iso_date("2023-02-29"))
+    assert(is_iso_date("2000-02-29"))
+    assert(!is_iso_date("1900-02-29"))
+    assert(!is_iso_date("2027-13-01"))
+    assert(!is_iso_date("2027-04-31"))
+}
+
+test "Report accumulates all errors and supports nesting" {
+    let r = Report.new()
+    check_email(mut r, "email", "bad")
+    check_i64_range(mut r, "age", 12, 18, 120)
+    check_one_of(mut r, "role", "guest", ["admin", "user"])
+    check_all_unique(mut r, "tags", ["a", "b", "a"])
+
+    let addr = Report.new()
+    check_not_blank(mut addr, "city", "   ")
+    r.push_nested("address", addr)
+
+    assert(r.is_err())
+    assert(r.len() == 5)
+    let summary = r.to_summary()
+    assert(summary.contains("address.city [not_blank]"))
+    assert(summary.contains("email [email]"))
+
+    let count = try {
+        (move r).finish()?
+        0
+    } catch {
+        ValidationFailed { report } => report.len(),
+    }
+    assert(count == 5)
+}
+
+test "UTF-8 char_len and char checks" {
+    // "Salom" = 5 chars/bytes; "日本語" = 3 chars, 9 bytes
+    assert(char_len("Salom") == 5)
+    assert(char_len("日本語") == 3)
+    assert("日本語".len() == 9)
+
+    let r = Report.new()
+    check_min_chars(mut r, "jp_short", "日本語", 4)
+    check_max_chars(mut r, "jp_ok", "日本語", 3)
+    check_exact_chars(mut r, "jp_bad", "日本語", 5)
+    assert(r.len() == 2)
+}
+
+test "Report.to_json escapes quotes, backslashes, and newlines" {
+    let r = Report.new()
+    r.push("user.\"name\"", "bad", "line1\nline2\\end")
+    let j = r.to_json()
+    assert(j == "[{\"path\":\"user.\\\"name\\\"\",\"code\":\"bad\",\"message\":\"line1\\nline2\\\\end\"}]")
+}

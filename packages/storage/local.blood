@@ -1,0 +1,86 @@
+// Local filesystem adapter backed by `std.sys.Fs` (explicit `needs` effects).
+// Keeps `ObjectKey.parse` traversal protection on every single path operation.
+
+/// Local directory-backed object store using Blood's `std.sys.Fs` service.
+pub struct LocalStore {
+    priv root: str
+}
+
+pub fn LocalStore.new(root_dir: str) -> LocalStore {
+    LocalStore { root: root_dir.clone() }
+}
+
+pub fn LocalStore.root(s: LocalStore) -> str {
+    s.root.clone()
+}
+
+priv fn local_join_key(root: str, key: str) -> str fails { StorageError } {
+    let valid = ObjectKey.parse(key)?
+    std.path.join(root, valid.as_str())
+}
+
+/// Writes `data` to `<root>/<key>`, creating parent directories automatically.
+pub fn LocalStore.put(s: LocalStore, key: str, data: [u8], opts: PutOptions) -> ObjectMeta needs { std.sys.Fs } fails { StorageError, std.sys.IoError } {
+    let full = local_join_key(s.root, key)?
+    if opts.if_none_match_any && std.sys.Fs.exists(full)? {
+        fail .AlreadyExists { key: key.clone() }
+    }
+    if opts.if_match is .Some(expected_etag) {
+        if !std.sys.Fs.exists(full)? {
+            fail .PreconditionFailed { key: key.clone() }
+        }
+        let existing = std.sys.Fs.read(full)?
+        if compute_etag(existing) != expected_etag {
+            fail .PreconditionFailed { key: key.clone() }
+        }
+    }
+    let parent = std.path.parent(full) catch { std.NotFound => s.root.clone() }
+    if parent.len() > 0 {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let buf = data.to_vec()
+    let sz = buf.len()
+    let etag = compute_etag(buf)
+    std.sys.Fs.write(full, buf)?
+    ObjectMeta {
+        key: key.clone(),
+        size: sz,
+        etag: etag,
+        content_type: opts.content_type.clone(),
+        last_modified_ms: 0,
+    }
+}
+
+/// Reads all bytes from `<root>/<key>`.
+pub fn LocalStore.get(s: LocalStore, key: str) -> Vec<u8> needs { std.sys.Fs } fails { StorageError, std.sys.IoError } {
+    let full = local_join_key(s.root, key)?
+    if !std.sys.Fs.exists(full)? {
+        fail .NotFound { key: key.clone() }
+    }
+    std.sys.Fs.read(full)?
+}
+
+/// Reads a byte range from `<root>/<key>`.
+pub fn LocalStore.get_range(s: LocalStore, key: str, range: ByteRange) -> Vec<u8> needs { std.sys.Fs } fails { StorageError, std.sys.IoError } {
+    let data = s.get(key)?
+    let (lo, hi) = range.resolve(data.len())?
+    data.slice(lo, hi)
+}
+
+/// Returns metadata (`size`, `etag`) for `<root>/<key>`.
+pub fn LocalStore.head(s: LocalStore, key: str) -> ObjectMeta needs { std.sys.Fs } fails { StorageError, std.sys.IoError } {
+    let data = s.get(key)?
+    ObjectMeta {
+        key: key.clone(),
+        size: data.len(),
+        etag: compute_etag(data),
+        content_type: "application/octet-stream",
+        last_modified_ms: 0,
+    }
+}
+
+/// Returns `true` if `<root>/<key>` exists on disk.
+pub fn LocalStore.exists(s: LocalStore, key: str) -> bool needs { std.sys.Fs } fails { StorageError, std.sys.IoError } {
+    let full = local_join_key(s.root, key)?
+    std.sys.Fs.exists(full)?
+}

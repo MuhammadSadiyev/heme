@@ -1,0 +1,865 @@
+// Pure Blood implementation of XXH3 (64-bit) following the canonical xxHash v0.8.2 spec.
+// Covers all length buckets: 0, 1..=3, 4..=8, 9..=16, 17..=128, 129..=240, and >240.
+// Zero host capabilities, zero allocation on hot paths, Wasm-ready.
+
+const XXH_PRIME32_1: u32 = 0x9e3779b1
+const XXH_PRIME32_2: u32 = 0x85ebca77
+const XXH_PRIME32_3: u32 = 0xc2b2ae3d
+
+const XXH_PRIME64_1: u64 = 0x9e3779b185ebca87
+const XXH_PRIME64_2: u64 = 0xc2b2ae3d27d4eb4f
+const XXH_PRIME64_3: u64 = 0x165667b19e3779f9
+const XXH_PRIME64_4: u64 = 0x85ebca77c2b2ae63
+const XXH_PRIME64_5: u64 = 0x27d4eb2f165667c5
+
+const XXH_PRIME_MX1: u64 = 0x165667919e3779f9
+const XXH_PRIME_MX2: u64 = 0x9fb21c651e98df25
+
+const XXH3_SECRET_DEFAULT_SIZE: u64 = 192
+const XXH3_STRIPE_LEN: u64 = 64
+const XXH3_SECRET_CONSUME_RATE: u64 = 8
+const XXH3_ACC_NB: u64 = 8
+const XXH3_MIDSIZE_MAX: u64 = 240
+const XXH3_MIDSIZE_STARTOFFSET: u64 = 3
+const XXH3_MIDSIZE_LASTOFFSET: u64 = 17
+
+const XXH3_DEFAULT_SECRET: [u8; 192] = [
+    0xb8, 0xfe, 0x6c, 0x39, 0x23, 0xa4, 0x4b, 0xbe, 0x7c, 0x01, 0x81, 0x2c, 0xf7, 0x21, 0xad, 0x1c,
+    0xde, 0xd4, 0x6d, 0xe9, 0x83, 0x90, 0x97, 0xdb, 0x72, 0x40, 0xa4, 0xa4, 0xb7, 0xb3, 0x67, 0x1f,
+    0xcb, 0x79, 0xe6, 0x4e, 0xcc, 0xc0, 0xe5, 0x78, 0x82, 0x5a, 0xd0, 0x7d, 0xcc, 0xff, 0x72, 0x21,
+    0xb8, 0x08, 0x46, 0x74, 0xf7, 0x43, 0x24, 0x8e, 0xe0, 0x35, 0x90, 0xe6, 0x81, 0x3a, 0x26, 0x4c,
+    0x3c, 0x28, 0x52, 0xbb, 0x91, 0xc3, 0x00, 0xcb, 0x88, 0xd0, 0x65, 0x8b, 0x1b, 0x53, 0x2e, 0xa3,
+    0x71, 0x64, 0x48, 0x97, 0xa2, 0x0d, 0xf9, 0x4e, 0x38, 0x19, 0xef, 0x46, 0xa9, 0xde, 0xac, 0xd8,
+    0xa8, 0xfa, 0x76, 0x3f, 0xe3, 0x9c, 0x34, 0x3f, 0xf9, 0xdc, 0xbb, 0xc7, 0xc7, 0x0b, 0x4f, 0x1d,
+    0x8a, 0x51, 0xe0, 0x4b, 0xcd, 0xb4, 0x59, 0x31, 0xc8, 0x9f, 0x7e, 0xc9, 0xd9, 0x78, 0x73, 0x64,
+    0xea, 0xc5, 0xac, 0x83, 0x34, 0xd3, 0xeb, 0xc3, 0xc5, 0x81, 0xa0, 0xff, 0xfa, 0x13, 0x63, 0xeb,
+    0x17, 0x0d, 0xdd, 0x51, 0xb7, 0xf0, 0xda, 0x49, 0xd3, 0x16, 0x55, 0x26, 0x29, 0xd4, 0x68, 0x9e,
+    0x2b, 0x16, 0xbe, 0x58, 0x7d, 0x47, 0xa1, 0xfc, 0x8f, 0xf8, 0xb8, 0xd1, 0x7a, 0xd0, 0x31, 0xce,
+    0x45, 0xcb, 0x3a, 0x8f, 0x95, 0x16, 0x04, 0x28, 0xaf, 0xd7, 0xfb, 0xca, 0xbb, 0x4b, 0x40, 0x7e,
+]
+
+@inline(always)
+@overflow(wrap)
+fn xxh3_read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1].to_u32() << 8)
+        | (data[off + 2].to_u32() << 16)
+        | (data[off + 3].to_u32() << 24)
+}
+
+@inline(always)
+@overflow(wrap)
+fn xxh3_read_u64_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64()
+        | (data[off + 1].to_u64() << 8)
+        | (data[off + 2].to_u64() << 16)
+        | (data[off + 3].to_u64() << 24)
+        | (data[off + 4].to_u64() << 32)
+        | (data[off + 5].to_u64() << 40)
+        | (data[off + 6].to_u64() << 48)
+        | (data[off + 7].to_u64() << 56)
+}
+
+@overflow(wrap)
+fn xxh3_write_u64_le(mut out: [u8], off: u64, v: u64) {
+    out[off] = (v & 0xff).to_u8()
+    out[off + 1] = ((v >> 8) & 0xff).to_u8()
+    out[off + 2] = ((v >> 16) & 0xff).to_u8()
+    out[off + 3] = ((v >> 24) & 0xff).to_u8()
+    out[off + 4] = ((v >> 32) & 0xff).to_u8()
+    out[off + 5] = ((v >> 40) & 0xff).to_u8()
+    out[off + 6] = ((v >> 48) & 0xff).to_u8()
+    out[off + 7] = ((v >> 56) & 0xff).to_u8()
+}
+
+@overflow(wrap)
+fn xxh3_bswap32(x: u32) -> u32 {
+    ((x & 0x000000ff) << 24)
+        | ((x & 0x0000ff00) << 8)
+        | ((x & 0x00ff0000) >> 8)
+        | ((x & 0xff000000) >> 24)
+}
+
+@overflow(wrap)
+fn xxh3_bswap64(x: u64) -> u64 {
+    (xxh3_bswap32((x & 0xffffffff).to_u32()).to_u64() << 32)
+        | xxh3_bswap32((x >> 32).to_u32()).to_u64()
+}
+
+@overflow(wrap)
+fn xxh3_rotl64(x: u64, r: u64) -> u64 {
+    (x << r) | (x >> (64 - r))
+}
+
+@overflow(wrap)
+fn xxh3_rrmxmx(h64: u64, len: u64) -> u64 {
+    let h = h64 ^ xxh3_rotl64(h64, 49) ^ xxh3_rotl64(h64, 24)
+    h *= XXH_PRIME_MX2
+    h ^= (h >> 35) + len
+    h *= XXH_PRIME_MX2
+    h ^ (h >> 28)
+}
+
+@overflow(wrap)
+fn xxh3_avalanche(h64: u64) -> u64 {
+    let h = h64 ^ (h64 >> 37)
+    h *= XXH_PRIME_MX1
+    h ^ (h >> 32)
+}
+
+@overflow(wrap)
+fn xxh64_avalanche(h64: u64) -> u64 {
+    let h = h64 ^ (h64 >> 33)
+    h *= XXH_PRIME64_2
+    h ^= h >> 29
+    h *= XXH_PRIME64_3
+    h ^ (h >> 32)
+}
+
+// 128-bit folded multiply: returns (a * b).lo ^ (a * b).hi in pure 64-bit arithmetic.
+@overflow(wrap)
+fn xxh3_mul128_fold64(lhs: u64, rhs: u64) -> u64 {
+    let l_lo = lhs & 0xffffffff
+    let l_hi = lhs >> 32
+    let r_lo = rhs & 0xffffffff
+    let r_hi = rhs >> 32
+
+    let p_ll = l_lo * r_lo
+    let p_lh = l_lo * r_hi
+    let p_hl = l_hi * r_lo
+    let p_hh = l_hi * r_hi
+
+    let mid = (p_ll >> 32) + (p_lh & 0xffffffff) + (p_hl & 0xffffffff)
+    let lo = (p_ll & 0xffffffff) | (mid << 32)
+    let hi = p_hh + (p_lh >> 32) + (p_hl >> 32) + (mid >> 32)
+    lo ^ hi
+}
+
+@overflow(wrap)
+fn xxh3_mix16b(input: [u8], in_off: u64, secret: [u8], sec_off: u64, seed: u64) -> u64 {
+    let lo = xxh3_read_u64_le(input, in_off)
+    let hi = xxh3_read_u64_le(input, in_off + 8)
+    let s_lo = xxh3_read_u64_le(secret, sec_off) + seed
+    let s_hi = xxh3_read_u64_le(secret, sec_off + 8) - seed
+    xxh3_mul128_fold64(lo ^ s_lo, hi ^ s_hi)
+}
+
+@overflow(wrap)
+fn xxh3_mix2_accs(acc: [u64], acc_off: u64, secret: [u8], sec_off: u64) -> u64 {
+    let a0 = acc[acc_off] ^ xxh3_read_u64_le(secret, sec_off)
+    let a1 = acc[acc_off + 1] ^ xxh3_read_u64_le(secret, sec_off + 8)
+    xxh3_mul128_fold64(a0, a1)
+}
+
+@overflow(wrap)
+fn xxh3_merge_accs(acc: [u64], secret: [u8], sec_off: u64, start: u64) -> u64 {
+    let res = start
+    res += xxh3_mix2_accs(acc, 0, secret, sec_off)
+    res += xxh3_mix2_accs(acc, 2, secret, sec_off + 16)
+    res += xxh3_mix2_accs(acc, 4, secret, sec_off + 32)
+    res += xxh3_mix2_accs(acc, 6, secret, sec_off + 48)
+    xxh3_avalanche(res)
+}
+
+@overflow(wrap)
+fn xxh3_len_1to3(input: [u8], secret: [u8], seed: u64) -> u64 {
+    let len = input.len()
+    let c1 = input[0].to_u32()
+    let c2 = input[len >> 1].to_u32()
+    let c3 = input[len - 1].to_u32()
+    let combined = (c1 << 16) | (c2 << 24) | c3 | (len.to_u32() << 8)
+    let bitflip = (xxh3_read_u32_le(secret, 0) ^ xxh3_read_u32_le(secret, 4)).to_u64() + seed
+    let keyed = combined.to_u64() ^ bitflip
+    xxh64_avalanche(keyed)
+}
+
+@overflow(wrap)
+fn xxh3_len_4to8(input: [u8], secret: [u8], seed: u64) -> u64 {
+    let len = input.len()
+    let s = seed ^ (xxh3_bswap32((seed & 0xffffffff).to_u32()).to_u64() << 32)
+    let input_first = xxh3_read_u32_le(input, 0).to_u64()
+    let input_last = xxh3_read_u32_le(input, len - 4).to_u64()
+    let bitflip = (xxh3_read_u64_le(secret, 8) ^ xxh3_read_u64_le(secret, 16)) - s
+    let input64 = input_last + (input_first << 32)
+    let keyed = input64 ^ bitflip
+    xxh3_rrmxmx(keyed, len)
+}
+
+@overflow(wrap)
+fn xxh3_len_9to16(input: [u8], secret: [u8], seed: u64) -> u64 {
+    let len = input.len()
+    let bitflip1 = (xxh3_read_u64_le(secret, 24) ^ xxh3_read_u64_le(secret, 32)) + seed
+    let bitflip2 = (xxh3_read_u64_le(secret, 40) ^ xxh3_read_u64_le(secret, 48)) - seed
+    let input_lo = xxh3_read_u64_le(input, 0) ^ bitflip1
+    let input_hi = xxh3_read_u64_le(input, len - 8) ^ bitflip2
+    let acc = len + xxh3_bswap64(input_lo) + input_hi + xxh3_mul128_fold64(input_lo, input_hi)
+    xxh3_avalanche(acc)
+}
+
+fn xxh3_len_0to16(input: [u8], secret: [u8], seed: u64) -> u64 {
+    let len = input.len()
+    if len > 8 {
+        return xxh3_len_9to16(input, secret, seed)
+    }
+    if len >= 4 {
+        return xxh3_len_4to8(input, secret, seed)
+    }
+    if len > 0 {
+        return xxh3_len_1to3(input, secret, seed)
+    }
+    xxh64_avalanche(seed ^ (xxh3_read_u64_le(secret, 56) ^ xxh3_read_u64_le(secret, 64)))
+}
+
+@overflow(wrap)
+fn xxh3_len_17to128(input: [u8], secret: [u8], seed: u64) -> u64 {
+    let len = input.len()
+    let acc = len * XXH_PRIME64_1
+
+    if len > 32 {
+        if len > 64 {
+            if len > 96 {
+                acc += xxh3_mix16b(input, 48, secret, 96, seed)
+                acc += xxh3_mix16b(input, len - 64, secret, 112, seed)
+            }
+            acc += xxh3_mix16b(input, 32, secret, 64, seed)
+            acc += xxh3_mix16b(input, len - 48, secret, 80, seed)
+        }
+        acc += xxh3_mix16b(input, 16, secret, 32, seed)
+        acc += xxh3_mix16b(input, len - 32, secret, 48, seed)
+    }
+    acc += xxh3_mix16b(input, 0, secret, 0, seed)
+    acc += xxh3_mix16b(input, len - 16, secret, 16, seed)
+    xxh3_avalanche(acc)
+}
+
+@overflow(wrap)
+fn xxh3_len_129to240(input: [u8], secret: [u8], seed: u64) -> u64 {
+    let len = input.len()
+    let acc = len * XXH_PRIME64_1
+    let nb_rounds = len / 16
+
+    for i in 0..8 {
+        acc += xxh3_mix16b(input, 16 * i, secret, 16 * i, seed)
+    }
+    acc = xxh3_avalanche(acc)
+
+    for i in 8..nb_rounds {
+        acc += xxh3_mix16b(input, 16 * i, secret, 16 * (i - 8) + XXH3_MIDSIZE_STARTOFFSET, seed)
+    }
+    acc += xxh3_mix16b(input, len - 16, secret, 136 - XXH3_MIDSIZE_LASTOFFSET, seed)
+    xxh3_avalanche(acc)
+}
+
+@inline(always)
+@overflow(wrap)
+fn xxh3_acc_lane(data_val: u64, key_val: u64) -> u64 {
+    let data_key = data_val ^ key_val
+    (data_key & 0xffffffff) * (data_key >> 32)
+}
+
+// Fully unrolled 8-lane stripe accumulation using `std.simd.u64x4.load`
+// (32-byte vector loads instead of 64 byte-by-byte shift/OR reconstructions).
+// Note: `std.simd.u64x4` in Blood v0.0.28 has no `mul_epu32`/`wrapping_mul`,
+// so the 32x32->64 widening multiply runs on unrolled scalar lanes in registers.
+@inline(always)
+@overflow(wrap)
+fn xxh3_accumulate_512(mut acc: [u64], input: [u8], in_off: u64, secret: [u8], sec_off: u64) {
+    let dv0 = std.simd.u64x4.load(input, in_off)
+    let dv1 = std.simd.u64x4.load(input, in_off + 32)
+    let sv0 = std.simd.u64x4.load(secret, sec_off)
+    let sv1 = std.simd.u64x4.load(secret, sec_off + 32)
+
+    let d0 = std.simd.u64x4.lane(dv0, 0)
+    let d1 = std.simd.u64x4.lane(dv0, 1)
+    let d2 = std.simd.u64x4.lane(dv0, 2)
+    let d3 = std.simd.u64x4.lane(dv0, 3)
+    let d4 = std.simd.u64x4.lane(dv1, 0)
+    let d5 = std.simd.u64x4.lane(dv1, 1)
+    let d6 = std.simd.u64x4.lane(dv1, 2)
+    let d7 = std.simd.u64x4.lane(dv1, 3)
+
+    acc[0] += d1 + xxh3_acc_lane(d0, std.simd.u64x4.lane(sv0, 0))
+    acc[1] += d0 + xxh3_acc_lane(d1, std.simd.u64x4.lane(sv0, 1))
+    acc[2] += d3 + xxh3_acc_lane(d2, std.simd.u64x4.lane(sv0, 2))
+    acc[3] += d2 + xxh3_acc_lane(d3, std.simd.u64x4.lane(sv0, 3))
+    acc[4] += d5 + xxh3_acc_lane(d4, std.simd.u64x4.lane(sv1, 0))
+    acc[5] += d4 + xxh3_acc_lane(d5, std.simd.u64x4.lane(sv1, 1))
+    acc[6] += d7 + xxh3_acc_lane(d6, std.simd.u64x4.lane(sv1, 2))
+    acc[7] += d6 + xxh3_acc_lane(d7, std.simd.u64x4.lane(sv1, 3))
+}
+
+@inline(always)
+@overflow(wrap)
+fn xxh3_scramble_lane(acc64: u64, key64: u64) -> u64 {
+    ((acc64 ^ (acc64 >> 47)) ^ key64) * XXH_PRIME32_1.to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+fn xxh3_scramble_acc(mut acc: [u64], secret: [u8], sec_off: u64) {
+    let sv0 = std.simd.u64x4.load(secret, sec_off)
+    let sv1 = std.simd.u64x4.load(secret, sec_off + 32)
+    acc[0] = xxh3_scramble_lane(acc[0], std.simd.u64x4.lane(sv0, 0))
+    acc[1] = xxh3_scramble_lane(acc[1], std.simd.u64x4.lane(sv0, 1))
+    acc[2] = xxh3_scramble_lane(acc[2], std.simd.u64x4.lane(sv0, 2))
+    acc[3] = xxh3_scramble_lane(acc[3], std.simd.u64x4.lane(sv0, 3))
+    acc[4] = xxh3_scramble_lane(acc[4], std.simd.u64x4.lane(sv1, 0))
+    acc[5] = xxh3_scramble_lane(acc[5], std.simd.u64x4.lane(sv1, 1))
+    acc[6] = xxh3_scramble_lane(acc[6], std.simd.u64x4.lane(sv1, 2))
+    acc[7] = xxh3_scramble_lane(acc[7], std.simd.u64x4.lane(sv1, 3))
+}
+
+@overflow(wrap)
+fn xxh3_init_custom_secret(seed: u64) -> [u8; 192] {
+    let custom: [u8; 192] = XXH3_DEFAULT_SECRET
+    let nb_rounds = XXH3_SECRET_DEFAULT_SIZE / 16
+    for i in 0..nb_rounds {
+        let lo = xxh3_read_u64_le(XXH3_DEFAULT_SECRET, i * 16) + seed
+        let hi = xxh3_read_u64_le(XXH3_DEFAULT_SECRET, i * 16 + 8) - seed
+        xxh3_write_u64_le(mut custom, i * 16, lo)
+        xxh3_write_u64_le(mut custom, i * 16 + 8, hi)
+    }
+    custom
+}
+
+@overflow(wrap)
+fn xxh3_hash_long_internal(input: [u8], secret: [u8]) -> u64 {
+    let len = input.len()
+    let secret_size = secret.len()
+    let acc: [u64; 8] = [
+        XXH_PRIME32_3.to_u64(),
+        XXH_PRIME64_1,
+        XXH_PRIME64_2,
+        XXH_PRIME64_3,
+        XXH_PRIME64_4,
+        XXH_PRIME32_2.to_u64(),
+        XXH_PRIME64_5,
+        XXH_PRIME32_1.to_u64(),
+    ]
+
+    let nb_stripes_per_block = (secret_size - XXH3_STRIPE_LEN) / XXH3_SECRET_CONSUME_RATE
+    let block_len = XXH3_STRIPE_LEN * nb_stripes_per_block
+    let nb_blocks = (len - 1) / block_len
+
+    for n in 0..nb_blocks {
+        for s in 0..nb_stripes_per_block {
+            xxh3_accumulate_512(
+                mut acc,
+                input,
+                n * block_len + s * XXH3_STRIPE_LEN,
+                secret,
+                s * XXH3_SECRET_CONSUME_RATE,
+            )
+        }
+        xxh3_scramble_acc(mut acc, secret, secret_size - XXH3_STRIPE_LEN)
+    }
+
+    let nb_stripes = ((len - 1) - (block_len * nb_blocks)) / XXH3_STRIPE_LEN
+    for s in 0..nb_stripes {
+        xxh3_accumulate_512(
+            mut acc,
+            input,
+            nb_blocks * block_len + s * XXH3_STRIPE_LEN,
+            secret,
+            s * XXH3_SECRET_CONSUME_RATE,
+        )
+    }
+
+    // Last stripe overlaps end of input.
+    xxh3_accumulate_512(
+        mut acc,
+        input,
+        len - XXH3_STRIPE_LEN,
+        secret,
+        secret_size - XXH3_STRIPE_LEN - 7,
+    )
+
+    xxh3_merge_accs(acc, secret, 11, len * XXH_PRIME64_1)
+}
+
+/// Computes canonical XXH3 (64-bit) with seed `0` and the default 192-byte secret.
+pub fn xxh3_64(data: [u8]) -> u64 {
+    let len = data.len()
+    if len <= 16 {
+        return xxh3_len_0to16(data, XXH3_DEFAULT_SECRET, 0)
+    }
+    if len <= 128 {
+        return xxh3_len_17to128(data, XXH3_DEFAULT_SECRET, 0)
+    }
+    if len <= XXH3_MIDSIZE_MAX {
+        return xxh3_len_129to240(data, XXH3_DEFAULT_SECRET, 0)
+    }
+    xxh3_hash_long_internal(data, XXH3_DEFAULT_SECRET)
+}
+
+/// Computes canonical XXH3 (64-bit) with a custom 64-bit `seed`.
+pub fn xxh3_64_with_seed(data: [u8], seed: u64) -> u64 {
+    let len = data.len()
+    if len <= 16 {
+        return xxh3_len_0to16(data, XXH3_DEFAULT_SECRET, seed)
+    }
+    if len <= 128 {
+        return xxh3_len_17to128(data, XXH3_DEFAULT_SECRET, seed)
+    }
+    if len <= XXH3_MIDSIZE_MAX {
+        return xxh3_len_129to240(data, XXH3_DEFAULT_SECRET, seed)
+    }
+    if seed == 0 {
+        return xxh3_hash_long_internal(data, XXH3_DEFAULT_SECRET)
+    }
+    let secret = xxh3_init_custom_secret(seed)
+    xxh3_hash_long_internal(data, secret)
+}
+
+/// 128-bit XXH3 digest matching `XXH128_hash_t { low64, high64 }`.
+@derive(Copy, Eq)
+pub struct Xxh128 {
+    pub low: u64
+    pub high: u64
+}
+
+// Full 128-bit unsigned multiply returning `(lo, hi)` in pure 64-bit arithmetic.
+@overflow(wrap)
+fn xxh3_mul64_to_128(lhs: u64, rhs: u64) -> (u64, u64) {
+    let l_lo = lhs & 0xffffffff
+    let l_hi = lhs >> 32
+    let r_lo = rhs & 0xffffffff
+    let r_hi = rhs >> 32
+
+    let p_ll = l_lo * r_lo
+    let p_lh = l_lo * r_hi
+    let p_hl = l_hi * r_lo
+    let p_hh = l_hi * r_hi
+
+    let mid = (p_ll >> 32) + (p_lh & 0xffffffff) + (p_hl & 0xffffffff)
+    let lo = (p_ll & 0xffffffff) | (mid << 32)
+    let hi = p_hh + (p_lh >> 32) + (p_hl >> 32) + (mid >> 32)
+    (lo, hi)
+}
+
+@overflow(wrap)
+fn xxh3_mix32b(acc_in: Xxh128, input: [u8], off1: u64, off2: u64, secret: [u8], sec_off: u64, seed: u64) -> Xxh128 {
+    let lo = acc_in.low + xxh3_mix16b(input, off1, secret, sec_off, seed)
+    lo ^= xxh3_read_u64_le(input, off2) + xxh3_read_u64_le(input, off2 + 8)
+    let hi = acc_in.high + xxh3_mix16b(input, off2, secret, sec_off + 16, seed)
+    hi ^= xxh3_read_u64_le(input, off1) + xxh3_read_u64_le(input, off1 + 8)
+    Xxh128 { low: lo, high: hi }
+}
+
+@overflow(wrap)
+fn xxh3_128_len_1to3(input: [u8], secret: [u8], seed: u64) -> Xxh128 {
+    let len = input.len()
+    let c1 = input[0].to_u32()
+    let c2 = input[len >> 1].to_u32()
+    let c3 = input[len - 1].to_u32()
+    let combinedl = (c1 << 16) | (c2 << 24) | c3 | (len.to_u32() << 8)
+    let combinedh = (xxh3_bswap32(combinedl) << 13) | (xxh3_bswap32(combinedl) >> 19)
+    let bitflipl = (xxh3_read_u32_le(secret, 0) ^ xxh3_read_u32_le(secret, 4)).to_u64() + seed
+    let bitfliph = (xxh3_read_u32_le(secret, 8) ^ xxh3_read_u32_le(secret, 12)).to_u64() - seed
+    let keyed_lo = combinedl.to_u64() ^ bitflipl
+    let keyed_hi = combinedh.to_u64() ^ bitfliph
+    Xxh128 { low: xxh64_avalanche(keyed_lo), high: xxh64_avalanche(keyed_hi) }
+}
+
+@overflow(wrap)
+fn xxh3_128_len_4to8(input: [u8], secret: [u8], seed_in: u64) -> Xxh128 {
+    let len = input.len()
+    let seed = seed_in ^ (xxh3_bswap32((seed_in & 0xffffffff).to_u32()).to_u64() << 32)
+    let input_lo = xxh3_read_u32_le(input, 0).to_u64()
+    let input_hi = xxh3_read_u32_le(input, len - 4).to_u64()
+    let input_64 = input_lo + (input_hi << 32)
+    let bitflip = (xxh3_read_u64_le(secret, 16) ^ xxh3_read_u64_le(secret, 24)) + seed
+    let keyed = input_64 ^ bitflip
+
+    let (m_lo, m_hi) = xxh3_mul64_to_128(keyed, XXH_PRIME64_1 + (len << 2))
+    let hi = m_hi + (m_lo << 1)
+    let lo = m_lo ^ (hi >> 3)
+    lo ^= lo >> 35
+    lo *= XXH_PRIME_MX2
+    lo ^= lo >> 28
+    hi = xxh3_avalanche(hi)
+    Xxh128 { low: lo, high: hi }
+}
+
+@overflow(wrap)
+fn xxh3_128_len_9to16(input: [u8], secret: [u8], seed: u64) -> Xxh128 {
+    let len = input.len()
+    let bitflipl = (xxh3_read_u64_le(secret, 32) ^ xxh3_read_u64_le(secret, 40)) - seed
+    let bitfliph = (xxh3_read_u64_le(secret, 48) ^ xxh3_read_u64_le(secret, 56)) + seed
+    let input_lo = xxh3_read_u64_le(input, 0)
+    let input_hi = xxh3_read_u64_le(input, len - 8)
+    let (m_lo, m_hi) = xxh3_mul64_to_128(input_lo ^ input_hi ^ bitflipl, XXH_PRIME64_1)
+    let lo = m_lo + ((len - 1) << 54)
+    let hi = m_hi + (input_hi ^ bitfliph) + (((input_hi ^ bitfliph) & 0xffffffff) * (XXH_PRIME32_2.to_u64() - 1))
+    lo ^= xxh3_bswap64(hi)
+
+    let (m2_lo, m2_hi) = xxh3_mul64_to_128(lo, XXH_PRIME64_2)
+    let h2 = m2_hi + hi * XXH_PRIME64_2
+    Xxh128 { low: xxh3_avalanche(m2_lo), high: xxh3_avalanche(h2) }
+}
+
+fn xxh3_128_len_0to16(input: [u8], secret: [u8], seed: u64) -> Xxh128 {
+    let len = input.len()
+    if len > 8 {
+        return xxh3_128_len_9to16(input, secret, seed)
+    }
+    if len >= 4 {
+        return xxh3_128_len_4to8(input, secret, seed)
+    }
+    if len > 0 {
+        return xxh3_128_len_1to3(input, secret, seed)
+    }
+    let bitflipl = xxh3_read_u64_le(secret, 64) ^ xxh3_read_u64_le(secret, 72)
+    let bitfliph = xxh3_read_u64_le(secret, 80) ^ xxh3_read_u64_le(secret, 88)
+    Xxh128 {
+        low: xxh64_avalanche(seed ^ bitflipl),
+        high: xxh64_avalanche(seed ^ bitfliph),
+    }
+}
+
+@overflow(wrap)
+fn xxh3_128_len_17to128(input: [u8], secret: [u8], seed: u64) -> Xxh128 {
+    let len = input.len()
+    let acc = Xxh128 { low: len * XXH_PRIME64_1, high: 0 }
+
+    if len > 32 {
+        if len > 64 {
+            if len > 96 {
+                acc = xxh3_mix32b(acc, input, 48, len - 64, secret, 96, seed)
+            }
+            acc = xxh3_mix32b(acc, input, 32, len - 48, secret, 64, seed)
+        }
+        acc = xxh3_mix32b(acc, input, 16, len - 32, secret, 32, seed)
+    }
+    acc = xxh3_mix32b(acc, input, 0, len - 16, secret, 0, seed)
+
+    let low = acc.low + acc.high
+    let high = (acc.low * XXH_PRIME64_1) + (acc.high * XXH_PRIME64_4) + ((len - seed) * XXH_PRIME64_2)
+    Xxh128 { low: xxh3_avalanche(low), high: 0 - xxh3_avalanche(high) }
+}
+
+@overflow(wrap)
+fn xxh3_128_len_129to240(input: [u8], secret: [u8], seed: u64) -> Xxh128 {
+    let len = input.len()
+    let acc = Xxh128 { low: len * XXH_PRIME64_1, high: 0 }
+    let nb_rounds = len / 32
+
+    for i in 0..4 {
+        acc = xxh3_mix32b(acc, input, 32 * i, 32 * i + 16, secret, 32 * i, seed)
+    }
+    acc = Xxh128 { low: xxh3_avalanche(acc.low), high: xxh3_avalanche(acc.high) }
+
+    for i in 4..nb_rounds {
+        acc = xxh3_mix32b(acc, input, 32 * i, 32 * i + 16, secret, XXH3_MIDSIZE_STARTOFFSET + 32 * (i - 4), seed)
+    }
+    acc = xxh3_mix32b(acc, input, len - 16, len - 32, secret, 136 - XXH3_MIDSIZE_LASTOFFSET - 16, 0 - seed)
+
+    let low = acc.low + acc.high
+    let high = (acc.low * XXH_PRIME64_1) + (acc.high * XXH_PRIME64_4) + ((len - seed) * XXH_PRIME64_2)
+    Xxh128 { low: xxh3_avalanche(low), high: 0 - xxh3_avalanche(high) }
+}
+
+@overflow(wrap)
+fn xxh3_hash_long_128_internal(input: [u8], secret: [u8]) -> Xxh128 {
+    let len = input.len()
+    let secret_size = secret.len()
+    let acc: [u64; 8] = [
+        XXH_PRIME32_3.to_u64(),
+        XXH_PRIME64_1,
+        XXH_PRIME64_2,
+        XXH_PRIME64_3,
+        XXH_PRIME64_4,
+        XXH_PRIME32_2.to_u64(),
+        XXH_PRIME64_5,
+        XXH_PRIME32_1.to_u64(),
+    ]
+
+    let nb_stripes_per_block = (secret_size - XXH3_STRIPE_LEN) / XXH3_SECRET_CONSUME_RATE
+    let block_len = XXH3_STRIPE_LEN * nb_stripes_per_block
+    let nb_blocks = (len - 1) / block_len
+
+    for n in 0..nb_blocks {
+        for s in 0..nb_stripes_per_block {
+            xxh3_accumulate_512(
+                mut acc,
+                input,
+                n * block_len + s * XXH3_STRIPE_LEN,
+                secret,
+                s * XXH3_SECRET_CONSUME_RATE,
+            )
+        }
+        xxh3_scramble_acc(mut acc, secret, secret_size - XXH3_STRIPE_LEN)
+    }
+
+    let nb_stripes = ((len - 1) - (block_len * nb_blocks)) / XXH3_STRIPE_LEN
+    for s in 0..nb_stripes {
+        xxh3_accumulate_512(
+            mut acc,
+            input,
+            nb_blocks * block_len + s * XXH3_STRIPE_LEN,
+            secret,
+            s * XXH3_SECRET_CONSUME_RATE,
+        )
+    }
+
+    xxh3_accumulate_512(
+        mut acc,
+        input,
+        len - XXH3_STRIPE_LEN,
+        secret,
+        secret_size - XXH3_STRIPE_LEN - 7,
+    )
+
+    let low = xxh3_merge_accs(acc, secret, 11, len * XXH_PRIME64_1)
+    let high = xxh3_merge_accs(acc, secret, secret_size - 64 - 11, ~(len * XXH_PRIME64_2))
+    Xxh128 { low: low, high: high }
+}
+
+/// Computes canonical XXH3 (128-bit) with seed `0` and the default 192-byte secret.
+pub fn xxh3_128(data: [u8]) -> Xxh128 {
+    xxh3_128_with_seed(data, 0)
+}
+
+/// Computes canonical XXH3 (128-bit) with a custom 64-bit `seed`.
+pub fn xxh3_128_with_seed(data: [u8], seed: u64) -> Xxh128 {
+    let len = data.len()
+    if len <= 16 {
+        return xxh3_128_len_0to16(data, XXH3_DEFAULT_SECRET, seed)
+    }
+    if len <= 128 {
+        return xxh3_128_len_17to128(data, XXH3_DEFAULT_SECRET, seed)
+    }
+    if len <= XXH3_MIDSIZE_MAX {
+        return xxh3_128_len_129to240(data, XXH3_DEFAULT_SECRET, seed)
+    }
+    if seed == 0 {
+        return xxh3_hash_long_128_internal(data, XXH3_DEFAULT_SECRET)
+    }
+    let secret = xxh3_init_custom_secret(seed)
+    xxh3_hash_long_128_internal(data, secret)
+}
+
+/// Streaming canonical XXH3 (64-bit) hasher implementing `std.hash.Hasher`.
+/// Uses a fixed 256-byte internal buffer (zero heap allocations).
+pub struct Xxh3_64 {
+    priv acc: [u64; 8]
+    priv secret: [u8; 192]
+    priv buf: [u8; 256]
+    priv buf_len: u64
+    priv nb_stripes_so_far: u64
+    priv total_len: u64
+    priv seed: u64
+}
+
+fn xxh3_default_acc() -> [u64; 8] {
+    [
+        XXH_PRIME32_3.to_u64(),
+        XXH_PRIME64_1,
+        XXH_PRIME64_2,
+        XXH_PRIME64_3,
+        XXH_PRIME64_4,
+        XXH_PRIME32_2.to_u64(),
+        XXH_PRIME64_5,
+        XXH_PRIME32_1.to_u64(),
+    ]
+}
+
+pub fn Xxh3_64.new() -> Xxh3_64 {
+    Xxh3_64.with_seed(0)
+}
+
+pub fn Xxh3_64.with_seed(seed: u64) -> Xxh3_64 {
+    let secret: [u8; 192] = if seed == 0 { XXH3_DEFAULT_SECRET } else { xxh3_init_custom_secret(seed) }
+    Xxh3_64 {
+        acc: xxh3_default_acc(),
+        secret: secret,
+        buf: [0; 256],
+        buf_len: 0,
+        nb_stripes_so_far: 0,
+        total_len: 0,
+        seed: seed,
+    }
+}
+
+pub fn Xxh3_64.reset(mut h: Xxh3_64) {
+    h.acc = xxh3_default_acc()
+    h.buf_len = 0
+    h.nb_stripes_so_far = 0
+    h.total_len = 0
+}
+
+@overflow(wrap)
+fn xxh3_consume_stripes(mut h: Xxh3_64, data: [u8], off: u64, nb_stripes: u64) {
+    let nb_stripes_per_block = (XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN) / XXH3_SECRET_CONSUME_RATE
+    let i: u64 = 0
+    while i < nb_stripes {
+        if h.nb_stripes_so_far == nb_stripes_per_block {
+            xxh3_scramble_acc(mut h.acc, h.secret, XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN)
+            h.nb_stripes_so_far = 0
+        }
+        xxh3_accumulate_512(
+            mut h.acc,
+            data,
+            off + i * XXH3_STRIPE_LEN,
+            h.secret,
+            h.nb_stripes_so_far * XXH3_SECRET_CONSUME_RATE,
+        )
+        h.nb_stripes_so_far += 1
+        i += 1
+    }
+}
+
+impl std.hash.Hasher for Xxh3_64 {
+    @overflow(wrap)
+    fn update(mut h: Xxh3_64, bytes: [u8]) {
+        let len = bytes.len()
+        if len == 0 {
+            return
+        }
+        h.total_len += len
+        let pos: u64 = 0
+
+        // While total input stays within the 256-byte buffer, just copy.
+        if h.buf_len + len <= 256 {
+            for i in 0..len {
+                h.buf[h.buf_len + i] = bytes[i]
+            }
+            h.buf_len += len
+            return
+        }
+
+        // Fill buffer up to 256 bytes and consume all 4 stripes.
+        if h.buf_len > 0 {
+            let need = 256 - h.buf_len
+            for i in 0..need {
+                h.buf[h.buf_len + i] = bytes[i]
+            }
+            pos = need
+            xxh3_consume_stripes(mut h, h.buf[0..256], 0, 4)
+            h.buf_len = 0
+        }
+
+        // Consume full stripes directly from input while keeping at least 64 bytes
+        // buffered so the final overlapping stripe is always available in `finish`.
+        while len - pos > 256 {
+            xxh3_consume_stripes(mut h, bytes, pos, 3)
+            pos += 192
+        }
+
+        // Copy remaining bytes (<= 256) into buffer.
+        let rem = len - pos
+        for i in 0..rem {
+            h.buf[i] = bytes[pos + i]
+        }
+        h.buf_len = rem
+    }
+
+    @overflow(wrap)
+    fn finish(h: Xxh3_64) -> u64 {
+        if h.total_len <= XXH3_MIDSIZE_MAX {
+            return xxh3_64_with_seed(h.buf[0..h.buf_len], h.seed)
+        }
+        let acc = h.acc
+        let nb_stripes_per_block = (XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN) / XXH3_SECRET_CONSUME_RATE
+        let s_far = h.nb_stripes_so_far
+
+        let full_stripes = if h.buf_len > XXH3_STRIPE_LEN {
+            (h.buf_len - 1) / XXH3_STRIPE_LEN
+        } else {
+            0
+        }
+        let i: u64 = 0
+        while i < full_stripes {
+            if s_far == nb_stripes_per_block {
+                xxh3_scramble_acc(mut acc, h.secret, XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN)
+                s_far = 0
+            }
+            xxh3_accumulate_512(
+                mut acc,
+                h.buf[0..h.buf_len],
+                i * XXH3_STRIPE_LEN,
+                h.secret,
+                s_far * XXH3_SECRET_CONSUME_RATE,
+            )
+            s_far += 1
+            i += 1
+        }
+
+        xxh3_accumulate_512(
+            mut acc,
+            h.buf[0..h.buf_len],
+            h.buf_len - XXH3_STRIPE_LEN,
+            h.secret,
+            XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN - 7,
+        )
+
+        xxh3_merge_accs(acc, h.secret, 11, h.total_len * XXH_PRIME64_1)
+    }
+}
+
+/// Streaming canonical XXH3 (128-bit) hasher.
+/// Uses a fixed 256-byte internal buffer (zero heap allocations).
+pub struct Xxh3_128 {
+    priv inner: Xxh3_64
+}
+
+pub fn Xxh3_128.new() -> Xxh3_128 {
+    Xxh3_128 { inner: Xxh3_64.new() }
+}
+
+pub fn Xxh3_128.with_seed(seed: u64) -> Xxh3_128 {
+    Xxh3_128 { inner: Xxh3_64.with_seed(seed) }
+}
+
+pub fn Xxh3_128.reset(mut h: Xxh3_128) {
+    h.inner.reset()
+}
+
+pub fn Xxh3_128.update(mut h: Xxh3_128, bytes: [u8]) {
+    h.inner.update(bytes)
+}
+
+@overflow(wrap)
+pub fn Xxh3_128.finish(h: Xxh3_128) -> Xxh128 {
+    let st = h.inner
+    if st.total_len <= XXH3_MIDSIZE_MAX {
+        return xxh3_128_with_seed(st.buf[0..st.buf_len], st.seed)
+    }
+    let acc = st.acc
+    let nb_stripes_per_block = (XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN) / XXH3_SECRET_CONSUME_RATE
+    let s_far = st.nb_stripes_so_far
+
+    let full_stripes = if st.buf_len > XXH3_STRIPE_LEN {
+        (st.buf_len - 1) / XXH3_STRIPE_LEN
+    } else {
+        0
+    }
+    let i: u64 = 0
+    while i < full_stripes {
+        if s_far == nb_stripes_per_block {
+            xxh3_scramble_acc(mut acc, st.secret, XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN)
+            s_far = 0
+        }
+        xxh3_accumulate_512(
+            mut acc,
+            st.buf[0..st.buf_len],
+            i * XXH3_STRIPE_LEN,
+            st.secret,
+            s_far * XXH3_SECRET_CONSUME_RATE,
+        )
+        s_far += 1
+        i += 1
+    }
+
+    xxh3_accumulate_512(
+        mut acc,
+        st.buf[0..st.buf_len],
+        st.buf_len - XXH3_STRIPE_LEN,
+        st.secret,
+        XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN - 7,
+    )
+
+    let low = xxh3_merge_accs(acc, st.secret, 11, st.total_len * XXH_PRIME64_1)
+    let high = xxh3_merge_accs(acc, st.secret, XXH3_SECRET_DEFAULT_SIZE - 64 - 11, ~(st.total_len * XXH_PRIME64_2))
+    Xxh128 { low: low, high: high }
+}

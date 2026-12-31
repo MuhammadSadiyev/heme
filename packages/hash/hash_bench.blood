@@ -1,0 +1,72 @@
+fn bench_payload(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(((i * 131 + 17) & 0xff).to_u8())
+    }
+    out
+}
+
+pub fn bench_xxh3_64_64k(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_payload(65536)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(xxh3_64(data))
+    }
+    acc
+}
+
+pub fn bench_xxh3_128_64k(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_payload(65536)
+    let acc: u64 = 0
+    while b.step() {
+        let h = xxh3_128(data)
+        acc = acc.wrapping_add(h.low ^ h.high)
+    }
+    acc
+}
+
+pub fn bench_murmur3_32_64k(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_payload(65536)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(murmur3_32(data, 0).to_u64())
+    }
+    acc
+}
+
+pub fn bench_murmur3_128_64k(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_payload(65536)
+    let acc: u64 = 0
+    while b.step() {
+        let (h1, h2) = murmur3_128(data, 0)
+        acc = acc.wrapping_add(h1 ^ h2)
+    }
+    acc
+}
+
+pub fn bench_adler32_64k(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_payload(65536)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(adler32(data).to_u64())
+    }
+    acc
+}
+
+pub fn bench_crc64_ecma_64k(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_payload(65536)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(crc64_ecma(data))
+    }
+    acc
+}
+
+pub fn bench_crc64_xz_64k(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_payload(65536)
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(crc64_xz(data))
+    }
+    acc
+}

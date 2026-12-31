@@ -1,0 +1,127 @@
+test "PKCE S256 matches official RFC 7636 Appendix B test vector" {
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    let computed = pkce_s256_challenge(verifier)?
+    assert(computed == expected)
+    assert(pkce_verify(verifier, expected, PkceMethod.S256))
+    assert(!pkce_verify(verifier, "wrong-challenge", PkceMethod.S256))
+}
+
+test "PKCE deterministic generation from 32 random bytes" {
+    let rand: [u8; 32] = [
+        0x74, 0x18, 0xdf, 0xb4, 0x97, 0x99, 0xe0, 0x25,
+        0x4f, 0xfa, 0x60, 0x7d, 0xd8, 0xad, 0xbb, 0xba,
+        0x16, 0xd4, 0x25, 0x4d, 0x69, 0xd6, 0xbf, 0xf0,
+        0x5b, 0x58, 0x05, 0x58, 0x53, 0x84, 0xe2, 0x72,
+    ]
+    let pkce = PkceChallenge.from_random_bytes(rand)?
+    assert(pkce.verifier.len() == 43)
+    assert(pkce.method == PkceMethod.S256)
+    assert(pkce_verify(pkce.verifier, pkce.challenge, PkceMethod.S256))
+}
+
+test "AuthRequest.build_url percent-encodes params and attaches PKCE" {
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    let ch = pkce_s256_challenge(verifier)?
+    let req = AuthRequest {
+        auth_endpoint: "https://auth.example.com/authorize",
+        client_id: "my-app",
+        redirect_uri: "https://app.example.com/cb",
+        scope: "openid profile email",
+        state: "xyz123",
+        nonce: "n-0S6_WzA2Mj",
+        pkce: .Some(PkceChallenge { verifier: verifier, challenge: ch, method: PkceMethod.S256 }),
+    }
+    let url = req.build_url()
+    assert(url.starts_with("https://auth.example.com/authorize?response_type=code&client_id=my-app"))
+    assert(url.contains("&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb"))
+    assert(url.contains("&scope=openid%20profile%20email"))
+    assert(url.contains("&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"))
+    assert(url.contains("&code_challenge_method=S256"))
+}
+
+test "parse_callback validates CSRF state and provider errors" {
+    let ok = parse_callback("?code=abc123&state=s_ok", "s_ok")?
+    assert(ok.code == "abc123")
+    assert(ok.state == "s_ok")
+
+    let mismatch = try {
+        let _ = parse_callback("?code=abc&state=evil", "expected")?
+        "OK"
+    } catch {
+        OAuthError.StateMismatch => "MISMATCH",
+        OAuthError.InvalidVerifier => "V",
+        OAuthError.InvalidChallenge => "C",
+        OAuthError.InvalidState => "S",
+        OAuthError.MissingCode => "MC",
+        OAuthError.ProviderError { .. } => "PE",
+        OAuthError.MalformedResponse { .. } => "MR",
+        OAuthError.MissingField { .. } => "MF",
+    }
+    assert(mismatch == "MISMATCH")
+
+    let prov = try {
+        let _ = parse_callback("?error=access_denied&error_description=User+denied", "s")?
+        "OK"
+    } catch {
+        OAuthError.ProviderError { code, description } => "$code:$description",
+        OAuthError.StateMismatch => "M",
+        OAuthError.InvalidVerifier => "V",
+        OAuthError.InvalidChallenge => "C",
+        OAuthError.InvalidState => "S",
+        OAuthError.MissingCode => "MC",
+        OAuthError.MalformedResponse { .. } => "MR",
+        OAuthError.MissingField { .. } => "MF",
+    }
+    assert(prov == "access_denied:User denied")
+}
+
+test "token form bodies and Basic auth header" {
+    let body = build_auth_code_body(AuthCodeParams {
+        client_id: "cid",
+        client_secret: "sec",
+        code: "code1",
+        redirect_uri: "https://cb",
+        code_verifier: "ver",
+    })
+    assert(body.contains("grant_type=authorization_code"))
+    assert(body.contains("&code=code1"))
+    assert(body.contains("&code_verifier=ver"))
+
+    let dev = build_device_token_body("cid", "dev123")
+    assert(dev.contains("urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"))
+
+    let hdr = basic_auth_header("client", "secret")
+    assert(hdr == "Basic Y2xpZW50OnNlY3JldA==")
+}
+
+test "parse_token_response, expiry skew, and OIDC discovery" {
+    let tok_json = "{\"access_token\":\"tok_123\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"refresh_token\":\"ref_456\",\"scope\":\"openid email\"}"
+    let tok = parse_token_response(tok_json)?
+    assert(tok.access_token == "tok_123")
+    assert(tok.token_type == "Bearer")
+    assert(tok.expires_in == .Some(3600))
+    assert(tok.refresh_token == "ref_456")
+    assert(!tok.is_expired(1000, 4500, 30))
+    assert(tok.is_expired(1000, 4580, 30))
+
+    let bad_json = try {
+        let _ = parse_token_response("not json at all")?
+        "OK"
+    } catch {
+        OAuthError.MalformedResponse { .. } => "MALFORMED",
+        OAuthError.MissingField { .. } => "MISSING",
+        OAuthError.ProviderError { .. } => "PE",
+        OAuthError.StateMismatch => "SM",
+        OAuthError.InvalidVerifier => "V",
+        OAuthError.InvalidChallenge => "C",
+        OAuthError.InvalidState => "S",
+        OAuthError.MissingCode => "MC",
+    }
+    assert(bad_json == "MALFORMED")
+
+    let disc_json = "{\"issuer\":\"https://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/auth\",\"token_endpoint\":\"https://idp.example.com/token\",\"jwks_uri\":\"https://idp.example.com/jwks\"}"
+    let d = parse_discovery(disc_json)?
+    assert(d.issuer == "https://idp.example.com")
+    assert(d.jwks_uri == "https://idp.example.com/jwks")
+}

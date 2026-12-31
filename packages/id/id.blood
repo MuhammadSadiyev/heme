@@ -1,0 +1,73 @@
+// Common error type and hex helpers for `heme/id`.
+// 100% pure Blood; host `Random`/`Clock` are passed as explicit `needs` effects
+// only on convenience constructors (`new_v4`, `new_v7`, `Ulid.new`, `nanoid`).
+
+/// Error returned when parsing or constructing an identifier fails.
+@derive(Copy, Eq, Show)
+pub enum IdError {
+    InvalidLength
+    InvalidChar { at: u64 }
+    InvalidFormat
+    Overflow
+    InvalidAlphabet
+}
+
+const HEX_LOWER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+]
+
+@inline(always)
+fn hex_nibble(b: u8) -> i32 {
+    if b >= '0' && b <= '9' {
+        return (b - '0').to_i32()
+    }
+    if b >= 'a' && b <= 'f' {
+        return (b - 'a' + 10).to_i32()
+    }
+    if b >= 'A' && b <= 'F' {
+        return (b - 'A' + 10).to_i32()
+    }
+    -1
+}
+
+@inline(always)
+fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte(HEX_LOWER[(b >> 4).to_u64()])
+    out.push_byte(HEX_LOWER[(b & 0x0f).to_u64()])
+}
+
+fn ascii_bytes_to_str(b: std.bytes.Bytes) -> str {
+    b.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+fn fill_random_16() -> [u8; 16] needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(16)?
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        out[i] = raw[i]
+    }
+    out
+}
+
+fn fill_random_10() -> [u8; 10] needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(10)?
+    let out: [u8; 10] = [0; 10]
+    for i in 0..10 {
+        out[i] = raw[i]
+    }
+    out
+}
+
+fn now_unix_ms() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns < 0 {
+        return 0
+    }
+    (ts.ns / 1000000).to_u64()
+}

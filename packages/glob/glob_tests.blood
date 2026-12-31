@@ -1,0 +1,129 @@
+test "glob literals, star, and question mark" {
+    assert(is_match("*.blood", "main.blood")?)
+    assert(!is_match("*.blood", "src/main.blood")?)
+    assert(is_match("src/*.blood", "src/main.blood")?)
+    assert(is_match("src/???.blood", "src/lib.blood")?)
+    assert(!is_match("src/???.blood", "src/main.blood")?)
+    assert(is_match("a/b/c", "a\\b\\c")?)
+}
+
+test "globstar double-star matching" {
+    let g = Glob.compile("**/*.blood")?
+    assert(g.is_match("main.blood"))
+    assert(g.is_match("src/main.blood"))
+    assert(g.is_match("a/b/c/main.blood"))
+    assert(!g.is_match("src/main.rs"))
+
+    let g2 = Glob.compile("packages/**/tests/*.blood")?
+    assert(g2.is_match("packages/tests/a.blood"))
+    assert(g2.is_match("packages/hash/tests/a.blood"))
+    assert(g2.is_match("packages/a/b/tests/c.blood"))
+    assert(!g2.is_match("packages/hash/src/a.blood"))
+
+    let g3 = Glob.compile("src/**")?
+    assert(g3.is_match("src/a.blood"))
+    assert(g3.is_match("src/a/b/c.blood"))
+}
+
+test "character classes, ranges, and negation" {
+    assert(is_match("file[0-9].txt", "file5.txt")?)
+    assert(!is_match("file[0-9].txt", "filea.txt")?)
+    assert(is_match("file[!0-9].txt", "filea.txt")?)
+    assert(!is_match("file[!0-9].txt", "file5.txt")?)
+    assert(is_match("file[^0-9].txt", "filez.txt")?)
+    assert(is_match("[abc].blood", "b.blood")?)
+    assert(!is_match("[abc].blood", "d.blood")?)
+}
+
+test "brace alternation" {
+    let g = Glob.compile("*.{blood,toml,md}")?
+    assert(g.is_match("main.blood"))
+    assert(g.is_match("Cargo.toml"))
+    assert(g.is_match("README.md"))
+    assert(!g.is_match("main.rs"))
+
+    let g2 = Glob.compile("{src,lib}/*.blood")?
+    assert(g2.is_match("src/a.blood"))
+    assert(g2.is_match("lib/b.blood"))
+    assert(!g2.is_match("bin/c.blood"))
+
+    let g3 = Glob.compile("{src,pkg/{a,b}}/*.blood")?
+    assert(g3.is_match("src/main.blood"))
+    assert(g3.is_match("pkg/a/mod.blood"))
+    assert(g3.is_match("pkg/b/mod.blood"))
+    assert(!g3.is_match("pkg/c/mod.blood"))
+}
+
+test "options: case-insensitive and leading dot" {
+    let ci = MatchOptions {
+        case_insensitive: true,
+        require_literal_separator: true,
+        require_literal_leading_dot: false,
+    }
+    let g = Glob.compile_with("*.BLOOD", ci)?
+    assert(g.is_match("main.blood"))
+    assert(g.is_match("MAIN.Blood"))
+
+    let dot = MatchOptions {
+        case_insensitive: false,
+        require_literal_separator: true,
+        require_literal_leading_dot: true,
+    }
+    let g2 = Glob.compile_with("*", dot)?
+    assert(!g2.is_match(".gitignore"))
+    assert(g2.is_match("README.md"))
+}
+
+test "GlobSet with gitignore-style negation rules" {
+    let set = GlobSet.new()
+    set.add_rule("**/*.blood")?
+    set.add_rule("!**/*_tests.blood")?
+    set.add_rule("!target/**")?
+    set.add_rule("target/keep_tests.blood")?
+
+    assert(set.is_match("src/main.blood"))
+    assert(!set.is_match("src/main_tests.blood"))
+    assert(!set.is_match("target/gen.blood"))
+    assert(set.is_match("target/keep_tests.blood"))
+    assert(set.matches("src/main_tests.blood").len() == 2)
+}
+
+test "adversarial ReDoS pattern finishes instantaneously" {
+    let g = Glob.compile("a*a*a*a*a*a*a*a*b")?
+    assert(!g.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+    assert(g.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"))
+}
+
+test "invalid patterns return structured GlobError" {
+    let e1 = try { Glob.compile("[abc")?.pattern() } catch {
+        GlobError.UnclosedClass { .. } => "UNCLOSED_CLASS",
+        GlobError.UnclosedBrace { .. } => "UNCLOSED_BRACE",
+        GlobError.InvalidRange { .. } => "INVALID_RANGE",
+        GlobError.TrailingEscape { .. } => "TRAILING_ESCAPE",
+    }
+    assert(e1 == "UNCLOSED_CLASS")
+
+    let e2 = try { Glob.compile("{a,b")?.pattern() } catch {
+        GlobError.UnclosedBrace { .. } => "UNCLOSED_BRACE",
+        GlobError.UnclosedClass { .. } => "UNCLOSED_CLASS",
+        GlobError.InvalidRange { .. } => "INVALID_RANGE",
+        GlobError.TrailingEscape { .. } => "TRAILING_ESCAPE",
+    }
+    assert(e2 == "UNCLOSED_BRACE")
+
+    let e3 = try { Glob.compile("[z-a]")?.pattern() } catch {
+        GlobError.InvalidRange { .. } => "INVALID_RANGE",
+        GlobError.UnclosedClass { .. } => "UNCLOSED_CLASS",
+        GlobError.UnclosedBrace { .. } => "UNCLOSED_BRACE",
+        GlobError.TrailingEscape { .. } => "TRAILING_ESCAPE",
+    }
+    assert(e3 == "INVALID_RANGE")
+
+    let e4 = try { Glob.compile("abc\\")?.pattern() } catch {
+        GlobError.TrailingEscape { .. } => "TRAILING_ESCAPE",
+        GlobError.UnclosedClass { .. } => "UNCLOSED_CLASS",
+        GlobError.UnclosedBrace { .. } => "UNCLOSED_BRACE",
+        GlobError.InvalidRange { .. } => "INVALID_RANGE",
+    }
+    assert(e4 == "TRAILING_ESCAPE")
+}

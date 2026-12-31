@@ -1,0 +1,191 @@
+// ULID (Universally Unique Lexicographically Sortable Identifier) using Crockford Base32.
+// 100% pure Blood, 16-byte representation, monotonic same-millisecond generator.
+
+const CROCKFORD: [u8; 32] = [
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'J', 'K',
+    'M', 'N', 'P', 'Q', 'R', 'S', 'T', 'V', 'W', 'X',
+    'Y', 'Z',
+]
+
+@inline(always)
+fn crockford_decode(b: u8) -> i32 {
+    if b >= '0' && b <= '9' {
+        return (b - '0').to_i32()
+    }
+    // Crockford aliases: I/i/L/l -> 1, O/o -> 0
+    if b == 'O' || b == 'o' {
+        return 0
+    }
+    if b == 'I' || b == 'i' || b == 'L' || b == 'l' {
+        return 1
+    }
+    let u = if b >= 'a' && b <= 'z' { b - 32 } else { b }
+    if u >= 'A' && u <= 'H' { return (u - 'A' + 10).to_i32() }
+    if u == 'J' { return 18 }
+    if u == 'K' { return 19 }
+    if u == 'M' { return 20 }
+    if u == 'N' { return 21 }
+    if u >= 'P' && u <= 'T' { return (u - 'P' + 22).to_i32() }
+    if u >= 'V' && u <= 'Z' { return (u - 'V' + 27).to_i32() }
+    -1
+}
+
+/// A 128-bit lexicographically sortable ULID.
+@derive(Copy, Eq, Ord)
+pub struct Ulid {
+    priv bytes: [u8; 16]
+}
+
+pub fn Ulid.from_bytes(b: [u8; 16]) -> Ulid {
+    Ulid { bytes: b }
+}
+
+pub fn Ulid.as_bytes(u: Ulid) -> [u8; 16] {
+    u.bytes
+}
+
+/// Constructs a ULID from a 48-bit Unix millisecond timestamp and 10 random bytes.
+pub fn Ulid.from_parts(unix_ms: u64, rand: [u8; 10]) -> Ulid {
+    let b: [u8; 16] = [0; 16]
+    b[0] = ((unix_ms >> 40) & 0xff).to_u8()
+    b[1] = ((unix_ms >> 32) & 0xff).to_u8()
+    b[2] = ((unix_ms >> 24) & 0xff).to_u8()
+    b[3] = ((unix_ms >> 16) & 0xff).to_u8()
+    b[4] = ((unix_ms >> 8) & 0xff).to_u8()
+    b[5] = (unix_ms & 0xff).to_u8()
+    for i in 0..10 {
+        b[6 + i] = rand[i]
+    }
+    Ulid { bytes: b }
+}
+
+/// Generates a new ULID using `std.sys.Clock` and `std.sys.Random`.
+pub fn Ulid.new() -> Ulid needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    Ulid.from_parts(now_unix_ms(), fill_random_10()?)
+}
+
+/// Extracts the 48-bit Unix millisecond timestamp.
+pub fn Ulid.timestamp_ms(u: Ulid) -> u64 {
+    (u.bytes[0].to_u64() << 40)
+        | (u.bytes[1].to_u64() << 32)
+        | (u.bytes[2].to_u64() << 24)
+        | (u.bytes[3].to_u64() << 16)
+        | (u.bytes[4].to_u64() << 8)
+        | u.bytes[5].to_u64()
+}
+
+/// Encodes the ULID as a canonical 26-character uppercase Crockford Base32 string.
+pub fn Ulid.to_str(u: Ulid) -> str {
+    let b = u.bytes
+    let out = std.bytes.Bytes.with_capacity(26)
+
+    // 10 timestamp characters (2 + 48 bits, top 2 bits zero).
+    out.push_byte(CROCKFORD[((b[0] & 224) >> 5).to_u64()])
+    out.push_byte(CROCKFORD[(b[0] & 31).to_u64()])
+    out.push_byte(CROCKFORD[((b[1] & 248) >> 3).to_u64()])
+    out.push_byte(CROCKFORD[(((b[1] & 7) << 2) | ((b[2] & 192) >> 6)).to_u64()])
+    out.push_byte(CROCKFORD[((b[2] & 62) >> 1).to_u64()])
+    out.push_byte(CROCKFORD[(((b[2] & 1) << 4) | ((b[3] & 240) >> 4)).to_u64()])
+    out.push_byte(CROCKFORD[(((b[3] & 15) << 1) | ((b[4] & 128) >> 7)).to_u64()])
+    out.push_byte(CROCKFORD[((b[4] & 124) >> 2).to_u64()])
+    out.push_byte(CROCKFORD[(((b[4] & 3) << 3) | ((b[5] & 224) >> 5)).to_u64()])
+    out.push_byte(CROCKFORD[(b[5] & 31).to_u64()])
+
+    // 16 randomness characters (80 bits).
+    out.push_byte(CROCKFORD[((b[6] & 248) >> 3).to_u64()])
+    out.push_byte(CROCKFORD[(((b[6] & 7) << 2) | ((b[7] & 192) >> 6)).to_u64()])
+    out.push_byte(CROCKFORD[((b[7] & 62) >> 1).to_u64()])
+    out.push_byte(CROCKFORD[(((b[7] & 1) << 4) | ((b[8] & 240) >> 4)).to_u64()])
+    out.push_byte(CROCKFORD[(((b[8] & 15) << 1) | ((b[9] & 128) >> 7)).to_u64()])
+    out.push_byte(CROCKFORD[((b[9] & 124) >> 2).to_u64()])
+    out.push_byte(CROCKFORD[(((b[9] & 3) << 3) | ((b[10] & 224) >> 5)).to_u64()])
+    out.push_byte(CROCKFORD[(b[10] & 31).to_u64()])
+    out.push_byte(CROCKFORD[((b[11] & 248) >> 3).to_u64()])
+    out.push_byte(CROCKFORD[(((b[11] & 7) << 2) | ((b[12] & 192) >> 6)).to_u64()])
+    out.push_byte(CROCKFORD[((b[12] & 62) >> 1).to_u64()])
+    out.push_byte(CROCKFORD[(((b[12] & 1) << 4) | ((b[13] & 240) >> 4)).to_u64()])
+    out.push_byte(CROCKFORD[(((b[13] & 15) << 1) | ((b[14] & 128) >> 7)).to_u64()])
+    out.push_byte(CROCKFORD[((b[14] & 124) >> 2).to_u64()])
+    out.push_byte(CROCKFORD[(((b[14] & 3) << 3) | ((b[15] & 224) >> 5)).to_u64()])
+    out.push_byte(CROCKFORD[(b[15] & 31).to_u64()])
+
+    ascii_bytes_to_str(out)
+}
+
+/// Parses a 26-character Crockford Base32 ULID string (case-insensitive, supports I/L/O aliases).
+/// Rejects strings longer/shorter than 26 chars, invalid characters, and 128-bit overflow (`> '7'`).
+pub fn Ulid.parse(s: str) -> Ulid fails { IdError } {
+    let raw: [u8] = s
+    if raw.len() != 26 {
+        fail .InvalidLength
+    }
+    let d: [u8; 26] = [0; 26]
+    for i in 0..26 {
+        let v = crockford_decode(raw[i])
+        if v < 0 {
+            fail .InvalidChar { at: i }
+        }
+        d[i] = v.to_u8()
+    }
+    // First character holds only 3 valid bits (values 0..=7).
+    if d[0] > 7 {
+        fail .Overflow
+    }
+
+    let b: [u8; 16] = [0; 16]
+    b[0] = (d[0] << 5) | d[1]
+    b[1] = (d[2] << 3) | (d[3] >> 2)
+    b[2] = ((d[3] & 3) << 6) | (d[4] << 1) | (d[5] >> 4)
+    b[3] = ((d[5] & 15) << 4) | (d[6] >> 1)
+    b[4] = ((d[6] & 1) << 7) | (d[7] << 2) | (d[8] >> 3)
+    b[5] = ((d[8] & 7) << 5) | d[9]
+
+    b[6] = (d[10] << 3) | (d[11] >> 2)
+    b[7] = ((d[11] & 3) << 6) | (d[12] << 1) | (d[13] >> 4)
+    b[8] = ((d[13] & 15) << 4) | (d[14] >> 1)
+    b[9] = ((d[14] & 1) << 7) | (d[15] << 2) | (d[16] >> 3)
+    b[10] = ((d[16] & 7) << 5) | d[17]
+    b[11] = (d[18] << 3) | (d[19] >> 2)
+    b[12] = ((d[19] & 3) << 6) | (d[20] << 1) | (d[21] >> 4)
+    b[13] = ((d[21] & 15) << 4) | (d[22] >> 1)
+    b[14] = ((d[22] & 1) << 7) | (d[23] << 2) | (d[24] >> 3)
+    b[15] = ((d[24] & 7) << 5) | d[25]
+    Ulid { bytes: b }
+}
+
+/// Monotonic ULID generator that guarantees strictly increasing output even within
+/// the same millisecond by incrementing the 80-bit random component.
+@derive(Copy)
+pub struct UlidGen {
+    priv has_last: bool
+    priv last_ms: u64
+    priv last_rand: [u8; 10]
+}
+
+pub fn UlidGen.new() -> UlidGen {
+    UlidGen { has_last: false, last_ms: 0, last_rand: [0; 10] }
+}
+
+/// Generates a strictly monotonic ULID for `(unix_ms, rand)`.
+pub fn UlidGen.generate(mut g: UlidGen, unix_ms: u64, rand: [u8; 10]) -> Ulid fails { IdError } {
+    if g.has_last && unix_ms <= g.last_ms {
+        // Increment 80-bit big-endian random counter by 1.
+        let carry: u16 = 1
+        let i: u64 = 10
+        while i > 0 && carry > 0 {
+            i -= 1
+            let sum = g.last_rand[i].to_u16() + carry
+            g.last_rand[i] = (sum & 0xff).to_u8()
+            carry = sum >> 8
+        }
+        if carry > 0 {
+            fail .Overflow
+        }
+        return Ulid.from_parts(g.last_ms, g.last_rand)
+    }
+    g.has_last = true
+    g.last_ms = unix_ms
+    g.last_rand = rand
+    Ulid.from_parts(unix_ms, rand)
+}

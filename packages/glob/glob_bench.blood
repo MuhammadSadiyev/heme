@@ -1,0 +1,50 @@
+pub fn bench_globstar_match(mut b: std.perf.Bencher) -> u64 {
+    let g = Glob.compile("packages/**/tests/*.blood") catch {
+        GlobError.UnclosedClass { .. } => return 0,
+        GlobError.UnclosedBrace { .. } => return 0,
+        GlobError.InvalidRange { .. } => return 0,
+        GlobError.TrailingEscape { .. } => return 0,
+    }
+    let path = "packages/alpha/beta/gamma/tests/unit_tests.blood"
+    let acc: u64 = 0
+    while b.step() {
+        if g.is_match(path) {
+            acc = acc.wrapping_add(1)
+        }
+    }
+    acc
+}
+
+pub fn bench_glob_star_ext(mut b: std.perf.Bencher) -> u64 {
+    let g = Glob.compile("*.blood") catch {
+        GlobError.UnclosedClass { .. } => return 0,
+        GlobError.UnclosedBrace { .. } => return 0,
+        GlobError.InvalidRange { .. } => return 0,
+        GlobError.TrailingEscape { .. } => return 0,
+    }
+    let path = "very_long_module_name_for_benchmarking.blood"
+    let acc: u64 = 0
+    while b.step() {
+        if g.is_match(path) {
+            acc = acc.wrapping_add(1)
+        }
+    }
+    acc
+}
+
+pub fn bench_glob_redos_worst_case(mut b: std.perf.Bencher) -> u64 {
+    let g = Glob.compile("a*a*a*a*a*a*a*a*b") catch {
+        GlobError.UnclosedClass { .. } => return 0,
+        GlobError.UnclosedBrace { .. } => return 0,
+        GlobError.InvalidRange { .. } => return 0,
+        GlobError.TrailingEscape { .. } => return 0,
+    }
+    let path = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let acc: u64 = 0
+    while b.step() {
+        if g.is_match(path) {
+            acc = acc.wrapping_add(1)
+        }
+    }
+    acc
+}

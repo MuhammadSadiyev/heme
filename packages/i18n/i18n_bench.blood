@@ -1,0 +1,37 @@
+pub fn bench_locale_parse(mut b: std.perf.Bencher) -> u64 {
+    let tags: [str; 2] = ["uz_latn_uz", "en-US"]
+    let acc: u64 = 0
+    while b.step() {
+        let loc = Locale.parse(tags[(acc & 1).black_box()]) catch {
+            I18nError.InvalidLocale => return 0,
+        }
+        acc = acc.wrapping_add(loc.language.len())
+    }
+    acc
+}
+
+pub fn bench_format_currency(mut b: std.perf.Bencher) -> u64 {
+    let en = Locale.parse("en-US") catch { I18nError.InvalidLocale => return 0 }
+    let vals: [i64; 2] = [123456789, -98765432]
+    let acc: u64 = 0
+    while b.step() {
+        let s = format_currency(en, vals[(acc & 1).black_box()], 2, "$", false)
+        acc = acc.wrapping_add(s.len())
+    }
+    acc
+}
+
+pub fn bench_plural_cardinal_ru(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let c = plural_cardinal("ru", (acc % 200).black_box().to_i64())
+        let v: u64 = match c {
+            PluralCategory.One => 1,
+            PluralCategory.Few => 2,
+            PluralCategory.Many => 3,
+            _ => 0,
+        }
+        acc = acc.wrapping_add(v)
+    }
+    acc
+}

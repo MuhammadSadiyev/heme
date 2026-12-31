@@ -1,0 +1,374 @@
+// Pure Blood i18n library: BCP 47 Locale, CLDR cardinal plural rules,
+// locale-aware integer & minor-unit currency formatting, and fallback Message Catalog.
+// Inspired by Project Fluent & CLDR/ICU-light. Zero external deps, `caps: []`, Wasm-ready.
+
+/// Errors returned by `heme/i18n` parsing functions.
+@derive(Copy, Eq, Show)
+pub enum I18nError {
+    InvalidLocale
+}
+
+/// CLDR cardinal plural categories.
+@derive(Copy, Eq, Show)
+pub enum PluralCategory {
+    Zero
+    One
+    Two
+    Few
+    Many
+    Other
+}
+
+/// Canonicalized BCP 47 locale tag (`language[-Script][-REGION]`).
+@derive(Eq, Show)
+pub struct Locale {
+    pub language: str
+    pub script: str
+    pub area: str
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        out.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+priv fn ascii_title(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if i == 0 {
+            out.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+        } else {
+            out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+priv fn is_alpha_ascii(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() == 0 {
+        return false
+    }
+    for b in raw {
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_alnum_ascii(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() == 0 {
+        return false
+    }
+    for b in raw {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses and canonicalizes a BCP 47 locale tag (`"en_US"`, `"uz-latn-uz"`, `"ru"`).
+pub fn Locale.parse(tag: str) -> Locale fails { I18nError } {
+    let norm = tag.trim().replace("_", "-")
+    if norm.len() == 0 {
+        fail .InvalidLocale
+    }
+    let parts = norm.split("-")
+    let lang_raw = parts[0]
+    if lang_raw.len() < 2 || lang_raw.len() > 3 || !is_alpha_ascii(lang_raw) {
+        fail .InvalidLocale
+    }
+    let language = std.text.ascii_lower_str(lang_raw)
+    let script = ""
+    let area = ""
+
+    let idx: u64 = 1
+    if idx < parts.len() {
+        let p = parts[idx]
+        if p.len() == 4 && is_alpha_ascii(p) {
+            script = ascii_title(p)
+            idx += 1
+        }
+    }
+    if idx < parts.len() {
+        let p = parts[idx]
+        if (p.len() == 2 && is_alpha_ascii(p)) || (p.len() == 3 && is_alnum_ascii(p)) {
+            area = ascii_upper(p)
+            idx += 1
+        } else {
+            fail .InvalidLocale
+        }
+    }
+    if idx < parts.len() {
+        fail .InvalidLocale
+    }
+    Locale { language: language, script: script, area: area }
+}
+
+/// Formats the canonical BCP 47 tag (e.g. `"uz-Latn-UZ"`, `"en-US"`, `"ru"`).
+pub fn Locale.to_tag(loc: Locale) -> str {
+    let out = loc.language.clone()
+    if loc.script.len() > 0 {
+        out.push("-")
+        out.push(loc.script)
+    }
+    if loc.area.len() > 0 {
+        out.push("-")
+        out.push(loc.area)
+    }
+    out
+}
+
+/// Returns the ordered fallback tag chain (e.g. `["uz-Latn-UZ", "uz-Latn", "uz"]`).
+pub fn Locale.fallback_chain(loc: Locale) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push(loc.to_tag())
+    if loc.script.len() > 0 && loc.area.len() > 0 {
+        out.push("${loc.language}-${loc.script}")
+    }
+    if loc.script.len() > 0 || loc.area.len() > 0 {
+        out.push(loc.language.clone())
+    }
+    out
+}
+
+/// RFC 4647 lookup negotiation: returns the best matching tag from `available`, or `default_tag`.
+pub fn negotiate(requested: Locale, available: [str], default_tag: str) -> str {
+    let chain = requested.fallback_chain()
+    for candidate in chain {
+        for avail in available {
+            if avail == candidate {
+                return avail.clone()
+            }
+        }
+    }
+    default_tag.clone()
+}
+
+@overflow(wrap)
+priv fn abs_i64_to_u64(v: i64) -> u64 {
+    if v < 0 {
+        (0u64).wrapping_sub(v.to_u64())
+    } else {
+        v.to_u64()
+    }
+}
+
+/// Returns the CLDR cardinal `PluralCategory` for integer `n` in `lang` (ISO 639-1).
+pub fn plural_cardinal(lang: str, n_in: i64) -> PluralCategory {
+    let n: u64 = abs_i64_to_u64(n_in)
+    let mod10 = n % 10
+    let mod100 = n % 100
+
+    if lang == "ja" || lang == "ko" || lang == "zh" || lang == "vi" || lang == "th" {
+        return PluralCategory.Other
+    }
+    if lang == "fr" {
+        return if n == 0 || n == 1 { PluralCategory.One } else { PluralCategory.Other }
+    }
+    if lang == "ru" || lang == "uk" || lang == "be" {
+        if mod10 == 1 && mod100 != 11 {
+            return PluralCategory.One
+        }
+        if mod10 >= 2 && mod10 <= 4 && !(mod100 >= 12 && mod100 <= 14) {
+            return PluralCategory.Few
+        }
+        return PluralCategory.Many
+    }
+    if lang == "pl" {
+        if n == 1 {
+            return PluralCategory.One
+        }
+        if mod10 >= 2 && mod10 <= 4 && !(mod100 >= 12 && mod100 <= 14) {
+            return PluralCategory.Few
+        }
+        return PluralCategory.Many
+    }
+    if lang == "ar" {
+        if n == 0 { return PluralCategory.Zero }
+        if n == 1 { return PluralCategory.One }
+        if n == 2 { return PluralCategory.Two }
+        if mod100 >= 3 && mod100 <= 10 { return PluralCategory.Few }
+        if mod100 >= 11 && mod100 <= 99 { return PluralCategory.Many }
+        return PluralCategory.Other
+    }
+    // Default (en, de, es, it, pt, tr, uz, ...): 1 -> One, else Other.
+    if n == 1 { PluralCategory.One } else { PluralCategory.Other }
+}
+
+/// Returns `(thousands_sep, decimal_sep)` for the given language code.
+pub fn number_separators(lang: str) -> (str, str) {
+    if lang == "de" || lang == "es" || lang == "it" || lang == "pt" || lang == "tr" || lang == "nl" {
+        return (".", ",")
+    }
+    if lang == "ru" || lang == "uk" || lang == "be" || lang == "fr" || lang == "pl" || lang == "uz" {
+        return (" ", ",")
+    }
+    (",", ".")
+}
+
+priv fn group_digits(digits: str, sep: str) -> str {
+    let raw: [u8] = digits
+    let len = raw.len()
+    let out = std.bytes.Bytes.with_capacity(len + len / 3)
+    for i in 0..len {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push_str(sep)
+        }
+        out.push_byte(raw[i])
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+/// Formats an integer with locale-appropriate thousands grouping (`en`: `"1,234,567"`, `uz`/`ru`: `"1 234 567"`).
+pub fn format_i64(loc: Locale, val: i64) -> str {
+    let (thou, _) = number_separators(loc.language)
+    let neg = val < 0
+    let abs_s = ""
+    std.text.push_u64(mut abs_s, abs_i64_to_u64(val))
+    let grouped = group_digits(abs_s, thou)
+    if neg { "-$grouped" } else { grouped }
+}
+
+/// Formats a currency amount from exact integer `minor_units` (zero `f64` rounding error).
+/// Clamps `decimals` to `18` so `10^decimals` never overflows `u64`.
+/// Example: `format_currency(en, 123456, 2, "$", false)` -> `"$1,234.56"`.
+pub fn format_currency(loc: Locale, minor_units: i64, decimals_in: u32, symbol: str, symbol_after: bool) -> str {
+    let decimals = if decimals_in > 18 { 18 } else { decimals_in }
+    let (thou, dec) = number_separators(loc.language)
+    let neg = minor_units < 0
+    let abs_val: u64 = abs_i64_to_u64(minor_units)
+
+    let scale: u64 = 1
+    for _ in 0..decimals {
+        scale *= 10
+    }
+    let whole = abs_val / scale
+    let frac = abs_val % scale
+
+    let whole_s = ""
+    std.text.push_u64(mut whole_s, whole)
+    let grouped = group_digits(whole_s, thou)
+
+    let num = if decimals > 0 {
+        let frac_s = ""
+        std.text.push_u64(mut frac_s, frac)
+        while frac_s.len() < decimals.to_u64() {
+            frac_s = "0$frac_s"
+        }
+        "${grouped}${dec}${frac_s}"
+    } else {
+        grouped
+    }
+
+    let formatted = if symbol_after {
+        "$num $symbol"
+    } else {
+        "$symbol$num"
+    }
+    if neg { "-$formatted" } else { formatted }
+}
+
+priv fn plural_suffix(cat: PluralCategory) -> str {
+    match cat {
+        PluralCategory.Zero => "#zero",
+        PluralCategory.One => "#one",
+        PluralCategory.Two => "#two",
+        PluralCategory.Few => "#few",
+        PluralCategory.Many => "#many",
+        PluralCategory.Other => "#other",
+    }
+}
+
+priv fn interpolate(tpl: str, args: Map<str, str>) -> str {
+    let out = tpl.clone()
+    args.for_each { k, v =>
+        out = out.replace("{$k}", v)
+    }
+    out
+}
+
+/// Multi-locale message catalog with BCP 47 fallback chain, `{var}` interpolation, and CLDR plurals.
+pub struct Catalog {
+    priv default_tag: str
+    priv entries: Map<str, str>
+}
+
+pub fn Catalog.new(default_tag: str) -> Catalog {
+    Catalog { default_tag: default_tag.clone(), entries: Map.new() }
+}
+
+priv fn entry_key(locale_tag: str, msg_key: str) -> str {
+    "${locale_tag}\u{0}${msg_key}"
+}
+
+pub fn Catalog.add(mut cat: Catalog, locale_tag: str, msg_key: str, text: str) {
+    cat.entries.insert(entry_key(locale_tag, msg_key), text.clone())
+}
+
+pub fn Catalog.add_plural(mut cat: Catalog, locale_tag: str, msg_key: str, pcat: PluralCategory, text: str) {
+    let suf = plural_suffix(pcat)
+    cat.entries.insert(entry_key(locale_tag, "$msg_key$suf"), text.clone())
+}
+
+priv fn lookup_raw(cat: Catalog, loc: Locale, msg_key: str) -> Option<str> {
+    let chain = loc.fallback_chain()
+    for tag in chain {
+        if cat.entries.get_view(entry_key(tag, msg_key)) is .Some(v) {
+            return .Some(v.to_owned())
+        }
+    }
+    match cat.entries.get_view(entry_key(cat.default_tag, msg_key)) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Looks up a localized message with BCP 47 fallback; returns `msg_key` if missing.
+pub fn Catalog.t(cat: Catalog, loc: Locale, msg_key: str) -> str {
+    lookup_raw(cat, loc, msg_key) ?? msg_key.clone()
+}
+
+/// Looks up a localized message and replaces `{name}` placeholders from `args`.
+pub fn Catalog.t_args(cat: Catalog, loc: Locale, msg_key: str, args: Map<str, str>) -> str {
+    let raw = cat.t(loc, msg_key)
+    interpolate(raw, args)
+}
+
+/// Looks up a CLDR cardinal plural message for `count`, falls back to `Other`, and interpolates `{count}` + `args`.
+pub fn Catalog.t_plural(cat: Catalog, loc: Locale, msg_key: str, count: i64, args: Map<str, str>) -> str {
+    let pcat = plural_cardinal(loc.language, count)
+    let suf = plural_suffix(pcat)
+    let tpl = match lookup_raw(cat, loc, "$msg_key$suf") {
+        .Some(v) => v,
+        .None => lookup_raw(cat, loc, "$msg_key#other") ?? msg_key.clone(),
+    }
+    let count_s = format_i64(loc, count)
+    let out = tpl.replace("{count}", count_s)
+    interpolate(out, args)
+}

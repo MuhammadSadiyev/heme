@@ -1,0 +1,86 @@
+pub fn bench_uuid_parse(mut b: std.perf.Bencher) -> u64 {
+    let s = "2ed6657d-e927-568b-95e1-2665a8aea6a2"
+    let acc: u64 = 0
+    while b.step() {
+        let u = Uuid.parse(s) catch {
+            IdError.InvalidLength => UUID_NIL,
+            IdError.InvalidChar { .. } => UUID_NIL,
+            IdError.InvalidFormat => UUID_NIL,
+            IdError.Overflow => UUID_NIL,
+            IdError.InvalidAlphabet => UUID_NIL,
+        }
+        let (hi, lo) = u.to_u128_parts()
+        acc = acc.wrapping_add(hi ^ lo)
+    }
+    acc
+}
+
+pub fn bench_uuid_to_hyphenated(mut b: std.perf.Bencher) -> u64 {
+    let u = UUID_NAMESPACE_DNS
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(u.to_hyphenated().len())
+    }
+    acc
+}
+
+pub fn bench_uuid_v5(mut b: std.perf.Bencher) -> u64 {
+    let name = std.bytes.of_str("www.example.com")
+    let acc: u64 = 0
+    while b.step() {
+        let u = Uuid.new_v5(UUID_NAMESPACE_DNS, name)
+        let (hi, lo) = u.to_u128_parts()
+        acc = acc.wrapping_add(hi ^ lo)
+    }
+    acc
+}
+
+pub fn bench_ulid_parse(mut b: std.perf.Bencher) -> u64 {
+    let s = "01ARYZ6S41TSV4RRFFQ69G5FAV"
+    let acc: u64 = 0
+    while b.step() {
+        let u = Ulid.parse(s) catch {
+            IdError.InvalidLength => Ulid.from_bytes([0; 16]),
+            IdError.InvalidChar { .. } => Ulid.from_bytes([0; 16]),
+            IdError.InvalidFormat => Ulid.from_bytes([0; 16]),
+            IdError.Overflow => Ulid.from_bytes([0; 16]),
+            IdError.InvalidAlphabet => Ulid.from_bytes([0; 16]),
+        }
+        acc = acc.wrapping_add(u.timestamp_ms())
+    }
+    acc
+}
+
+pub fn bench_ulid_to_str(mut b: std.perf.Bencher) -> u64 {
+    let u = Ulid.from_parts(1469918176385, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(u.to_str().len())
+    }
+    acc
+}
+
+pub fn bench_ksuid_parse(mut b: std.perf.Bencher) -> u64 {
+    let s = "aWgEPTl1tmebfsQzFP4bxwgy80V"
+    let acc: u64 = 0
+    while b.step() {
+        let k = Ksuid.parse(s) catch {
+            IdError.InvalidLength => KSUID_NIL,
+            IdError.InvalidChar { .. } => KSUID_NIL,
+            IdError.InvalidFormat => KSUID_NIL,
+            IdError.Overflow => KSUID_NIL,
+            IdError.InvalidAlphabet => KSUID_NIL,
+        }
+        acc = acc.wrapping_add(k.timestamp_secs())
+    }
+    acc
+}
+
+pub fn bench_ksuid_to_str(mut b: std.perf.Bencher) -> u64 {
+    let k = KSUID_MAX
+    let acc: u64 = 0
+    while b.step() {
+        acc = acc.wrapping_add(k.to_str().len())
+    }
+    acc
+}

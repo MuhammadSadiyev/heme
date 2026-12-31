@@ -1,0 +1,85 @@
+test "BCP 47 Locale parse, canonicalize, fallback chain, and negotiate" {
+    let uz = Locale.parse("uz_latn_uz")?
+    assert(uz.language == "uz")
+    assert(uz.script == "Latn")
+    assert(uz.area == "UZ")
+    assert(uz.to_tag() == "uz-Latn-UZ")
+
+    let chain = uz.fallback_chain()
+    assert(chain.len() == 3)
+    assert(chain[0] == "uz-Latn-UZ")
+    assert(chain[1] == "uz-Latn")
+    assert(chain[2] == "uz")
+
+    assert(negotiate(uz, ["en", "ru", "uz-Latn"], "en") == "uz-Latn")
+    assert(negotiate(uz, ["en", "de"], "en") == "en")
+}
+
+test "CLDR cardinal plural rules for en, ru, pl, fr, ar, ja" {
+    assert(plural_cardinal("en", 1) == PluralCategory.One)
+    assert(plural_cardinal("en", 0) == PluralCategory.Other)
+    assert(plural_cardinal("en", 2) == PluralCategory.Other)
+
+    assert(plural_cardinal("ru", 1) == PluralCategory.One)
+    assert(plural_cardinal("ru", 21) == PluralCategory.One)
+    assert(plural_cardinal("ru", 11) == PluralCategory.Many)
+    assert(plural_cardinal("ru", 2) == PluralCategory.Few)
+    assert(plural_cardinal("ru", 12) == PluralCategory.Many)
+    assert(plural_cardinal("ru", 5) == PluralCategory.Many)
+
+    assert(plural_cardinal("fr", 0) == PluralCategory.One)
+    assert(plural_cardinal("fr", 1) == PluralCategory.One)
+    assert(plural_cardinal("fr", 2) == PluralCategory.Other)
+
+    assert(plural_cardinal("ar", 0) == PluralCategory.Zero)
+    assert(plural_cardinal("ar", 1) == PluralCategory.One)
+    assert(plural_cardinal("ar", 2) == PluralCategory.Two)
+    assert(plural_cardinal("ar", 5) == PluralCategory.Few)
+    assert(plural_cardinal("ar", 15) == PluralCategory.Many)
+    assert(plural_cardinal("ar", 100) == PluralCategory.Other)
+
+    assert(plural_cardinal("ja", 1) == PluralCategory.Other)
+}
+
+test "locale-aware integer and minor-unit currency formatting" {
+    let en = Locale.parse("en-US")?
+    let de = Locale.parse("de-DE")?
+    let uz = Locale.parse("uz-Latn-UZ")?
+
+    assert(format_i64(en, 1234567) == "1,234,567")
+    assert(format_i64(de, -1234567) == "-1.234.567")
+    assert(format_i64(uz, 1234567) == "1 234 567")
+
+    assert(format_currency(en, 123456, 2, "$", false) == "$1,234.56")
+    assert(format_currency(de, 123405, 2, "EUR", true) == "1.234,05 EUR")
+    assert(format_currency(uz, 50000, 0, "so'm", true) == "50 000 so'm")
+}
+
+test "Catalog fallback chain, interpolation, and CLDR plurals" {
+    let cat = Catalog.new("en")
+    cat.add("en", "greeting", "Hello, {name}!")
+    cat.add("uz", "greeting", "Salom, {name}!")
+    cat.add_plural("ru", "files", PluralCategory.One, "{count} файл")
+    cat.add_plural("ru", "files", PluralCategory.Few, "{count} файла")
+    cat.add_plural("ru", "files", PluralCategory.Many, "{count} файлов")
+
+    let uz = Locale.parse("uz-Latn-UZ")?
+    let ru = Locale.parse("ru-RU")?
+    let args: Map<str, str> = Map.new()
+    args.insert("name", "Ali")
+    assert(cat.t_args(uz, "greeting", args) == "Salom, Ali!")
+
+    let empty: Map<str, str> = Map.new()
+    assert(cat.t_plural(ru, "files", 1, empty) == "1 файл")
+    assert(cat.t_plural(ru, "files", 3, empty) == "3 файла")
+    assert(cat.t_plural(ru, "files", 12, empty) == "12 файлов")
+}
+
+test "i64.MIN and decimals > 18 do not overflow" {
+    let en = Locale.parse("en-US")?
+    let min_val = std.i64.MIN
+    assert(format_i64(en, min_val) == "-9,223,372,036,854,775,808")
+    assert(plural_cardinal("ru", min_val) == PluralCategory.Many)
+    let cur = format_currency(en, 123, 25, "$", false)
+    assert(cur.starts_with("$0.000000000000000123"))
+}

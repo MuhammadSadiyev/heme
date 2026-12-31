@@ -1,0 +1,55 @@
+pub fn bench_render_html_card(mut b: std.perf.Bencher) -> u64 {
+    let tpl = Template.compile_html("<div class=\"card\"><h1>{{ title }}</h1><p>{{ body | trim | escape }}</p><ul>{% for it in items %}<li>{{ loop.index }}: {{ it }}</li>{% endfor %}</ul></div>") catch {
+        TemplateError.UnclosedTag { .. } => return 0,
+        TemplateError.UnexpectedTag { .. } => return 0,
+        TemplateError.SyntaxError { .. } => return 0,
+        TemplateError.UnknownFilter { .. } => return 0,
+        TemplateError.MaxDepthExceeded => return 0,
+    }
+    let items: Vec<Value> = Vec.new()
+    items.push(Value.Str { val: "Alpha" })
+    items.push(Value.Str { val: "Beta <script>" })
+    items.push(Value.Str { val: "Gamma" })
+
+    let ctx = Context.new()
+    ctx.set_str("title", "Blood Template")
+    ctx.set_str("body", "  Fast & safe  ")
+    ctx.set_list("items", move items)
+
+    let acc: u64 = 0
+    while b.step() {
+        let out = tpl.render(ctx) catch {
+            TemplateError.UnclosedTag { .. } => "",
+            TemplateError.UnexpectedTag { .. } => "",
+            TemplateError.SyntaxError { .. } => "",
+            TemplateError.UnknownFilter { .. } => "",
+            TemplateError.MaxDepthExceeded => "",
+        }
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+pub fn bench_render_greeting(mut b: std.perf.Bencher) -> u64 {
+    let tpl = Template.compile_text("Hello, {{ name | capitalize }}!") catch {
+        TemplateError.UnclosedTag { .. } => return 0,
+        TemplateError.UnexpectedTag { .. } => return 0,
+        TemplateError.SyntaxError { .. } => return 0,
+        TemplateError.UnknownFilter { .. } => return 0,
+        TemplateError.MaxDepthExceeded => return 0,
+    }
+    let ctx = Context.new()
+    ctx.set_str("name", "blood")
+    let acc: u64 = 0
+    while b.step() {
+        let out = tpl.render(ctx) catch {
+            TemplateError.UnclosedTag { .. } => "",
+            TemplateError.UnexpectedTag { .. } => "",
+            TemplateError.SyntaxError { .. } => "",
+            TemplateError.UnknownFilter { .. } => "",
+            TemplateError.MaxDepthExceeded => "",
+        }
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}

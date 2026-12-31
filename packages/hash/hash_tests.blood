@@ -1,0 +1,214 @@
+fn make_pattern_bytes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(((i * 31 + 17) & 0xff).to_u8())
+    }
+    out
+}
+
+test "murmur3_32 official reference vectors" {
+    assert(murmur3_32([], 0) == 0x00000000)
+    assert(murmur3_32([], 1) == 0x514e28b7)
+    assert(murmur3_32([], 0xffffffff) == 0x81f16f39)
+    assert(murmur3_32(std.bytes.of_str("hello"), 0) == 0x248bfa47)
+    assert(murmur3_32(std.bytes.of_str("hello, world"), 0) == 0x149bbb7f)
+    assert(murmur3_32(std.bytes.of_str("The quick brown fox jumps over the lazy dog"), 0x9747b28c) == 0x2fa826cd)
+}
+
+test "murmur3_32 streaming matches oneshot across chunk sizes" {
+    let data = make_pattern_bytes(97)
+    let expected = murmur3_32(data, 0x12345678)
+    let chunks: [u64; 5] = [1, 2, 3, 4, 7]
+    for step in chunks {
+        let h = Murmur3_32.new(0x12345678)
+        let pos: u64 = 0
+        while pos < data.len() {
+            let end = if pos + step < data.len() { pos + step } else { data.len() }
+            h.update(data.slice(pos, end))
+            pos = end
+        }
+        assert(h.finish() == expected)
+        h.reset()
+        h.update(data)
+        assert(h.finish() == expected)
+    }
+}
+
+test "murmur3_128 official reference vectors" {
+    assert(murmur3_128([], 0) == (0x0000000000000000, 0x0000000000000000))
+    assert(murmur3_128([], 1) == (0x4610abe56eff5cb5, 0x51622daa78f83583))
+    assert(murmur3_128(std.bytes.of_str("hello"), 0) == (0xcbd8a7b341bd9b02, 0x5b1e906a48ae1d19))
+    assert(murmur3_128(std.bytes.of_str("The quick brown fox jumps over the lazy dog"), 0) == (0xe34bbc7bbc071b6c, 0x7a433ca9c49a9347))
+}
+
+test "murmur3_128 streaming matches oneshot across chunk sizes" {
+    let data = make_pattern_bytes(131)
+    let expected = murmur3_128(data, 0xdeadbeefcafebabe)
+    let chunks: [u64; 5] = [1, 5, 13, 16, 23]
+    for step in chunks {
+        let h = Murmur3_128.new(0xdeadbeefcafebabe)
+        let pos: u64 = 0
+        while pos < data.len() {
+            let end = if pos + step < data.len() { pos + step } else { data.len() }
+            h.update(data.slice(pos, end))
+            pos = end
+        }
+        assert(h.finish() == expected)
+        h.reset()
+        h.update(data)
+        assert(h.finish() == expected)
+    }
+}
+
+test "adler32 RFC 1950 vectors" {
+    assert(adler32([]) == 0x00000001)
+    assert(adler32(std.bytes.of_str("a")) == 0x00620062)
+    assert(adler32(std.bytes.of_str("abc")) == 0x024d0127)
+    assert(adler32(std.bytes.of_str("message digest")) == 0x29750586)
+    assert(adler32(std.bytes.of_str("abcdefghijklmnopqrstuvwxyz")) == 0x90860b20)
+    assert(adler32(std.bytes.of_str("Wikipedia")) == 0x11e60398)
+}
+
+test "adler32 streaming and multi-chunk boundary" {
+    // Tests across the 5552-byte batch boundary to guard against u32 overflow.
+    let big = make_pattern_bytes(12000)
+    let full = adler32(big)
+    let h = Adler32.new()
+    h.update(big.slice(0, 5551))
+    h.update(big.slice(5551, 5553))
+    h.update(big.slice(5553, big.len()))
+    assert(h.finish() == full)
+    h.reset()
+    h.update(big)
+    assert(h.finish() == full)
+}
+
+test "crc64_ecma and crc64_xz table-driven check vectors" {
+    let check_input = std.bytes.of_str("123456789")
+    assert(crc64_ecma([]) == 0x0000000000000000)
+    assert(crc64_ecma(check_input) == 0x6c40df5f0b497347)
+    assert(crc64_xz([]) == 0x0000000000000000)
+    assert(crc64_xz(check_input) == 0x995dc9bbdf1939fa)
+}
+
+test "crc64 streaming structs match oneshot" {
+    let data = make_pattern_bytes(257)
+    let ecma = Crc64Ecma.new()
+    ecma.update(data.slice(0, 17))
+    ecma.update(data.slice(17, 130))
+    ecma.update(data.slice(130, data.len()))
+    assert(ecma.finish() == crc64_ecma(data))
+    ecma.reset()
+    ecma.update(data)
+    assert(ecma.finish() == crc64_ecma(data))
+
+    let xz = Crc64Xz.new()
+    xz.update(data.slice(0, 1))
+    xz.update(data.slice(1, 64))
+    xz.update(data.slice(64, data.len()))
+    assert(xz.finish() == crc64_xz(data))
+    xz.reset()
+    xz.update(data)
+    assert(xz.finish() == crc64_xz(data))
+}
+
+test "xxh3_64 official reference vectors" {
+    assert(xxh3_64([]) == 0x2d06800538d394c2)
+    assert(xxh3_64(std.bytes.of_str("abc")) == 0x78af5f94892f3950)
+    assert(xxh3_64(std.bytes.of_str("hello world")) == 0xd447b1ea40e6988b)
+    assert(xxh3_64(std.bytes.of_str("The quick brown fox jumps over the lazy dog")) == 0xce7d19a5418fb365)
+}
+
+test "xxh3_64 seed=0 matches xxh3_64_with_seed across all length buckets" {
+    let lens: [u64; 9] = [0, 1, 3, 4, 8, 9, 16, 128, 240]
+    for n in lens {
+        let data = make_pattern_bytes(n)
+        assert(xxh3_64(data) == xxh3_64_with_seed(data, 0))
+    }
+    let long_data = make_pattern_bytes(1100)
+    assert(xxh3_64(long_data) == xxh3_64_with_seed(long_data, 0))
+    assert(xxh3_64_with_seed(long_data, 42) != xxh3_64(long_data))
+}
+
+test "xxh3_128 official reference vectors" {
+    let empty = xxh3_128([])
+    assert(empty.high == 0x99aa06d3014798d8)
+    assert(empty.low == 0x6001c324468d497f)
+
+    let abc = xxh3_128(std.bytes.of_str("abc"))
+    assert(abc.high == 0x06b05ab6733a6185)
+    assert(abc.low == 0x78af5f94892f3950)
+
+    let hw = xxh3_128(std.bytes.of_str("hello world"))
+    assert(hw.high == 0xdf8d09e93f874900)
+    assert(hw.low == 0xa99b8775cc15b6c7)
+}
+
+test "xxh3_128 seed=0 matches xxh3_128_with_seed across length buckets" {
+    let lens: [u64; 9] = [0, 1, 3, 4, 8, 9, 16, 128, 240]
+    for n in lens {
+        let data = make_pattern_bytes(n)
+        assert(xxh3_128(data) == xxh3_128_with_seed(data, 0))
+    }
+    let long_data = make_pattern_bytes(1100)
+    assert(xxh3_128(long_data) == xxh3_128_with_seed(long_data, 0))
+    assert(xxh3_128_with_seed(long_data, 7) != xxh3_128(long_data))
+}
+
+test "Xxh3_64 streaming matches oneshot across chunk sizes" {
+    let lens: [u64; 5] = [0, 11, 140, 256, 1100]
+    let chunks: [u64; 4] = [1, 17, 64, 193]
+    for n in lens {
+        let data = make_pattern_bytes(n)
+        let expected = xxh3_64(data)
+        let expected_s = xxh3_64_with_seed(data, 99)
+        for step in chunks {
+            let h = Xxh3_64.new()
+            let pos: u64 = 0
+            while pos < data.len() {
+                let end = if pos + step < data.len() { pos + step } else { data.len() }
+                h.update(data.slice(pos, end))
+                pos = end
+            }
+            assert(h.finish() == expected)
+
+            let hs = Xxh3_64.with_seed(99)
+            let p2: u64 = 0
+            while p2 < data.len() {
+                let end = if p2 + step < data.len() { p2 + step } else { data.len() }
+                hs.update(data.slice(p2, end))
+                p2 = end
+            }
+            assert(hs.finish() == expected_s)
+        }
+    }
+}
+
+test "Xxh3_128 streaming matches oneshot across chunk sizes" {
+    let lens: [u64; 5] = [0, 11, 140, 256, 1100]
+    let chunks: [u64; 4] = [1, 17, 64, 193]
+    for n in lens {
+        let data = make_pattern_bytes(n)
+        let expected = xxh3_128(data)
+        let expected_s = xxh3_128_with_seed(data, 123)
+        for step in chunks {
+            let h = Xxh3_128.new()
+            let pos: u64 = 0
+            while pos < data.len() {
+                let end = if pos + step < data.len() { pos + step } else { data.len() }
+                h.update(data.slice(pos, end))
+                pos = end
+            }
+            assert(h.finish() == expected)
+
+            let hs = Xxh3_128.with_seed(123)
+            let p2: u64 = 0
+            while p2 < data.len() {
+                let end = if p2 + step < data.len() { p2 + step } else { data.len() }
+                hs.update(data.slice(p2, end))
+                p2 = end
+            }
+            assert(hs.finish() == expected_s)
+        }
+    }
+}

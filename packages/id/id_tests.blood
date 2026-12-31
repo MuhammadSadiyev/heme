@@ -1,0 +1,145 @@
+test "Uuid v5 RFC 9562 official DNS and URL vectors" {
+    let dns = Uuid.new_v5(UUID_NAMESPACE_DNS, std.bytes.of_str("www.example.com"))
+    assert(dns.to_hyphenated() == "2ed6657d-e927-568b-95e1-2665a8aea6a2")
+    assert(dns.version() == 5)
+    assert(dns.variant() == 2)
+
+    let url = Uuid.new_v5(UUID_NAMESPACE_URL, std.bytes.of_str("https://www.example.com/"))
+    assert(url.version() == 5)
+    assert(url.variant() == 2)
+    assert(Uuid.parse(url.to_hyphenated())? == url)
+}
+
+test "Uuid v4 version and variant bits" {
+    let raw: [u8; 16] = [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0xff, 0x77,
+        0xff, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+    ]
+    let u = Uuid.new_v4_from_bytes(raw)
+    assert(u.version() == 4)
+    assert(u.variant() == 2)
+    assert(u.to_simple().len() == 32)
+    assert(u.to_hyphenated().len() == 36)
+    assert(u.to_urn().len() == 45)
+}
+
+test "Uuid v7 timestamp extraction and chronological ordering" {
+    let r1: [u8; 10] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a]
+    let u1 = Uuid.new_v7_at(1700000000000, r1)
+    let u2 = Uuid.new_v7_at(1700000000001, r1)
+    assert(u1.version() == 7)
+    assert(u1.variant() == 2)
+    assert(u1.timestamp_ms() == .Some(1700000000000))
+    assert(u2.timestamp_ms() == .Some(1700000000001))
+    assert(u1 < u2)
+    assert(UUID_NIL.is_nil())
+    assert(UUID_MAX.is_max())
+    assert(UUID_NIL.timestamp_ms() == .None)
+}
+
+test "Uuid parse all 4 formats and reject invalid input" {
+    let canon = "2ed6657d-e927-568b-95e1-2665a8aea6a2"
+    let u = Uuid.parse(canon)?
+    assert(Uuid.parse("2ED6657D-E927-568B-95E1-2665A8AEA6A2")? == u)
+    assert(Uuid.parse("2ed6657de927568b95e12665a8aea6a2")? == u)
+    assert(Uuid.parse("{2ed6657d-e927-568b-95e1-2665a8aea6a2}")? == u)
+    assert(Uuid.parse("urn:uuid:2ed6657d-e927-568b-95e1-2665a8aea6a2")? == u)
+    assert(Uuid.parse("URN:UUID:2ED6657D-E927-568B-95E1-2665A8AEA6A2")? == u)
+
+    let (hi, lo) = u.to_u128_parts()
+    assert(Uuid.from_u128_parts(hi, lo) == u)
+
+    let bad_len = try { Uuid.parse("too-short")? } catch { IdError.InvalidLength => UUID_NIL, IdError.InvalidFormat => UUID_MAX, IdError.InvalidChar { .. } => UUID_MAX, IdError.Overflow => UUID_MAX, IdError.InvalidAlphabet => UUID_MAX }
+    assert(bad_len.is_nil())
+    let bad_hex = try { Uuid.parse("2ed6657d-e927-568b-95e1-2665a8aea6zz")? } catch { IdError.InvalidChar { .. } => UUID_NIL, IdError.InvalidLength => UUID_MAX, IdError.InvalidFormat => UUID_MAX, IdError.Overflow => UUID_MAX, IdError.InvalidAlphabet => UUID_MAX }
+    assert(bad_hex.is_nil())
+}
+
+test "Ulid Crockford Base32 round-trip, aliases, and overflow" {
+    let sample = "01AN4Z07BY79KA1307SR9X4MV3"
+    let u = Ulid.parse(sample)?
+    assert(u.to_str() == sample)
+    assert(u.timestamp_ms() == 1465824320894)
+
+    let sample2 = "01ARYZ6S41TSV4RRFFQ69G5FAV"
+    let u2 = Ulid.parse(sample2)?
+    assert(u2.to_str() == sample2)
+    assert(u2.timestamp_ms() == 1469918176385)
+
+    // Case-insensitive and Crockford I/L -> 1, O -> 0 aliases.
+    let alias = Ulid.parse("oian4z07by79ka13o7sr9x4mv3")?
+    assert(alias == u)
+
+    // First char > '7' overflows 128 bits.
+    let overflowed = try { Ulid.parse("80000000000000000000000000")? } catch { IdError.Overflow => Ulid.from_bytes([0xff; 16]), IdError.InvalidLength => Ulid.from_bytes([0; 16]), IdError.InvalidChar { .. } => Ulid.from_bytes([0; 16]), IdError.InvalidFormat => Ulid.from_bytes([0; 16]), IdError.InvalidAlphabet => Ulid.from_bytes([0; 16]) }
+    assert(overflowed == Ulid.from_bytes([0xff; 16]))
+}
+
+test "UlidGen monotonic ordering within the same millisecond" {
+    let g = UlidGen.new()
+    let r: [u8; 10] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0xfe]
+    let a = g.generate(1700000000000, r)?
+    let b = g.generate(1700000000000, r)?
+    let c = g.generate(1700000000000, r)?
+    assert(a < b)
+    assert(b < c)
+    assert(a.timestamp_ms() == c.timestamp_ms())
+
+    let d = g.generate(1700000000001, r)?
+    assert(c < d)
+    assert(d.timestamp_ms() == 1700000000001)
+}
+
+test "NanoId default and custom rejection-sampling alphabet" {
+    let r: [u8; 21] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+        63, 64, 127, 255, 16, 17, 18, 19, 20, 21,
+    ]
+    let s = nanoid_from_bytes(r, 21)?
+    assert(s.len() == 21)
+
+    let hex_alpha: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    let c = nanoid_custom(hex_alpha, 8, r)?
+    assert(c.len() == 8)
+
+    let bad = try { nanoid_custom(['a'], 4, r)? } catch { IdError.InvalidAlphabet => "ERR", IdError.InvalidLength => "LEN", IdError.InvalidChar { .. } => "CHAR", IdError.InvalidFormat => "FMT", IdError.Overflow => "OVF" }
+    assert(bad == "ERR")
+}
+
+test "NanoId custom alphabet rejects non-ASCII bytes" {
+    let bad_alpha: [u8; 2] = ['a', 0xff]
+    let r: [u8; 4] = [0, 1, 2, 3]
+    let res = try { nanoid_custom(bad_alpha, 2, r)? } catch {
+        IdError.InvalidAlphabet => "INVALID",
+        IdError.InvalidLength => "LEN",
+        IdError.InvalidChar { .. } => "CHAR",
+        IdError.InvalidFormat => "FMT",
+        IdError.Overflow => "OVF",
+    }
+    assert(res == "INVALID")
+}
+
+test "Ksuid Segment spec round-trip, ordering, and overflow" {
+    assert(KSUID_NIL.to_str() == "000000000000000000000000000")
+    assert(Ksuid.parse("000000000000000000000000000")? == KSUID_NIL)
+    assert(Ksuid.parse("aWgEPTl1tmebfsQzFP4bxwgy80V")?.to_str() == "aWgEPTl1tmebfsQzFP4bxwgy80V")
+    assert(KSUID_MAX.to_str() == "aWgEPTl1tmebfsQzFP4bxwgy80V")
+
+    let p: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let k1 = Ksuid.from_parts(1700000000, p)?
+    let k2 = Ksuid.from_parts(1700000001, p)?
+    assert(k1.timestamp_secs() == 1700000000)
+    assert(k2.timestamp_secs() == 1700000001)
+    assert(k1 < k2)
+    assert(Ksuid.parse(k1.to_str())? == k1)
+    assert(Ksuid.parse(k2.to_str())? == k2)
+
+    let ovf = try { Ksuid.parse("aWgEPTl1tmebfsQzFP4bxwgy80W")? } catch {
+        IdError.Overflow => KSUID_NIL,
+        IdError.InvalidLength => KSUID_MAX,
+        IdError.InvalidChar { .. } => KSUID_MAX,
+        IdError.InvalidFormat => KSUID_MAX,
+        IdError.InvalidAlphabet => KSUID_MAX,
+    }
+    assert(ovf == KSUID_NIL)
+}

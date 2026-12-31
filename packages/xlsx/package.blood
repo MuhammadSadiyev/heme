@@ -1,0 +1,6 @@
+Package {
+    name: "xlsx"
+    version: "0.1.0"
+    caps: []
+    test_deps: [Dep { name: "zip", source: .Blood }]
+}

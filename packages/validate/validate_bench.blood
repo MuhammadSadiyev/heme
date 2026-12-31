@@ -1,0 +1,83 @@
+fn make_str(prefix: str, suffix: str) -> str {
+    let s = prefix.clone()
+    s.push(suffix)
+    s
+}
+
+pub fn bench_is_email(mut b: std.perf.Bencher) -> u64 {
+    let s0 = make_str("first.last+tag", "@sub.example.org")
+    let s1 = make_str("alice", "@example.com")
+    let inputs: [str; 2] = [s0, s1]
+    let acc: u64 = 0
+    while b.step() {
+        if is_email(inputs[(acc & 1).black_box()]) {
+            acc = acc.wrapping_add(1)
+        }
+    }
+    acc
+}
+
+pub fn bench_is_http_url(mut b: std.perf.Bencher) -> u64 {
+    let s0 = make_str("https://api.example.com:8443", "/v1/users?active=true")
+    let s1 = make_str("http://localhost:8080", "/health")
+    let inputs: [str; 2] = [s0, s1]
+    let acc: u64 = 0
+    while b.step() {
+        if is_http_url(inputs[(acc & 1).black_box()]) {
+            acc = acc.wrapping_add(1)
+        }
+    }
+    acc
+}
+
+pub fn bench_is_ipv4(mut b: std.perf.Bencher) -> u64 {
+    let s0 = make_str("192.168.", "100.254")
+    let s1 = make_str("10.0.", "0.1")
+    let inputs: [str; 2] = [s0, s1]
+    let acc: u64 = 0
+    while b.step() {
+        if is_ipv4(inputs[(acc & 1).black_box()]) {
+            acc = acc.wrapping_add(1)
+        }
+    }
+    acc
+}
+
+pub fn bench_is_ipv6(mut b: std.perf.Bencher) -> u64 {
+    let s0 = make_str("2001:0db8:85a3:0000:", "0000:8a2e:0370:7334")
+    let s1 = make_str("2001:db8::", "1")
+    let inputs: [str; 2] = [s0, s1]
+    let acc: u64 = 0
+    while b.step() {
+        if is_ipv6(inputs[(acc & 1).black_box()]) {
+            acc = acc.wrapping_add(1)
+        }
+    }
+    acc
+}
+
+pub fn bench_is_luhn(mut b: std.perf.Bencher) -> u64 {
+    let s0 = make_str("4532 0151 ", "1283 0366")
+    let s1 = make_str("7992739", "8713")
+    let inputs: [str; 2] = [s0, s1]
+    let acc: u64 = 0
+    while b.step() {
+        if is_luhn(inputs[(acc & 1).black_box()]) {
+            acc = acc.wrapping_add(1)
+        }
+    }
+    acc
+}
+
+pub fn bench_is_iso_date(mut b: std.perf.Bencher) -> u64 {
+    let s0 = make_str("2024-", "02-29")
+    let s1 = make_str("2027-", "12-31")
+    let inputs: [str; 2] = [s0, s1]
+    let acc: u64 = 0
+    while b.step() {
+        if is_iso_date(inputs[(acc & 1).black_box()]) {
+            acc = acc.wrapping_add(1)
+        }
+    }
+    acc
+}

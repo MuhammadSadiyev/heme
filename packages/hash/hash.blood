@@ -1,0 +1,527 @@
+// Fast non-cryptographic hashing and checksums missing from `std.hash`.
+// 100% pure Blood, zero host capabilities, Wasm-ready.
+//
+// Already in `std.hash` / `std.crypto` (do not duplicate): `Blake3`, `Xxh64`,
+// `WyHash`, `Fnv64`/`fnv1a`/`fnv1a32`, `crc32`, `crc32c`, `mix64`,
+// `siphash13`, `siphash24`.
+
+@inline(always)
+@overflow(wrap)
+fn rotl32(x: u32, r: u32) -> u32 {
+    (x << r) | (x >> (32 - r))
+}
+
+@inline(always)
+@overflow(wrap)
+fn rotl64(x: u64, r: u64) -> u64 {
+    (x << r) | (x >> (64 - r))
+}
+
+@overflow(wrap)
+fn fmix32(h: u32) -> u32 {
+    let x = h
+    x ^= x >> 16
+    x *= 0x85ebca6b
+    x ^= x >> 13
+    x *= 0xc2b2ae35
+    x ^= x >> 16
+    x
+}
+
+@overflow(wrap)
+fn fmix64(k: u64) -> u64 {
+    let x = k
+    x ^= x >> 33
+    x *= 0xff51afd7ed558ccd
+    x ^= x >> 33
+    x *= 0xc4ceb9fe1a85ec53
+    x ^= x >> 33
+    x
+}
+
+@inline(always)
+@overflow(wrap)
+fn read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1].to_u32() << 8)
+        | (data[off + 2].to_u32() << 16)
+        | (data[off + 3].to_u32() << 24)
+}
+
+@inline(always)
+@overflow(wrap)
+fn read_u64_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64()
+        | (data[off + 1].to_u64() << 8)
+        | (data[off + 2].to_u64() << 16)
+        | (data[off + 3].to_u64() << 24)
+        | (data[off + 4].to_u64() << 32)
+        | (data[off + 5].to_u64() << 40)
+        | (data[off + 6].to_u64() << 48)
+        | (data[off + 7].to_u64() << 56)
+}
+
+const MM3_32_C1: u32 = 0xcc9e2d51
+const MM3_32_C2: u32 = 0x1b873593
+const MM3_128_C1: u64 = 0x87c37b91114253d5
+const MM3_128_C2: u64 = 0x4cf5ad432745937f
+
+@overflow(wrap)
+fn mm3_32_block(h: u32, k1: u32) -> u32 {
+    let x = h ^ (rotl32(k1 * MM3_32_C1, 15) * MM3_32_C2)
+    rotl32(x, 13) * 5 + 0xe6546b64
+}
+
+/// Computes MurmurHash3 (x86_32) for `data` with the given `seed`.
+@overflow(wrap)
+pub fn murmur3_32(data: [u8], seed: u32) -> u32 {
+    let len = data.len()
+    let nblocks = len / 4
+    let h1: u32 = seed
+
+    for i in 0..nblocks {
+        h1 = mm3_32_block(h1, read_u32_le(data, i * 4))
+    }
+
+    let tail = nblocks * 4
+    let rem = len - tail
+    let k1: u32 = 0
+    if rem == 3 {
+        k1 ^= data[tail + 2].to_u32() << 16
+        k1 ^= data[tail + 1].to_u32() << 8
+        k1 ^= data[tail].to_u32()
+        h1 ^= rotl32(k1 * MM3_32_C1, 15) * MM3_32_C2
+    } else if rem == 2 {
+        k1 ^= data[tail + 1].to_u32() << 8
+        k1 ^= data[tail].to_u32()
+        h1 ^= rotl32(k1 * MM3_32_C1, 15) * MM3_32_C2
+    } else if rem == 1 {
+        k1 ^= data[tail].to_u32()
+        h1 ^= rotl32(k1 * MM3_32_C1, 15) * MM3_32_C2
+    }
+
+    h1 ^= len.to_u32()
+    fmix32(h1)
+}
+
+/// Streaming MurmurHash3 (x86_32) hasher with internal 4-byte block buffer.
+@derive(Copy)
+pub struct Murmur3_32 {
+    priv h1: u32
+    priv seed: u32
+    priv total_len: u64
+    priv buf: [u8; 4]
+    priv buf_len: u64
+}
+
+pub fn Murmur3_32.new(seed: u32) -> Murmur3_32 {
+    Murmur3_32 {
+        h1: seed,
+        seed: seed,
+        total_len: 0,
+        buf: [0, 0, 0, 0],
+        buf_len: 0,
+    }
+}
+
+pub fn Murmur3_32.reset(mut h: Murmur3_32) {
+    h.h1 = h.seed
+    h.total_len = 0
+    h.buf = [0, 0, 0, 0]
+    h.buf_len = 0
+}
+
+@overflow(wrap)
+pub fn Murmur3_32.update(mut h: Murmur3_32, data: [u8]) {
+    let len = data.len()
+    h.total_len += len
+    let pos: u64 = 0
+
+    if h.buf_len > 0 {
+        while pos < len && h.buf_len < 4 {
+            h.buf[h.buf_len] = data[pos]
+            h.buf_len += 1
+            pos += 1
+        }
+        if h.buf_len == 4 {
+            let k1 = h.buf[0].to_u32()
+                | (h.buf[1].to_u32() << 8)
+                | (h.buf[2].to_u32() << 16)
+                | (h.buf[3].to_u32() << 24)
+            h.h1 = mm3_32_block(h.h1, k1)
+            h.buf_len = 0
+        }
+    }
+
+    while pos + 4 <= len {
+        h.h1 = mm3_32_block(h.h1, read_u32_le(data, pos))
+        pos += 4
+    }
+
+    while pos < len {
+        h.buf[h.buf_len] = data[pos]
+        h.buf_len += 1
+        pos += 1
+    }
+}
+
+@overflow(wrap)
+pub fn Murmur3_32.finish(h: Murmur3_32) -> u32 {
+    let h1 = h.h1
+    let rem = h.buf_len
+    let k1: u32 = 0
+    if rem == 3 {
+        k1 ^= h.buf[2].to_u32() << 16
+        k1 ^= h.buf[1].to_u32() << 8
+        k1 ^= h.buf[0].to_u32()
+        h1 ^= rotl32(k1 * MM3_32_C1, 15) * MM3_32_C2
+    } else if rem == 2 {
+        k1 ^= h.buf[1].to_u32() << 8
+        k1 ^= h.buf[0].to_u32()
+        h1 ^= rotl32(k1 * MM3_32_C1, 15) * MM3_32_C2
+    } else if rem == 1 {
+        k1 ^= h.buf[0].to_u32()
+        h1 ^= rotl32(k1 * MM3_32_C1, 15) * MM3_32_C2
+    }
+    h1 ^= h.total_len.to_u32()
+    fmix32(h1)
+}
+
+@inline(always)
+@overflow(wrap)
+fn mm3_128_step(h1_in: u64, h2_in: u64, k1: u64, k2: u64) -> (u64, u64) {
+    let h1 = h1_in ^ (rotl64(k1 * MM3_128_C1, 31) * MM3_128_C2)
+    h1 = rotl64(h1, 27)
+    h1 += h2_in
+    h1 = h1 * 5 + 0x52dce729
+
+    let h2 = h2_in ^ (rotl64(k2 * MM3_128_C2, 33) * MM3_128_C1)
+    h2 = rotl64(h2, 31)
+    h2 += h1
+    h2 = h2 * 5 + 0x38495ab5
+    (h1, h2)
+}
+
+@overflow(wrap)
+fn mm3_128_finalize(h1_in: u64, h2_in: u64, total_len: u64, tail: [u8], rem: u64) -> (u64, u64) {
+    let h1 = h1_in
+    let h2 = h2_in
+    let k1: u64 = 0
+    let k2: u64 = 0
+
+    if rem >= 15 {
+        k2 ^= tail[14].to_u64() << 48
+    }
+    if rem >= 14 {
+        k2 ^= tail[13].to_u64() << 40
+    }
+    if rem >= 13 {
+        k2 ^= tail[12].to_u64() << 32
+    }
+    if rem >= 12 {
+        k2 ^= tail[11].to_u64() << 24
+    }
+    if rem >= 11 {
+        k2 ^= tail[10].to_u64() << 16
+    }
+    if rem >= 10 {
+        k2 ^= tail[9].to_u64() << 8
+    }
+    if rem >= 9 {
+        k2 ^= tail[8].to_u64()
+        h2 ^= rotl64(k2 * MM3_128_C2, 33) * MM3_128_C1
+    }
+
+    if rem >= 8 {
+        k1 ^= tail[7].to_u64() << 56
+    }
+    if rem >= 7 {
+        k1 ^= tail[6].to_u64() << 48
+    }
+    if rem >= 6 {
+        k1 ^= tail[5].to_u64() << 40
+    }
+    if rem >= 5 {
+        k1 ^= tail[4].to_u64() << 32
+    }
+    if rem >= 4 {
+        k1 ^= tail[3].to_u64() << 24
+    }
+    if rem >= 3 {
+        k1 ^= tail[2].to_u64() << 16
+    }
+    if rem >= 2 {
+        k1 ^= tail[1].to_u64() << 8
+    }
+    if rem >= 1 {
+        k1 ^= tail[0].to_u64()
+        h1 ^= rotl64(k1 * MM3_128_C1, 31) * MM3_128_C2
+    }
+
+    h1 ^= total_len
+    h2 ^= total_len
+    h1 += h2
+    h2 += h1
+    h1 = fmix64(h1)
+    h2 = fmix64(h2)
+    h1 += h2
+    h2 += h1
+    (h1, h2)
+}
+
+/// Computes MurmurHash3 (x64_128) for `data` with the given 64-bit `seed`.
+/// Returns `(h1, h2)` matching the canonical C++ reference output.
+@overflow(wrap)
+pub fn murmur3_128(data: [u8], seed: u64) -> (u64, u64) {
+    let len = data.len()
+    let nblocks = len / 16
+    let tail_off = nblocks * 16
+    let h1: u64 = seed
+    let h2: u64 = seed
+    let off: u64 = 0
+
+    while off < tail_off {
+        let k1 = read_u64_le(data, off)
+        let k2 = read_u64_le(data, off + 8)
+        h1 ^= rotl64(k1 * MM3_128_C1, 31) * MM3_128_C2
+        h1 = rotl64(h1, 27)
+        h1 += h2
+        h1 = h1 * 5 + 0x52dce729
+
+        h2 ^= rotl64(k2 * MM3_128_C2, 33) * MM3_128_C1
+        h2 = rotl64(h2, 31)
+        h2 += h1
+        h2 = h2 * 5 + 0x38495ab5
+        off += 16
+    }
+
+    let rem = len - tail_off
+    mm3_128_finalize(h1, h2, len, data[tail_off..len], rem)
+}
+
+/// Streaming MurmurHash3 (x64_128) hasher with internal 16-byte block buffer.
+@derive(Copy)
+pub struct Murmur3_128 {
+    priv h1: u64
+    priv h2: u64
+    priv seed: u64
+    priv total_len: u64
+    priv buf: [u8; 16]
+    priv buf_len: u64
+}
+
+pub fn Murmur3_128.new(seed: u64) -> Murmur3_128 {
+    Murmur3_128 {
+        h1: seed,
+        h2: seed,
+        seed: seed,
+        total_len: 0,
+        buf: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        buf_len: 0,
+    }
+}
+
+pub fn Murmur3_128.reset(mut h: Murmur3_128) {
+    h.h1 = h.seed
+    h.h2 = h.seed
+    h.total_len = 0
+    h.buf_len = 0
+}
+
+@overflow(wrap)
+pub fn Murmur3_128.update(mut h: Murmur3_128, data: [u8]) {
+    let len = data.len()
+    h.total_len += len
+    let pos: u64 = 0
+
+    if h.buf_len > 0 {
+        while pos < len && h.buf_len < 16 {
+            h.buf[h.buf_len] = data[pos]
+            h.buf_len += 1
+            pos += 1
+        }
+        if h.buf_len == 16 {
+            let b: [u8] = h.buf[0..16]
+            let (nh1, nh2) = mm3_128_step(h.h1, h.h2, read_u64_le(b, 0), read_u64_le(b, 8))
+            h.h1 = nh1
+            h.h2 = nh2
+            h.buf_len = 0
+        }
+    }
+
+    while pos + 16 <= len {
+        let (nh1, nh2) = mm3_128_step(h.h1, h.h2, read_u64_le(data, pos), read_u64_le(data, pos + 8))
+        h.h1 = nh1
+        h.h2 = nh2
+        pos += 16
+    }
+
+    while pos < len {
+        h.buf[h.buf_len] = data[pos]
+        h.buf_len += 1
+        pos += 1
+    }
+}
+
+pub fn Murmur3_128.finish(h: Murmur3_128) -> (u64, u64) {
+    mm3_128_finalize(h.h1, h.h2, h.total_len, h.buf[0..h.buf_len], h.buf_len)
+}
+
+/// Computes Adler-32 (RFC 1950) starting from the initial value `1`.
+pub fn adler32(data: [u8]) -> u32 {
+    adler32_from(1, data)
+}
+
+/// Extends an existing Adler-32 checksum with more bytes (RFC 1950).
+/// Uses the classic 5552-byte batch interval to avoid per-byte modulo.
+@overflow(wrap)
+pub fn adler32_from(adler: u32, data: [u8]) -> u32 {
+    let mod_base: u32 = 65521
+    let max_chunk: u64 = 5552
+    let a: u32 = adler & 0xffff
+    let b: u32 = (adler >> 16) & 0xffff
+    let len = data.len()
+    let pos: u64 = 0
+
+    while pos < len {
+        let remain = len - pos
+        let chunk = if remain < max_chunk { remain } else { max_chunk }
+        let end = pos + chunk
+        for i in pos..end {
+            a += data[i].to_u32()
+            b += a
+        }
+        a %= mod_base
+        b %= mod_base
+        pos = end
+    }
+
+    (b << 16) | a
+}
+
+/// Streaming Adler-32 (RFC 1950) checksum builder.
+@derive(Copy)
+pub struct Adler32 {
+    priv state: u32
+}
+
+pub fn Adler32.new() -> Adler32 {
+    Adler32 { state: 1 }
+}
+
+pub fn Adler32.with_initial(adler: u32) -> Adler32 {
+    Adler32 { state: adler }
+}
+
+pub fn Adler32.reset(mut h: Adler32) {
+    h.state = 1
+}
+
+pub fn Adler32.update(mut h: Adler32, data: [u8]) {
+    h.state = adler32_from(h.state, data)
+}
+
+pub fn Adler32.finish(h: Adler32) -> u32 {
+    h.state
+}
+
+// Table-driven MSB-first step for CRC-64/ECMA-182 (256-entry lookup table).
+@overflow(wrap)
+fn crc64_msb_table_step(crc_in: u64, data: [u8]) -> u64 {
+    let crc = crc_in
+    for byte in data {
+        let idx = ((crc >> 56) ^ byte.to_u64()) & 0xff
+        crc = (crc << 8) ^ CRC64_ECMA_TABLE[idx]
+    }
+    crc
+}
+
+// Table-driven LSB-first step for CRC-64/XZ (256-entry lookup table).
+@overflow(wrap)
+fn crc64_ref_table_step(crc_in: u64, data: [u8]) -> u64 {
+    let crc = crc_in
+    for byte in data {
+        let idx = (crc ^ byte.to_u64()) & 0xff
+        crc = (crc >> 8) ^ CRC64_XZ_TABLE[idx]
+    }
+    crc
+}
+
+/// Computes CRC-64/ECMA-182 (normal/MSB-first, poly = 0x42f0e1eba9ea3693, init = 0, xorout = 0).
+/// Standard check value for `"123456789"`: `0x6c40df5f0b497347`.
+pub fn crc64_ecma(data: [u8]) -> u64 {
+    crc64_ecma_from(0, data)
+}
+
+/// Extends an existing CRC-64/ECMA-182 checksum with more bytes (256-entry lookup table).
+pub fn crc64_ecma_from(crc: u64, data: [u8]) -> u64 {
+    crc64_msb_table_step(crc, data)
+}
+
+/// Streaming CRC-64/ECMA-182 hasher implementing `std.hash.Hasher`.
+@derive(Copy)
+pub struct Crc64Ecma {
+    priv state: u64
+}
+
+pub fn Crc64Ecma.new() -> Crc64Ecma {
+    Crc64Ecma { state: 0 }
+}
+
+pub fn Crc64Ecma.with_initial(crc: u64) -> Crc64Ecma {
+    Crc64Ecma { state: crc }
+}
+
+pub fn Crc64Ecma.reset(mut h: Crc64Ecma) {
+    h.state = 0
+}
+
+impl std.hash.Hasher for Crc64Ecma {
+    fn update(mut h: Crc64Ecma, bytes: [u8]) {
+        h.state = crc64_msb_table_step(h.state, bytes)
+    }
+
+    fn finish(h: Crc64Ecma) -> u64 {
+        h.state
+    }
+}
+
+/// Computes CRC-64/XZ (reflected/LSB-first, poly = 0xc96c5795d7870f42, init = ~0, xorout = ~0).
+/// Standard check value for `"123456789"`: `0x995dc9bbdf1939fa`.
+/// Used in XZ archives and S3 CRC64-style pipelines.
+pub fn crc64_xz(data: [u8]) -> u64 {
+    crc64_xz_from(0, data)
+}
+
+/// Extends an existing CRC-64/XZ checksum with more bytes (256-entry lookup table).
+pub fn crc64_xz_from(crc: u64, data: [u8]) -> u64 {
+    crc64_ref_table_step(crc ^ 0xffffffffffffffff, data) ^ 0xffffffffffffffff
+}
+
+/// Streaming CRC-64/XZ hasher implementing `std.hash.Hasher`.
+@derive(Copy)
+pub struct Crc64Xz {
+    priv state: u64
+}
+
+pub fn Crc64Xz.new() -> Crc64Xz {
+    Crc64Xz { state: 0xffffffffffffffff }
+}
+
+pub fn Crc64Xz.with_initial(crc: u64) -> Crc64Xz {
+    Crc64Xz { state: crc ^ 0xffffffffffffffff }
+}
+
+pub fn Crc64Xz.reset(mut h: Crc64Xz) {
+    h.state = 0xffffffffffffffff
+}
+
+impl std.hash.Hasher for Crc64Xz {
+    fn update(mut h: Crc64Xz, bytes: [u8]) {
+        h.state = crc64_ref_table_step(h.state, bytes)
+    }
+
+    fn finish(h: Crc64Xz) -> u64 {
+        h.state ^ 0xffffffffffffffff
+    }
+}

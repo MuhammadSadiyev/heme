@@ -1,0 +1,495 @@
+// Unified ObjectStore abstraction (inspired by Rust `object_store`).
+// Covers S3, Cloudflare R2, MinIO, GCS, Azure Blob, Local FS, and in-memory `MemStore`.
+// Note: for AWS SigV4 request signing, pair with Blood's official `s3.sigv4` package.
+// 100% pure Blood, `caps: []`, zero external dependencies, Wasm-ready.
+
+/// Errors returned by `ObjectStore` operations, URI parsing, and key validation.
+@derive(Eq, Show)
+pub enum StorageError {
+    NotFound { key: str }
+    AlreadyExists { key: str }
+    PreconditionFailed { key: str }
+    InvalidKey { message: str }
+    InvalidUri { message: str }
+    InvalidRange { message: str }
+    UnsupportedProvider { scheme: str }
+}
+
+/// Supported object storage backend providers.
+@derive(Copy, Eq, Show)
+pub enum Provider {
+    S3
+    R2
+    Minio
+    Gcs
+    Azure
+    Local
+    Memory
+}
+
+/// A validated, normalized object key (no leading `/`, no `..` traversal, no control bytes).
+@derive(Eq, Show)
+pub struct ObjectKey {
+    priv value: str
+}
+
+/// Parsed object storage URI (e.g. `s3://bucket/path/to/object.parquet`).
+@derive(Eq, Show)
+pub struct StoreUri {
+    pub provider: Provider
+    pub bucket: str
+    pub key: str
+}
+
+/// Metadata describing a stored object.
+@derive(Eq, Show)
+pub struct ObjectMeta {
+    pub key: str
+    pub size: u64
+    pub etag: str
+    pub content_type: str
+    pub last_modified_ms: u64
+}
+
+/// Result of a prefix/delimiter listing operation.
+pub struct ListResult {
+    pub objects: Vec<ObjectMeta>
+    pub common_prefixes: Vec<str>
+    pub is_truncated: bool
+}
+
+/// Byte range for partial object reads (`Range: bytes=start-end`).
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    pub start: u64
+    pub end_exclusive: Option<u64>
+}
+
+/// Options for conditional and typed `put` operations.
+pub struct PutOptions {
+    pub content_type: str
+    pub if_match: Option<str>
+    pub if_none_match_any: bool
+}
+
+pub fn default_put_options() -> PutOptions {
+    PutOptions {
+        content_type: "application/octet-stream",
+        if_match: .None,
+        if_none_match_any: false,
+    }
+}
+
+/// Provider endpoint configuration for building S3 / R2 / MinIO / GCS / Azure URLs.
+pub struct EndpointConfig {
+    pub provider: Provider
+    pub bucket: str
+    pub aws_region: str
+    pub account_id: str
+    pub custom_endpoint: str
+    pub path_style: bool
+}
+
+priv const STORAGE_HEX_LOWER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+]
+
+priv const STORAGE_HEX_UPPER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+]
+
+priv fn bytes_to_hex(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2)
+    for b in data {
+        out.push_byte(STORAGE_HEX_LOWER[(b >> 4).to_u64()])
+        out.push_byte(STORAGE_HEX_LOWER[(b & 0x0f).to_u64()])
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+priv fn compute_etag(data: [u8]) -> str {
+    let digest = std.hash.blake3(data)
+    let h = bytes_to_hex(digest[0..16])
+    "\"$h\""
+}
+
+priv fn is_unreserved_key_char(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '.'
+        || b == '_'
+        || b == '~'
+        || b == '/'
+}
+
+/// Percent-encodes an object key for URL paths while preserving `/` separators.
+pub fn encode_key_path(key: str) -> str {
+    let raw: [u8] = key
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if is_unreserved_key_char(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(STORAGE_HEX_UPPER[(b >> 4).to_u64()])
+            out.push_byte(STORAGE_HEX_UPPER[(b & 0x0f).to_u64()])
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+/// Validates and normalizes an object key.
+/// Rejects empty keys, leading `/`, backslashes `\`, `..` traversal segments, `.` segments,
+/// empty `//` segments, and ASCII control bytes.
+pub fn ObjectKey.parse(raw_key: str) -> ObjectKey fails { StorageError } {
+    if raw_key.len() == 0 {
+        fail .InvalidKey { message: "key must not be empty" }
+    }
+    let raw: [u8] = raw_key
+    if raw[0] == '/' {
+        fail .InvalidKey { message: "key must not start with '/'" }
+    }
+    for b in raw {
+        if b < 0x20 || b == 0x7f || b == '\\' {
+            fail .InvalidKey { message: "key contains forbidden character" }
+        }
+    }
+    let segs = raw_key.split("/")
+    for seg in segs {
+        if seg.len() == 0 || seg == "." || seg == ".." {
+            fail .InvalidKey { message: "key contains invalid path segment" }
+        }
+    }
+    ObjectKey { value: raw_key.clone() }
+}
+
+pub fn ObjectKey.as_str(k: ObjectKey) -> str {
+    k.value.clone()
+}
+
+/// Parses an object store URI (`s3://`, `r2://`, `minio://`, `gs://`, `az://`, `mem://`, `file://`).
+pub fn StoreUri.parse(uri: str) -> StoreUri fails { StorageError } {
+    let sep_pos = uri.find("://") catch {
+        std.NotFound => fail .InvalidUri { message: "missing '://'" },
+    }
+    let scheme = uri[0..sep_pos]
+    let rest = uri[(sep_pos + 3)..uri.len()]
+
+    let provider = if scheme == "s3" || scheme == "s3a" {
+        Provider.S3
+    } else if scheme == "r2" {
+        Provider.R2
+    } else if scheme == "minio" {
+        Provider.Minio
+    } else if scheme == "gs" || scheme == "gcs" {
+        Provider.Gcs
+    } else if scheme == "az" || scheme == "abfs" || scheme == "abfss" {
+        Provider.Azure
+    } else if scheme == "mem" || scheme == "memory" {
+        Provider.Memory
+    } else if scheme == "file" {
+        Provider.Local
+    } else {
+        fail .UnsupportedProvider { scheme: scheme.clone() }
+    }
+
+    if provider == Provider.Local {
+        return StoreUri {
+            provider: provider,
+            bucket: "",
+            key: rest.clone(),
+        }
+    }
+
+    if rest.len() == 0 {
+        fail .InvalidUri { message: "missing bucket name" }
+    }
+    if rest.contains("/") {
+        let slash = rest.find("/") catch { std.NotFound => rest.len() }
+        let bucket = rest[0..slash].clone()
+        let key_part = rest[(slash + 1)..rest.len()].clone()
+        if bucket.len() == 0 {
+            fail .InvalidUri { message: "empty bucket name" }
+        }
+        if key_part.len() > 0 {
+            let validated = ObjectKey.parse(key_part)?
+            return StoreUri {
+                provider: provider,
+                bucket: bucket,
+                key: validated.value,
+            }
+        }
+        return StoreUri {
+            provider: provider,
+            bucket: bucket,
+            key: "",
+        }
+    }
+    StoreUri {
+        provider: provider,
+        bucket: rest.clone(),
+        key: "",
+    }
+}
+
+/// Formats an HTTP `Range` header value (RFC 9110 §14.1.2).
+pub fn ByteRange.to_http_header(r: ByteRange) -> str {
+    let s = "bytes="
+    std.text.push_u64(mut s, r.start)
+    s.push("-")
+    if r.end_exclusive is .Some(end_ex) {
+        if end_ex > 0 {
+            std.text.push_u64(mut s, end_ex - 1)
+        }
+    }
+    s
+}
+
+/// Resolves a `ByteRange` against a total object `size`.
+pub fn ByteRange.resolve(r: ByteRange, size: u64) -> (u64, u64) fails { StorageError } {
+    if r.start > size {
+        fail .InvalidRange { message: "range start exceeds object size" }
+    }
+    let end = match r.end_exclusive {
+        .Some(e) => if e > size { size } else { e },
+        .None => size,
+    }
+    if end < r.start {
+        fail .InvalidRange { message: "range end is before start" }
+    }
+    (r.start, end)
+}
+
+/// Builds the provider-specific HTTPS object URL for `key`.
+pub fn EndpointConfig.object_url(cfg: EndpointConfig, key: str) -> str fails { StorageError } {
+    let valid = ObjectKey.parse(key)?
+    let enc = encode_key_path(valid.value)
+    match cfg.provider {
+        Provider.S3 => {
+            if cfg.custom_endpoint.len() > 0 {
+                let base = cfg.custom_endpoint.trim()
+                if cfg.path_style {
+                    return "$base/${cfg.bucket}/$enc"
+                }
+                return "$base/$enc"
+            }
+            if cfg.path_style {
+                return "https://s3.${cfg.aws_region}.amazonaws.com/${cfg.bucket}/$enc"
+            }
+            "https://${cfg.bucket}.s3.${cfg.aws_region}.amazonaws.com/$enc"
+        },
+        Provider.R2 => {
+            "https://${cfg.account_id}.r2.cloudflarestorage.com/${cfg.bucket}/$enc"
+        },
+        Provider.Minio => {
+            let base = cfg.custom_endpoint.trim()
+            "$base/${cfg.bucket}/$enc"
+        },
+        Provider.Gcs => {
+            "https://storage.googleapis.com/${cfg.bucket}/$enc"
+        },
+        Provider.Azure => {
+            "https://${cfg.account_id}.blob.core.windows.net/${cfg.bucket}/$enc"
+        },
+        Provider.Local => "file:///${valid.value}",
+        Provider.Memory => "mem://${cfg.bucket}/${valid.value}",
+    }
+}
+
+/// Unified object storage interface implemented by `MemStore` and backend adapters.
+pub trait ObjectStore {
+    fn put(mut s: Self, key: str, data: [u8], opts: PutOptions) -> ObjectMeta fails { StorageError }
+    fn get(s: Self, key: str) -> Vec<u8> fails { StorageError }
+    fn get_range(s: Self, key: str, range: ByteRange) -> Vec<u8> fails { StorageError }
+    fn head(s: Self, key: str) -> ObjectMeta fails { StorageError }
+    fn delete(mut s: Self, key: str) fails { StorageError }
+    fn copy_object(mut s: Self, from_key: str, to_key: str) -> ObjectMeta fails { StorageError }
+    fn list(s: Self, prefix: str, delimiter: str) -> ListResult
+}
+
+struct StoredObject {
+    meta: ObjectMeta
+    data: Vec<u8>
+}
+
+/// Deterministic in-memory `ObjectStore` (100% pure Blood, Wasm-ready, ETag + conditional writes).
+pub struct MemStore {
+    priv items: Map<str, StoredObject>
+    priv clock_ms: u64
+}
+
+pub fn MemStore.new() -> MemStore {
+    MemStore { items: Map.new(), clock_ms: 0 }
+}
+
+pub fn MemStore.set_clock_ms(mut s: MemStore, ms: u64) {
+    s.clock_ms = ms
+}
+
+pub fn MemStore.len(s: MemStore) -> u64 {
+    s.items.len()
+}
+
+pub fn MemStore.rename(mut s: MemStore, from_key: str, to_key: str) -> ObjectMeta fails { StorageError } {
+    let meta = s.copy_object(from_key, to_key)?
+    s.delete(from_key)?
+    meta
+}
+
+impl ObjectStore for MemStore {
+    fn put(mut s: MemStore, key: str, data: [u8], opts: PutOptions) -> ObjectMeta fails { StorageError } {
+        let valid = ObjectKey.parse(key)?
+        let k = valid.value
+
+        if opts.if_none_match_any {
+            if s.items.contains(k) {
+                fail .AlreadyExists { key: k }
+            }
+        }
+        if opts.if_match is .Some(expected_etag) {
+            match s.items.get_view(k) {
+                .Some(existing) => {
+                    if existing.meta.etag != expected_etag {
+                        fail .PreconditionFailed { key: k }
+                    }
+                },
+                .None => fail .PreconditionFailed { key: k },
+            }
+        }
+
+        let buf = data.to_vec()
+        let meta = ObjectMeta {
+            key: k.clone(),
+            size: buf.len(),
+            etag: compute_etag(buf),
+            content_type: opts.content_type.clone(),
+            last_modified_ms: s.clock_ms,
+        }
+        let meta_ret = ObjectMeta {
+            key: meta.key.clone(),
+            size: meta.size,
+            etag: meta.etag.clone(),
+            content_type: meta.content_type.clone(),
+            last_modified_ms: meta.last_modified_ms,
+        }
+        s.items.insert(k, StoredObject { meta: meta, data: buf })
+        meta_ret
+    }
+
+    fn get(s: MemStore, key: str) -> Vec<u8> fails { StorageError } {
+        let valid = ObjectKey.parse(key)?
+        match s.items.get_view(valid.value) {
+            .Some(obj) => obj.data.view_of().to_vec(),
+            .None => fail .NotFound { key: valid.value },
+        }
+    }
+
+    fn get_range(s: MemStore, key: str, range: ByteRange) -> Vec<u8> fails { StorageError } {
+        let valid = ObjectKey.parse(key)?
+        match s.items.get_view(valid.value) {
+            .Some(obj) => {
+                let (lo, hi) = range.resolve(obj.data.len())?
+                obj.data.slice(lo, hi)
+            },
+            .None => fail .NotFound { key: valid.value },
+        }
+    }
+
+    fn head(s: MemStore, key: str) -> ObjectMeta fails { StorageError } {
+        let valid = ObjectKey.parse(key)?
+        match s.items.get_view(valid.value) {
+            .Some(obj) => ObjectMeta {
+                key: obj.meta.key.clone(),
+                size: obj.meta.size,
+                etag: obj.meta.etag.clone(),
+                content_type: obj.meta.content_type.clone(),
+                last_modified_ms: obj.meta.last_modified_ms,
+            },
+            .None => fail .NotFound { key: valid.value },
+        }
+    }
+
+    fn delete(mut s: MemStore, key: str) fails { StorageError } {
+        let valid = ObjectKey.parse(key)?
+        match s.items.remove(valid.value) {
+            .Some(_) => {},
+            .None => fail .NotFound { key: valid.value },
+        }
+    }
+
+    fn copy_object(mut s: MemStore, from_key: str, to_key: str) -> ObjectMeta fails { StorageError } {
+        let src = ObjectKey.parse(from_key)?
+        let dst = ObjectKey.parse(to_key)?
+        let payload: Vec<u8> = match s.items.get_view(src.value) {
+            .Some(obj) => obj.data.view_of().to_vec(),
+            .None => fail .NotFound { key: src.value },
+        }
+        let ct: str = match s.items.get_view(src.value) {
+            .Some(obj) => obj.meta.content_type.clone(),
+            .None => "application/octet-stream",
+        }
+        s.put(dst.value, payload, PutOptions { content_type: ct, if_match: .None, if_none_match_any: false })?
+    }
+
+    fn list(s: MemStore, prefix: str, delimiter: str) -> ListResult {
+        let objects: Vec<ObjectMeta> = Vec.new()
+        let prefix_set: Set<str> = Set.new()
+        let common_prefixes: Vec<str> = Vec.new()
+
+        s.items.for_each { k, obj =>
+            if prefix.len() > 0 && !k.starts_with(prefix) {
+                return
+            }
+            if delimiter.len() > 0 {
+                let tail = k[prefix.len()..k.len()]
+                if tail.contains(delimiter) {
+                    let pos = tail.find(delimiter) catch { std.NotFound => tail.len() }
+                    let cp = "${prefix}${tail[0..(pos + delimiter.len())]}"
+                    if prefix_set.insert(cp.clone()) {
+                        common_prefixes.push(cp)
+                    }
+                    return
+                }
+            }
+            objects.push(ObjectMeta {
+                key: obj.meta.key.clone(),
+                size: obj.meta.size,
+                etag: obj.meta.etag.clone(),
+                content_type: obj.meta.content_type.clone(),
+                last_modified_ms: obj.meta.last_modified_ms,
+            })
+        }
+
+        // AWS S3 spec: both objects and common_prefixes must be returned in lexicographical order.
+        objects.sort_by { a, b =>
+            if a.key < b.key {
+                Ordering.Less
+            } else if a.key > b.key {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+        }
+        common_prefixes.sort()
+
+        ListResult {
+            objects: objects,
+            common_prefixes: common_prefixes,
+            is_truncated: false,
+        }
+    }
+}

@@ -1,0 +1,99 @@
+test "HTML auto-escaping prevents XSS and |safe bypasses" {
+    let ctx = Context.new()
+    ctx.set_str("xss", "<script>alert(\"x\")</script>")
+    ctx.set_str("trusted", "<b>Bold</b>")
+
+    let out = render_html("{{ xss }}|{{ trusted | safe }}", ctx)?
+    assert(out == "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;|<b>Bold</b>")
+
+    let txt = render_text("{{ xss }}", ctx)?
+    assert(txt == "<script>alert(\"x\")</script>")
+
+    let txt_esc = render_text("{{ xss | escape }}", ctx)?
+    assert(txt_esc == "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;")
+}
+
+test "dotted object paths and chained filters" {
+    let addr: Map<str, Value> = Map.new()
+    addr.insert("city", Value.Str { val: "  tashkent  " })
+    let user: Map<str, Value> = Map.new()
+    user.insert("name", Value.Str { val: "ali" })
+    user.insert("address", Value.Obj { fields: move addr })
+
+    let ctx = Context.new()
+    ctx.set_obj("user", move user)
+
+    let out = render_text("{{ user.name | capitalize }} from {{ user.address.city | trim | upper }} ({{ missing | default(\"N/A\") }})", ctx)?
+    assert(out == "Ali from TASHKENT (N/A)")
+
+    let rep = render_text("{{ \"foo-bar-foo\" | replace(\"foo\", \"baz\") | truncate(7) }}", ctx)?
+    assert(rep == "baz-bar")
+}
+
+test "if / elif / else and comparisons" {
+    let ctx = Context.new()
+    ctx.set_int("score", 85)
+    ctx.set_bool("active", false)
+
+    let src = "{% if score >= 90 %}A{% elif score >= 80 %}B{% else %}C{% endif %}-{% if not active %}OFF{% else %}ON{% endif %}"
+    assert(render_text(src, ctx)? == "B-OFF")
+}
+
+test "for loop with loop metadata and empty else branch" {
+    let items: Vec<Value> = Vec.new()
+    items.push(Value.Str { val: "x" })
+    items.push(Value.Str { val: "y" })
+    items.push(Value.Str { val: "z" })
+
+    let ctx = Context.new()
+    ctx.set_list("items", move items)
+    ctx.set_list("empty", Vec.new())
+
+    let out = render_text("{% for it in items %}{{ loop.index }}:{{ it }}{% if not loop.last %},{% endif %}{% else %}NONE{% endfor %}", ctx)?
+    assert(out == "1:x,2:y,3:z")
+
+    let empty_out = render_text("{% for it in empty %}{{ it }}{% else %}EMPTY{% endfor %}", ctx)?
+    assert(empty_out == "EMPTY")
+}
+
+test "comments and whitespace trimming" {
+    let ctx = Context.new()
+    ctx.set_str("name", "Blood")
+    let out = render_text("Hello  {# secret #}  {{- name -}}  !", ctx)?
+    assert(out == "Hello  Blood!")
+    let out2 = render_text("Hello  {#- secret -#}  {{- name -}}  !", ctx)?
+    assert(out2 == "HelloBlood!")
+}
+
+test "error handling for unclosed tag and unknown filter" {
+    let ctx = Context.new()
+    let e1 = try {
+        render_text("{{ unclosed", ctx)?
+    } catch {
+        TemplateError.UnclosedTag { .. } => "UNCLOSED",
+        TemplateError.UnexpectedTag { .. } => "UNEXPECTED",
+        TemplateError.SyntaxError { .. } => "SYNTAX",
+        TemplateError.UnknownFilter { .. } => "FILTER",
+        TemplateError.MaxDepthExceeded => "DEPTH",
+    }
+    assert(e1 == "UNCLOSED")
+
+    let e2 = try {
+        render_text("{{ \"hi\" | no_such_filter }}", ctx)?
+    } catch {
+        TemplateError.UnknownFilter { .. } => "FILTER",
+        TemplateError.UnclosedTag { .. } => "UNCLOSED",
+        TemplateError.UnexpectedTag { .. } => "UNEXPECTED",
+        TemplateError.SyntaxError { .. } => "SYNTAX",
+        TemplateError.MaxDepthExceeded => "DEPTH",
+    }
+    assert(e2 == "FILTER")
+}
+
+test "quote-aware pipe, comma, and comparison operators" {
+    let ctx = Context.new()
+    ctx.set_str("op", "a==b")
+    assert(render_text("{{ \"a|b\" | upper }}", ctx)? == "A|B")
+    assert(render_text("{{ \"x,y\" | replace(\",\", \";\") }}", ctx)? == "x;y")
+    assert(render_text("{% if op == \"a==b\" %}YES{% else %}NO{% endif %}", ctx)? == "YES")
+}

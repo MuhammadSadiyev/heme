@@ -1,0 +1,71 @@
+// NanoID URL-safe compact string ID generator with rejection sampling (zero modulo bias).
+
+const NANOID_URL_SAFE: [u8; 64] = [
+    '_', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+    'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l',
+    'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x',
+    'y', 'z', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J',
+    'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V',
+    'W', 'X', 'Y', 'Z',
+]
+
+/// Returns the default 64-character URL-safe NanoID alphabet.
+pub fn nanoid_default_alphabet() -> [u8; 64] {
+    NANOID_URL_SAFE
+}
+
+/// Generates a NanoID of length `len` using the default 64-character URL-safe alphabet
+/// from caller-supplied random bytes (deterministic, zero modulo bias).
+pub fn nanoid_from_bytes(rand: [u8], len: u64) -> str fails { IdError } {
+    if rand.len() < len {
+        fail .InvalidLength
+    }
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i in 0..len {
+        out.push_byte(NANOID_URL_SAFE[(rand[i] & 63).to_u64()])
+    }
+    ascii_bytes_to_str(out)
+}
+
+/// Generates a NanoID using a custom ASCII alphabet (2..=255 bytes) with bitmask rejection sampling
+/// to avoid modulo bias. Returns `.InvalidAlphabet` if `alphabet.len()` is `< 2` or `> 255`, or if
+/// any byte in `alphabet` is non-ASCII (`>= 128`).
+pub fn nanoid_custom(alphabet: [u8], len: u64, rand: [u8]) -> str fails { IdError } {
+    let alen = alphabet.len()
+    if alen < 2 || alen > 255 {
+        fail .InvalidAlphabet
+    }
+    for i in 0..alen {
+        if alphabet[i] >= 128 {
+            fail .InvalidAlphabet
+        }
+    }
+    let mask: u8 = 1
+    while mask.to_u64() < alen {
+        mask = (mask << 1) | 1
+    }
+    let out = std.bytes.Bytes.with_capacity(len)
+    let pos: u64 = 0
+    while out.len() < len {
+        if pos >= rand.len() {
+            fail .InvalidLength
+        }
+        let idx = (rand[pos] & mask).to_u64()
+        pos += 1
+        if idx < alen {
+            out.push_byte(alphabet[idx])
+        }
+    }
+    ascii_bytes_to_str(out)
+}
+
+/// Generates a URL-safe NanoID of length `len` using `std.sys.Random`.
+pub fn nanoid(len: u64) -> str needs { std.sys.Random } fails { std.os.Errno, IdError } {
+    let raw = std.sys.Random.bytes(len)?
+    nanoid_from_bytes(raw, len)?
+}
+
+/// Generates a standard 21-character URL-safe NanoID using `std.sys.Random`.
+pub fn nanoid21() -> str needs { std.sys.Random } fails { std.os.Errno, IdError } {
+    nanoid(21)?
+}

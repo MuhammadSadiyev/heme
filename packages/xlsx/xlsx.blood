@@ -1,0 +1,564 @@
+// Pure Blood Excel OOXML (.xlsx / SpreadsheetML) core engine.
+// Covers A1 addressing, Excel serial dates (1900 system), typed Workbook/Sheet/CellValue,
+// and SpreadsheetML XML generation & parsing (content types, rels, workbook, sharedStrings, sheets).
+// Zero external deps, `caps: []`, Wasm-ready. Pair with Blood's official `zip` package for `.xlsx` I/O.
+
+/// Errors returned by `heme/xlsx` parsing and validation.
+@derive(Copy, Eq, Show)
+pub enum XlsxError {
+    InvalidCellRef
+    InvalidColumn
+    InvalidDate
+    MalformedXml { at: u64 }
+}
+
+/// A 0-indexed `(row, col)` cell coordinate.
+@derive(Copy, Eq, Ord, Show)
+pub struct CellRef {
+    pub row: u64
+    pub col: u64
+}
+
+/// Typed Excel cell value.
+pub enum CellValue {
+    Empty
+    Text { val: str }
+    Int { val: i64 }
+    Float { val: f64 }
+    Bool { val: bool }
+    Formula { expr: str, cached: str }
+}
+
+pub fn CellValue.deep_clone(v: CellValue) -> CellValue {
+    match v {
+        CellValue.Empty => CellValue.Empty,
+        CellValue.Text { val } => CellValue.Text { val: val.clone() },
+        CellValue.Int { val } => CellValue.Int { val: val },
+        CellValue.Float { val } => CellValue.Float { val: val },
+        CellValue.Bool { val } => CellValue.Bool { val: val },
+        CellValue.Formula { expr, cached } => CellValue.Formula {
+            expr: expr.clone(),
+            cached: cached.clone(),
+        },
+    }
+}
+
+/// A single worksheet containing a sparse map of cells.
+pub struct Sheet {
+    pub name: str
+    priv cells: Map<u64, CellValue>
+    priv max_row: u64
+    priv max_col: u64
+    priv has_cells: bool
+}
+
+/// An Excel workbook containing one or more worksheets.
+pub struct Workbook {
+    priv sheets: Vec<Sheet>
+}
+
+// Packs `(row, col)` into a single `u64` key (row up to 2^32, col up to 2^32).
+@inline(always)
+priv fn cell_key(row: u64, col: u64) -> u64 {
+    (row << 32) | (col & 0xffffffff)
+}
+
+/// Converts a 0-indexed column index to Excel column letters (`0` -> `"A"`, `26` -> `"AA"`).
+pub fn col_to_letters(col: u64) -> str {
+    let buf: [u8; 8] = [0; 8]
+    let len: u64 = 0
+    let n = col + 1
+    while n > 0 {
+        let rem = (n - 1) % 26
+        let base_a: u64 = 65
+        buf[len] = (base_a + rem).to_u8()
+        len += 1
+        n = (n - 1) / 26
+    }
+    let out = std.bytes.Bytes.with_capacity(len)
+    let i = len
+    while i > 0 {
+        i -= 1
+        out.push_byte(buf[i])
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+/// Parses Excel column letters (`"A"` -> `0`, `"AA"` -> `26`, case-insensitive).
+pub fn letters_to_col(s: str) -> u64 fails { XlsxError } {
+    let raw: [u8] = s
+    if raw.len() == 0 {
+        fail .InvalidColumn
+    }
+    let col: u64 = 0
+    for b in raw {
+        let v: u64 = if b >= 'A' && b <= 'Z' {
+            (b - 'A' + 1).to_u64()
+        } else if b >= 'a' && b <= 'z' {
+            (b - 'a' + 1).to_u64()
+        } else {
+            fail .InvalidColumn
+        }
+        col = col * 26 + v
+    }
+    col - 1
+}
+
+/// Formats a `CellRef` as an Excel A1 reference (e.g. `(0, 0)` -> `"A1"`).
+pub fn CellRef.to_a1(r: CellRef) -> str {
+    let s = col_to_letters(r.col)
+    std.text.push_u64(mut s, r.row + 1)
+    s
+}
+
+/// Parses an Excel A1 reference (e.g. `"B12"` -> `CellRef { row: 11, col: 1 }`).
+pub fn CellRef.parse(s: str) -> CellRef fails { XlsxError } {
+    let raw: [u8] = s
+    let split: u64 = 0
+    while split < raw.len() {
+        let b = raw[split]
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') {
+            split += 1
+        } else {
+            break
+        }
+    }
+    if split == 0 || split == raw.len() {
+        fail .InvalidCellRef
+    }
+    let col = letters_to_col(s[0..split])?
+    let row_1 = std.num.parse_u64(s[split..raw.len()]) catch {
+        std.Malformed { .. } => fail .InvalidCellRef,
+        std.Overflow => fail .InvalidCellRef,
+    }
+    if row_1 == 0 {
+        fail .InvalidCellRef
+    }
+    CellRef { row: row_1 - 1, col: col }
+}
+
+priv fn xlsx_is_leap(y: u32) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+priv fn xlsx_days_in_month(y: u32, m: u32) -> u32 {
+    match m {
+        2 => if xlsx_is_leap(y) { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Converts `(year, month, day)` to an Excel 1900-system serial date number
+/// (accounts for the historical Lotus 1-2-3 fake `1900-02-29` bug at serial `60`).
+pub fn date_to_serial(year: u32, month: u32, day: u32) -> u64 fails { XlsxError } {
+    if year < 1900 || month == 0 || month > 12 || day == 0 || day > xlsx_days_in_month(year, month) {
+        fail .InvalidDate
+    }
+    let days: u64 = 0
+    for y in 1900..year {
+        days += if xlsx_is_leap(y) { 366 } else { 365 }
+    }
+    for m in 1..month {
+        days += xlsx_days_in_month(year, m).to_u64()
+    }
+    days += day.to_u64()
+    // Excel treats 1900 as a leap year: dates >= 1900-03-01 shift by +1.
+    if year > 1900 || (year == 1900 && month >= 3) {
+        days += 1
+    }
+    days
+}
+
+/// Converts an Excel 1900-system serial date number to `(year, month, day)`.
+pub fn serial_to_date(serial: u64) -> (u32, u32, u32) fails { XlsxError } {
+    if serial == 0 {
+        fail .InvalidDate
+    }
+    if serial == 60 {
+        return (1900, 2, 29)
+    }
+    let rem = if serial > 60 { serial - 1 } else { serial }
+    let year: u32 = 1900
+    while true {
+        let yd: u64 = if xlsx_is_leap(year) { 366 } else { 365 }
+        if rem > yd {
+            rem -= yd
+            year += 1
+        } else {
+            break
+        }
+    }
+    let month: u32 = 1
+    while month <= 12 {
+        let md = xlsx_days_in_month(year, month).to_u64()
+        if rem > md {
+            rem -= md
+            month += 1
+        } else {
+            break
+        }
+    }
+    (year, month, rem.to_u32())
+}
+
+pub fn push_xml_escaped(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    for b in raw {
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == '"' {
+            out.push_str("&quot;")
+        } else if b == '\'' {
+            out.push_str("&apos;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+pub fn xml_unescape(s: str) -> str {
+    let t = s.replace("&lt;", "<")
+    t = t.replace("&gt;", ">")
+    t = t.replace("&quot;", "\"")
+    t = t.replace("&apos;", "'")
+    t.replace("&amp;", "&")
+}
+
+pub fn Sheet.new(name: str) -> Sheet {
+    Sheet {
+        name: name.clone(),
+        cells: Map.new(),
+        max_row: 0,
+        max_col: 0,
+        has_cells: false,
+    }
+}
+
+pub fn Sheet.set_cell(mut sh: Sheet, row: u64, col: u64, move val: CellValue) {
+    sh.cells.insert(cell_key(row, col), move val)
+    if !sh.has_cells {
+        sh.max_row = row
+        sh.max_col = col
+        sh.has_cells = true
+    } else {
+        if row > sh.max_row { sh.max_row = row }
+        if col > sh.max_col { sh.max_col = col }
+    }
+}
+
+pub fn Sheet.set_a1(mut sh: Sheet, a1: str, move val: CellValue) fails { XlsxError } {
+    let r = CellRef.parse(a1)?
+    sh.set_cell(r.row, r.col, move val)
+}
+
+pub fn Sheet.get_cell(sh: Sheet, row: u64, col: u64) -> CellValue {
+    match sh.cells.get_view(cell_key(row, col)) {
+        .Some(v) => v.deep_clone(),
+        .None => CellValue.Empty,
+    }
+}
+
+pub fn Sheet.get_a1(sh: Sheet, a1: str) -> CellValue fails { XlsxError } {
+    let r = CellRef.parse(a1)?
+    sh.get_cell(r.row, r.col)
+}
+
+pub fn Sheet.dimensions(sh: Sheet) -> (u64, u64) {
+    if !sh.has_cells {
+        return (0, 0)
+    }
+    (sh.max_row + 1, sh.max_col + 1)
+}
+
+pub fn Workbook.new() -> Workbook {
+    Workbook { sheets: Vec.new() }
+}
+
+pub fn Workbook.add_sheet(mut wb: Workbook, move sh: Sheet) {
+    wb.sheets.push(move sh)
+}
+
+pub fn Workbook.sheet_count(wb: Workbook) -> u64 {
+    wb.sheets.len()
+}
+
+pub fn Workbook.sheet_name(wb: Workbook, idx: u64) -> Option<str> {
+    match wb.sheets.get_view(idx) {
+        .Some(sh) => .Some(sh.name.clone()),
+        .None => .None,
+    }
+}
+
+/// Generates `[Content_Types].xml` for the workbook.
+pub fn build_content_types_xml(wb: Workbook) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
+    out.push_str("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">")
+    out.push_str("<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>")
+    out.push_str("<Default Extension=\"xml\" ContentType=\"application/xml\"/>")
+    out.push_str("<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>")
+    for i in 0..wb.sheets.len() {
+        let idx = i + 1
+        out.push_str("<Override PartName=\"/xl/worksheets/sheet")
+        out.push_u64(idx)
+        out.push_str(".xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>")
+    }
+    out.push_str("</Types>")
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+/// Generates `_rels/.rels` pointing to `xl/workbook.xml`.
+pub fn build_rels_xml() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
+    out.push_str("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">")
+    out.push_str("<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>")
+    out.push_str("</Relationships>")
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+/// Generates `xl/_rels/workbook.xml.rels` linking every worksheet in `wb`.
+pub fn build_workbook_rels_xml(wb: Workbook) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
+    out.push_str("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">")
+    for i in 0..wb.sheets.len() {
+        let idx = i + 1
+        out.push_str("<Relationship Id=\"rId")
+        out.push_u64(idx)
+        out.push_str("\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet")
+        out.push_u64(idx)
+        out.push_str(".xml\"/>")
+    }
+    out.push_str("</Relationships>")
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+/// Generates `xl/workbook.xml` listing all worksheets.
+pub fn build_workbook_xml(wb: Workbook) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
+    out.push_str("<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>")
+    for i in 0..wb.sheets.len() {
+        if wb.sheets.get_view(i) is .Some(sh) {
+            let idx = i + 1
+            out.push_str("<sheet name=\"")
+            push_xml_escaped(mut out, sh.name)
+            out.push_str("\" sheetId=\"")
+            out.push_u64(idx)
+            out.push_str("\" r:id=\"rId")
+            out.push_u64(idx)
+            out.push_str("\"/>")
+        }
+    }
+    out.push_str("</sheets></workbook>")
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+/// Generates `xl/worksheets/sheetN.xml` for a worksheet using inline strings (no sharedStrings required).
+pub fn build_sheet_xml(sh: Sheet) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>")
+    out.push_str("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>")
+
+    if sh.has_cells {
+        for r in 0..=sh.max_row {
+            let row_open = false
+            for c in 0..=sh.max_col {
+                if sh.cells.get_view(cell_key(r, c)) is .Some(val) {
+                    if val is CellValue.Empty {
+                        continue
+                    }
+                    if !row_open {
+                        out.push_str("<row r=\"")
+                        out.push_u64(r + 1)
+                        out.push_str("\">")
+                        row_open = true
+                    }
+                    let cref = CellRef { row: r, col: c }.to_a1()
+                    out.push_str("<c r=\"")
+                    out.push_str(cref)
+                    match val {
+                        CellValue.Empty => out.push_str("\"/>"),
+                        CellValue.Text { val: s } => {
+                            out.push_str("\" t=\"inlineStr\"><is><t>")
+                            push_xml_escaped(mut out, s)
+                            out.push_str("</t></is></c>")
+                        },
+                        CellValue.Int { val: n } => {
+                            out.push_str("\"><v>")
+                            out.push_i64(n)
+                            out.push_str("</v></c>")
+                        },
+                        CellValue.Float { val: f } => {
+                            out.push_str("\"><v>")
+                            out.push_str(std.text.show(f))
+                            out.push_str("</v></c>")
+                        },
+                        CellValue.Bool { val: b } => {
+                            out.push_str("\" t=\"b\"><v>")
+                            out.push_byte(if b { '1' } else { '0' })
+                            out.push_str("</v></c>")
+                        },
+                        CellValue.Formula { expr, cached } => {
+                            out.push_str("\"><f>")
+                            push_xml_escaped(mut out, expr)
+                            out.push_str("</f>")
+                            if cached.len() > 0 {
+                                out.push_str("<v>")
+                                push_xml_escaped(mut out, cached)
+                                out.push_str("</v>")
+                            }
+                            out.push_str("</c>")
+                        },
+                    }
+                }
+            }
+            if row_open {
+                out.push_str("</row>")
+            }
+        }
+    }
+
+    out.push_str("</sheetData></worksheet>")
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+priv fn extract_attr(tag: str, attr_name: str) -> Option<str> {
+    let needle = "$attr_name=\""
+    let start = tag.find(needle) catch { std.NotFound => return .None }
+    let val_start = start + needle.len()
+    let end = tag.find_from("\"", val_start) catch { std.NotFound => return .None }
+    .Some(tag[val_start..end].clone())
+}
+
+priv fn extract_element_text(chunk: str, open_tag: str, close_tag: str) -> Option<str> {
+    let start = chunk.find(open_tag) catch { std.NotFound => return .None }
+    let val_start = start + open_tag.len()
+    let end = chunk.find_from(close_tag, val_start) catch { std.NotFound => return .None }
+    .Some(xml_unescape(chunk[val_start..end].clone()))
+}
+
+/// Parses `xl/sharedStrings.xml` into a list of unescaped string values.
+pub fn parse_shared_strings_xml(xml: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let pos: u64 = 0
+    let len = xml.len()
+    while pos < len {
+        let start = xml.find_from("<t", pos) catch { std.NotFound => break }
+        let gt = xml.find_from(">", start) catch { std.NotFound => break }
+        let end = xml.find_from("</t>", gt + 1) catch { std.NotFound => break }
+        out.push(xml_unescape(xml[(gt + 1)..end].clone()))
+        pos = end + 4
+    }
+    out
+}
+
+/// Parses a worksheet XML string (`xl/worksheets/sheetN.xml`) into a typed `Sheet`.
+/// Supports inline strings (`t="inlineStr"`), shared strings (`t="s"`), booleans (`t="b"`),
+/// integers/floats, and formulas (`<f>...</f>`).
+pub fn parse_sheet_xml(name: str, xml: str, shared_strings: [str]) -> Sheet fails { XlsxError } {
+    let sh = Sheet.new(name)
+    let pos: u64 = 0
+    let len = xml.len()
+
+    while pos < len {
+        let c_start = xml.find_from("<c ", pos) catch { std.NotFound => break }
+        let c_tag_end = xml.find_from(">", c_start) catch {
+            std.NotFound => fail .MalformedXml { at: c_start },
+        }
+        // Handle self-closing empty cell `<c r="A1"/>`.
+        let self_closing = c_tag_end > c_start && xml.byte(c_tag_end - 1) == '/'
+        let open_tag = xml[c_start..(c_tag_end + 1)]
+
+        let a1 = match extract_attr(open_tag, "r") {
+            .Some(v) => v,
+            .None => fail .MalformedXml { at: c_start },
+        }
+        let cref = CellRef.parse(a1)?
+        let t_attr = extract_attr(open_tag, "t") ?? ""
+
+        if self_closing {
+            pos = c_tag_end + 1
+            continue
+        }
+
+        let c_close = xml.find_from("</c>", c_tag_end + 1) catch {
+            std.NotFound => fail .MalformedXml { at: c_tag_end },
+        }
+        let body = xml[(c_tag_end + 1)..c_close]
+
+        if extract_element_text(body, "<f>", "</f>") is .Some(expr) {
+            let cached = extract_element_text(body, "<v>", "</v>") ?? ""
+            sh.set_cell(cref.row, cref.col, CellValue.Formula { expr: expr, cached: cached })
+        } else if t_attr == "inlineStr" {
+            let text = extract_element_text(body, "<t>", "</t>") ?? ""
+            sh.set_cell(cref.row, cref.col, CellValue.Text { val: text })
+        } else if t_attr == "s" {
+            if extract_element_text(body, "<v>", "</v>") is .Some(idx_s) {
+                let idx = std.num.parse_u64(idx_s) catch {
+                    std.Malformed { .. } => fail .MalformedXml { at: c_start },
+                    std.Overflow => fail .MalformedXml { at: c_start },
+                }
+                if idx < shared_strings.len() {
+                    sh.set_cell(cref.row, cref.col, CellValue.Text { val: shared_strings[idx].clone() })
+                }
+            }
+        } else if t_attr == "b" {
+            let v = extract_element_text(body, "<v>", "</v>") ?? "0"
+            sh.set_cell(cref.row, cref.col, CellValue.Bool { val: v == "1" })
+        } else if extract_element_text(body, "<v>", "</v>") is .Some(num_s) {
+            let int_try = std.num.parse_i64(num_s) catch {
+                std.Malformed { .. } => {
+                    let f = std.num.parse_f64(num_s) catch {
+                        std.Malformed { .. } => fail .MalformedXml { at: c_start },
+                    }
+                    sh.set_cell(cref.row, cref.col, CellValue.Float { val: f })
+                    pos = c_close + 4
+                    continue
+                },
+                std.Overflow => fail .MalformedXml { at: c_start },
+            }
+            sh.set_cell(cref.row, cref.col, CellValue.Int { val: int_try })
+        }
+
+        pos = c_close + 4
+    }
+
+    sh
+}

@@ -1,0 +1,294 @@
+// RFC 9562 UUID implementation (v4, v5, v7, NIL, MAX, namespaces).
+// 100% pure Blood; `Uuid.new_v5` reuses `std.crypto.Sha1`.
+
+/// A 128-bit universally unique identifier (RFC 9562).
+@derive(Copy, Eq, Ord)
+pub struct Uuid {
+    priv bytes: [u8; 16]
+}
+
+/// The nil UUID (`00000000-0000-0000-0000-000000000000`).
+pub const UUID_NIL: Uuid = Uuid { bytes: [0; 16] }
+
+/// The max UUID (`ffffffff-ffff-ffff-ffff-ffffffffffff`).
+pub const UUID_MAX: Uuid = Uuid { bytes: [0xff; 16] }
+
+/// RFC 9562 Appendix B DNS namespace (`6ba7b810-9dad-11d1-80b4-00c04fd430c8`).
+pub const UUID_NAMESPACE_DNS: Uuid = Uuid {
+    bytes: [
+        0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1,
+        0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8,
+    ]
+}
+
+/// RFC 9562 Appendix B URL namespace (`6ba7b811-9dad-11d1-80b4-00c04fd430c8`).
+pub const UUID_NAMESPACE_URL: Uuid = Uuid {
+    bytes: [
+        0x6b, 0xa7, 0xb8, 0x11, 0x9d, 0xad, 0x11, 0xd1,
+        0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8,
+    ]
+}
+
+/// RFC 9562 Appendix B OID namespace (`6ba7b812-9dad-11d1-80b4-00c04fd430c8`).
+pub const UUID_NAMESPACE_OID: Uuid = Uuid {
+    bytes: [
+        0x6b, 0xa7, 0xb8, 0x12, 0x9d, 0xad, 0x11, 0xd1,
+        0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8,
+    ]
+}
+
+/// RFC 9562 Appendix B X.500 DN namespace (`6ba7b814-9dad-11d1-80b4-00c04fd430c8`).
+pub const UUID_NAMESPACE_X500: Uuid = Uuid {
+    bytes: [
+        0x6b, 0xa7, 0xb8, 0x14, 0x9d, 0xad, 0x11, 0xd1,
+        0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8,
+    ]
+}
+
+pub fn Uuid.from_bytes(b: [u8; 16]) -> Uuid {
+    Uuid { bytes: b }
+}
+
+pub fn Uuid.as_bytes(u: Uuid) -> [u8; 16] {
+    u.bytes
+}
+
+pub fn Uuid.from_slice(s: [u8]) -> Uuid fails { IdError } {
+    if s.len() != 16 {
+        fail .InvalidLength
+    }
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        out[i] = s[i]
+    }
+    Uuid { bytes: out }
+}
+
+pub fn Uuid.from_u128_parts(hi: u64, lo: u64) -> Uuid {
+    let b: [u8; 16] = [
+        ((hi >> 56) & 0xff).to_u8(),
+        ((hi >> 48) & 0xff).to_u8(),
+        ((hi >> 40) & 0xff).to_u8(),
+        ((hi >> 32) & 0xff).to_u8(),
+        ((hi >> 24) & 0xff).to_u8(),
+        ((hi >> 16) & 0xff).to_u8(),
+        ((hi >> 8) & 0xff).to_u8(),
+        (hi & 0xff).to_u8(),
+        ((lo >> 56) & 0xff).to_u8(),
+        ((lo >> 48) & 0xff).to_u8(),
+        ((lo >> 40) & 0xff).to_u8(),
+        ((lo >> 32) & 0xff).to_u8(),
+        ((lo >> 24) & 0xff).to_u8(),
+        ((lo >> 16) & 0xff).to_u8(),
+        ((lo >> 8) & 0xff).to_u8(),
+        (lo & 0xff).to_u8(),
+    ]
+    Uuid { bytes: b }
+}
+
+pub fn Uuid.to_u128_parts(u: Uuid) -> (u64, u64) {
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 0..8 {
+        hi = (hi << 8) | u.bytes[i].to_u64()
+        lo = (lo << 8) | u.bytes[i + 8].to_u64()
+    }
+    (hi, lo)
+}
+
+/// Creates a random UUIDv4 from 16 caller-supplied random bytes (deterministic).
+pub fn Uuid.new_v4_from_bytes(rand: [u8; 16]) -> Uuid {
+    let b = rand
+    b[6] = (b[6] & 0x0f) | 0x40
+    b[8] = (b[8] & 0x3f) | 0x80
+    Uuid { bytes: b }
+}
+
+/// Generates a random UUIDv4 using `std.sys.Random`.
+pub fn Uuid.new_v4() -> Uuid needs { std.sys.Random } fails { std.os.Errno } {
+    Uuid.new_v4_from_bytes(fill_random_16()?)
+}
+
+/// Creates a deterministic RFC 9562 UUIDv5 (SHA-1) from namespace `ns` and `name`.
+pub fn Uuid.new_v5(ns: Uuid, name: [u8]) -> Uuid {
+    let h = std.crypto.Sha1.new()
+    h.update(ns.bytes)
+    h.update(name)
+    let digest = h.finish()
+    let b: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        b[i] = digest[i]
+    }
+    b[6] = (b[6] & 0x0f) | 0x50
+    b[8] = (b[8] & 0x3f) | 0x80
+    Uuid { bytes: b }
+}
+
+/// Creates a time-ordered RFC 9562 UUIDv7 from a 48-bit Unix ms timestamp and 10 random bytes.
+pub fn Uuid.new_v7_at(unix_ms: u64, rand: [u8; 10]) -> Uuid {
+    let b: [u8; 16] = [0; 16]
+    b[0] = ((unix_ms >> 40) & 0xff).to_u8()
+    b[1] = ((unix_ms >> 32) & 0xff).to_u8()
+    b[2] = ((unix_ms >> 24) & 0xff).to_u8()
+    b[3] = ((unix_ms >> 16) & 0xff).to_u8()
+    b[4] = ((unix_ms >> 8) & 0xff).to_u8()
+    b[5] = (unix_ms & 0xff).to_u8()
+    b[6] = (rand[0] & 0x0f) | 0x70
+    b[7] = rand[1]
+    b[8] = (rand[2] & 0x3f) | 0x80
+    for i in 0..7 {
+        b[9 + i] = rand[3 + i]
+    }
+    Uuid { bytes: b }
+}
+
+/// Generates a time-ordered RFC 9562 UUIDv7 using `std.sys.Clock` and `std.sys.Random`.
+pub fn Uuid.new_v7() -> Uuid needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    Uuid.new_v7_at(now_unix_ms(), fill_random_10()?)
+}
+
+/// Returns the 4-bit version nibble (e.g. `4`, `5`, `7`).
+pub fn Uuid.version(u: Uuid) -> u8 {
+    (u.bytes[6] >> 4) & 0x0f
+}
+
+/// Returns the RFC 9562 variant bits (`2` for standard RFC 4122/9562).
+pub fn Uuid.variant(u: Uuid) -> u8 {
+    let b = u.bytes[8]
+    if (b & 0x80) == 0 {
+        return 0
+    }
+    if (b & 0xc0) == 0x80 {
+        return 2
+    }
+    if (b & 0xe0) == 0xc0 {
+        return 6
+    }
+    7
+}
+
+pub fn Uuid.is_nil(u: Uuid) -> bool {
+    u == UUID_NIL
+}
+
+pub fn Uuid.is_max(u: Uuid) -> bool {
+    u == UUID_MAX
+}
+
+/// Extracts the 48-bit Unix millisecond timestamp from a UUIDv7, or `.None` for other versions.
+pub fn Uuid.timestamp_ms(u: Uuid) -> Option<u64> {
+    if u.version() != 7 {
+        return .None
+    }
+    let ms: u64 = (u.bytes[0].to_u64() << 40)
+        | (u.bytes[1].to_u64() << 32)
+        | (u.bytes[2].to_u64() << 24)
+        | (u.bytes[3].to_u64() << 16)
+        | (u.bytes[4].to_u64() << 8)
+        | u.bytes[5].to_u64()
+    .Some(ms)
+}
+
+/// Formats as lowercase hyphenated `8-4-4-4-12` (`36` chars).
+pub fn Uuid.to_hyphenated(u: Uuid) -> str {
+    let out = std.bytes.Bytes.with_capacity(36)
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            out.push_byte('-')
+        }
+        push_hex_byte(mut out, u.bytes[i])
+    }
+    ascii_bytes_to_str(out)
+}
+
+/// Formats as 32 lowercase hex characters without hyphens.
+pub fn Uuid.to_simple(u: Uuid) -> str {
+    let out = std.bytes.Bytes.with_capacity(32)
+    for i in 0..16 {
+        push_hex_byte(mut out, u.bytes[i])
+    }
+    ascii_bytes_to_str(out)
+}
+
+/// Formats as `urn:uuid:8-4-4-4-12` (`45` chars).
+pub fn Uuid.to_urn(u: Uuid) -> str {
+    let out = std.bytes.Bytes.with_capacity(45)
+    out.push_str("urn:uuid:")
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            out.push_byte('-')
+        }
+        push_hex_byte(mut out, u.bytes[i])
+    }
+    ascii_bytes_to_str(out)
+}
+
+fn parse_uuid_simple(raw: [u8], base_off: u64) -> Uuid fails { IdError } {
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        let off = base_off + i * 2
+        let hi = hex_nibble(raw[off])
+        if hi < 0 {
+            fail .InvalidChar { at: off }
+        }
+        let lo = hex_nibble(raw[off + 1])
+        if lo < 0 {
+            fail .InvalidChar { at: off + 1 }
+        }
+        out[i] = ((hi << 4) | lo).to_u8()
+    }
+    Uuid { bytes: out }
+}
+
+fn parse_uuid_hyphenated(raw: [u8], base_off: u64) -> Uuid fails { IdError } {
+    if raw[base_off + 8] != '-' || raw[base_off + 13] != '-' || raw[base_off + 18] != '-' || raw[base_off + 23] != '-' {
+        fail .InvalidFormat
+    }
+    let out: [u8; 16] = [0; 16]
+    let pos = base_off
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            pos += 1
+        }
+        let hi = hex_nibble(raw[pos])
+        if hi < 0 {
+            fail .InvalidChar { at: pos }
+        }
+        let lo = hex_nibble(raw[pos + 1])
+        if lo < 0 {
+            fail .InvalidChar { at: pos + 1 }
+        }
+        out[i] = ((hi << 4) | lo).to_u8()
+        pos += 2
+    }
+    Uuid { bytes: out }
+}
+
+/// Parses a UUID in any standard form:
+/// - Simple 32-hex (`550e8400e29b41d4a716446655440000`)
+/// - Hyphenated 36-char (`550e8400-e29b-41d4-a716-446655440000`)
+/// - Braced 38-char (`{550e8400-e29b-41d4-a716-446655440000}`)
+/// - URN 45-char (`urn:uuid:550e8400-e29b-41d4-a716-446655440000`)
+pub fn Uuid.parse(s: str) -> Uuid fails { IdError } {
+    let raw: [u8] = s
+    let len = raw.len()
+    if len == 32 {
+        return parse_uuid_simple(raw, 0)?
+    }
+    if len == 36 {
+        return parse_uuid_hyphenated(raw, 0)?
+    }
+    if len == 38 {
+        if raw[0] != '{' || raw[37] != '}' {
+            fail .InvalidFormat
+        }
+        return parse_uuid_hyphenated(raw, 1)?
+    }
+    if len == 45 {
+        if !s.starts_with("urn:uuid:") && !s.starts_with("URN:UUID:") {
+            fail .InvalidFormat
+        }
+        return parse_uuid_hyphenated(raw, 9)?
+    }
+    fail .InvalidLength
+}

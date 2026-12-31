@@ -1,0 +1,312 @@
+// Structured validation Report, Issue accumulation, nested field paths, and check helpers.
+// Inspired by `zod` / `validator` / `pydantic`. 100% pure Blood (`caps: []`).
+
+/// A single validation failure attached to a field path (e.g. `"user.address.email"`).
+@derive(Eq, Show)
+pub struct Issue {
+    pub path: str
+    pub code: str
+    pub message: str
+}
+
+/// Accumulates all validation issues instead of stopping on the first failure.
+pub struct Report {
+    priv items: Vec<Issue>
+}
+
+/// Error raised by `Report.finish()` when at least one issue was recorded.
+pub struct ValidationFailed {
+    pub report: Report
+}
+
+/// Trait implemented by structs that can validate themselves into a `Report`.
+pub trait Validate {
+    fn validate(v: Self, mut report: Report)
+}
+
+pub fn Report.new() -> Report {
+    Report { items: Vec.new() }
+}
+
+pub fn Report.is_ok(r: Report) -> bool {
+    r.items.len() == 0
+}
+
+pub fn Report.is_err(r: Report) -> bool {
+    r.items.len() > 0
+}
+
+pub fn Report.len(r: Report) -> u64 {
+    r.items.len()
+}
+
+pub fn Report.issues(r: Report) -> [Issue] {
+    r.items.view_of()
+}
+
+pub fn Report.push(mut r: Report, path: str, code: str, message: str) {
+    r.items.push(Issue {
+        path: path.clone(),
+        code: code.clone(),
+        message: message.clone(),
+    })
+}
+
+/// Merges a child `Report` under `prefix` (e.g. `"address"` + `"city"` → `"address.city"`).
+pub fn Report.push_nested(mut r: Report, prefix: str, child: Report) {
+    for it in child.items {
+        let full_path = if it.path.len() == 0 {
+            prefix.clone()
+        } else {
+            "$prefix.${it.path}"
+        }
+        r.items.push(Issue {
+            path: full_path,
+            code: it.code.clone(),
+            message: it.message.clone(),
+        })
+    }
+}
+
+/// Fails with `ValidationFailed` if any issues were recorded.
+pub fn Report.finish(move r: Report) fails { ValidationFailed } {
+    if r.items.len() > 0 {
+        fail ValidationFailed { report: move r }
+    }
+}
+
+/// Formats all collected issues into a readable multi-line summary.
+pub fn Report.to_summary(r: Report) -> str {
+    let out = ""
+    for i in 0..r.items.len() {
+        let it = r.items.get_view(i)
+        if it is .Some(issue) {
+            if out.len() > 0 {
+                out.push("\n")
+            }
+            out.push("${issue.path} [${issue.code}]: ${issue.message}")
+        }
+    }
+    out
+}
+
+fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    let hex: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    let raw: [u8] = s
+    out.push_byte('"')
+    for b in raw {
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20 {
+            out.push_str("\\u00")
+            out.push_byte(hex[(b >> 4).to_u64()])
+            out.push_byte(hex[(b & 0x0f).to_u64()])
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Serializes all collected issues as a JSON array:
+/// `[{"path":"...","code":"...","message":"..."}]`.
+pub fn Report.to_json(r: Report) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..r.items.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        if r.items.get_view(i) is .Some(issue) {
+            out.push_str("{\"path\":")
+            push_json_escaped(mut out, issue.path)
+            out.push_str(",\"code\":")
+            push_json_escaped(mut out, issue.code)
+            out.push_str(",\"message\":")
+            push_json_escaped(mut out, issue.message)
+            out.push_byte('}')
+        }
+    }
+    out.push_byte(']')
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            "[]"
+        }
+    }
+}
+
+/// Counts Unicode scalar values (UTF-8 characters) in `s`.
+pub fn char_len(s: str) -> u64 {
+    let count: u64 = 0
+    for _ in s.chars() {
+        count += 1
+    }
+    count
+}
+
+/// Validates minimum Unicode character count (distinct from byte length).
+pub fn check_min_chars(mut r: Report, field: str, val: str, min: u64) {
+    if char_len(val) < min {
+        r.push(field, "min_chars", "must be at least $min characters")
+    }
+}
+
+/// Validates maximum Unicode character count (distinct from byte length).
+pub fn check_max_chars(mut r: Report, field: str, val: str, max: u64) {
+    if char_len(val) > max {
+        r.push(field, "max_chars", "must be at most $max characters")
+    }
+}
+
+/// Validates exact Unicode character count (distinct from byte length).
+pub fn check_exact_chars(mut r: Report, field: str, val: str, exact: u64) {
+    if char_len(val) != exact {
+        r.push(field, "exact_chars", "must be exactly $exact characters")
+    }
+}
+
+// --- String checks ---
+
+pub fn check_non_empty(mut r: Report, field: str, val: str) {
+    if !is_non_empty(val) {
+        r.push(field, "required", "must not be empty")
+    }
+}
+
+pub fn check_not_blank(mut r: Report, field: str, val: str) {
+    if !is_not_blank(val) {
+        r.push(field, "not_blank", "must not be blank")
+    }
+}
+
+pub fn check_min_len(mut r: Report, field: str, val: str, min: u64) {
+    if val.len() < min {
+        r.push(field, "min_len", "must be at least $min bytes")
+    }
+}
+
+pub fn check_max_len(mut r: Report, field: str, val: str, max: u64) {
+    if val.len() > max {
+        r.push(field, "max_len", "must be at most $max bytes")
+    }
+}
+
+pub fn check_exact_len(mut r: Report, field: str, val: str, exact: u64) {
+    if val.len() != exact {
+        r.push(field, "exact_len", "must be exactly $exact bytes")
+    }
+}
+
+pub fn check_email(mut r: Report, field: str, val: str) {
+    if !is_email(val) {
+        r.push(field, "email", "must be a valid email address")
+    }
+}
+
+pub fn check_http_url(mut r: Report, field: str, val: str) {
+    if !is_http_url(val) {
+        r.push(field, "url", "must be a valid http:// or https:// URL")
+    }
+}
+
+pub fn check_ipv4(mut r: Report, field: str, val: str) {
+    if !is_ipv4(val) {
+        r.push(field, "ipv4", "must be a valid IPv4 address")
+    }
+}
+
+pub fn check_ipv6(mut r: Report, field: str, val: str) {
+    if !is_ipv6(val) {
+        r.push(field, "ipv6", "must be a valid IPv6 address")
+    }
+}
+
+pub fn check_slug(mut r: Report, field: str, val: str) {
+    if !is_slug(val) {
+        r.push(field, "slug", "must be a valid lowercase slug")
+    }
+}
+
+pub fn check_uuid(mut r: Report, field: str, val: str) {
+    if !is_uuid(val) {
+        r.push(field, "uuid", "must be a valid hyphenated UUID")
+    }
+}
+
+pub fn check_luhn(mut r: Report, field: str, val: str) {
+    if !is_luhn(val) {
+        r.push(field, "luhn", "must pass Luhn checksum")
+    }
+}
+
+pub fn check_e164(mut r: Report, field: str, val: str) {
+    if !is_e164_phone(val) {
+        r.push(field, "e164", "must be a valid E.164 phone number")
+    }
+}
+
+pub fn check_iso_date(mut r: Report, field: str, val: str) {
+    if !is_iso_date(val) {
+        r.push(field, "iso_date", "must be a valid YYYY-MM-DD date")
+    }
+}
+
+pub fn check_one_of(mut r: Report, field: str, val: str, allowed: [str]) {
+    let found = for item in allowed {
+        if item == val {
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        r.push(field, "one_of", "must be one of the allowed values")
+    }
+}
+
+// --- Numeric checks ---
+
+pub fn check_i64_range(mut r: Report, field: str, val: i64, lo: i64, hi: i64) {
+    if val < lo || val > hi {
+        r.push(field, "range", "must be between $lo and $hi")
+    }
+}
+
+pub fn check_u64_range(mut r: Report, field: str, val: u64, lo: u64, hi: u64) {
+    if val < lo || val > hi {
+        r.push(field, "range", "must be between $lo and $hi")
+    }
+}
+
+pub fn check_f64_finite(mut r: Report, field: str, val: f64) {
+    if val != val || val == std.f64.INFINITY || val == std.f64.NEG_INFINITY {
+        r.push(field, "finite", "must be a finite number")
+    }
+}
+
+pub fn check_f64_range(mut r: Report, field: str, val: f64, lo: f64, hi: f64) {
+    if val != val || val < lo || val > hi {
+        r.push(field, "range", "must be between $lo and $hi")
+    }
+}
+
+// --- Collection checks ---
+
+pub fn check_all_unique(mut r: Report, field: str, items: [str]) {
+    let seen: Set<str> = Set.new()
+    for item in items {
+        if !seen.insert(item.clone()) {
+            r.push(field, "unique", "contains duplicate value '$item'")
+            return
+        }
+    }
+}

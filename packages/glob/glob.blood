@@ -1,0 +1,646 @@
+// 100% pure Blood glob pattern matcher & GlobSet (inspired by Rust `globset`).
+// Zero host capabilities (`caps: []`), Wasm-ready, O(|P| * |S|) worst-case (ReDoS-safe).
+//
+// Supports:
+//   - `?`           single non-separator byte (or any byte if require_literal_separator == false)
+//   - `*`           zero or more non-separator bytes (or any bytes if require_literal_separator == false)
+//   - `**`          globstar: zero or more path segments (`**/*.blood`, `src/**/mod.blood`, `dir/**`)
+//   - `[abc]`       character classes, ranges `[a-z]`, negation `[!a-z]` / `[^a-z]`
+//   - `{a,b,c}`     brace alternation (including nested braces)
+//   - `\x`          escaping special characters
+//   - `GlobSet`     multi-pattern matching + gitignore-style `!` negation (last match wins)
+
+/// Error returned when compiling an invalid glob pattern.
+@derive(Copy, Eq, Show)
+pub enum GlobError {
+    UnclosedClass { at: u64 }
+    UnclosedBrace { at: u64 }
+    InvalidRange { at: u64 }
+    TrailingEscape { at: u64 }
+}
+
+/// Matching behavior flags for `Glob` compilation.
+@derive(Copy, Eq)
+pub struct MatchOptions {
+    pub case_insensitive: bool
+    pub require_literal_separator: bool
+    pub require_literal_leading_dot: bool
+}
+
+/// Default path-glob options (case-sensitive, `*`/`?` do not cross `/`, dots allowed).
+pub fn default_options() -> MatchOptions {
+    MatchOptions {
+        case_insensitive: false,
+        require_literal_separator: true,
+        require_literal_leading_dot: false,
+    }
+}
+
+@derive(Copy, Eq)
+struct CharRange {
+    lo: u8
+    hi: u8
+}
+
+struct CharClass {
+    negated: bool
+    ranges: Vec<CharRange>
+}
+
+@derive(Copy, Eq)
+enum Token {
+    Literal { byte: u8 }
+    AnyChar
+    Star
+    GlobStar
+    Class { idx: u64 }
+    // Brace alternation: alternatives stored as compiled token sequences in `Glob.alts`.
+    Alt { start: u64, count: u64 }
+}
+
+/// A compiled glob pattern backed by a flat token IR and character-class table.
+pub struct Glob {
+    priv pat: str
+    priv opts: MatchOptions
+    priv tokens: Vec<Token>
+    priv classes: Vec<CharClass>
+    priv alts: Vec<Vec<Token>>
+    priv has_alt: bool
+}
+
+/// A collection of compiled glob patterns with optional `!` negation rules.
+pub struct GlobSet {
+    priv patterns: Vec<Glob>
+    priv is_negated: Vec<bool>
+}
+
+@inline(always)
+fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+@inline(always)
+fn is_sep(b: u8) -> bool {
+    b == '/' || b == '\\'
+}
+
+@inline(always)
+fn byte_eq(a: u8, b: u8, ci: bool) -> bool {
+    if ci {
+        to_lower_ascii(a) == to_lower_ascii(b)
+    } else {
+        a == b
+    }
+}
+
+fn class_matches(cls: view CharClass, b: u8, opts: MatchOptions) -> bool {
+    if opts.require_literal_separator && is_sep(b) {
+        return false
+    }
+    let needle = if opts.case_insensitive { to_lower_ascii(b) } else { b }
+    let matched = for r in cls.ranges {
+        let lo = if opts.case_insensitive { to_lower_ascii(r.lo) } else { r.lo }
+        let hi = if opts.case_insensitive { to_lower_ascii(r.hi) } else { r.hi }
+        if needle >= lo && needle <= hi {
+            break true
+        }
+    } else {
+        false
+    }
+    if cls.negated { !matched } else { matched }
+}
+
+fn parse_char_class(raw: [u8], start: u64, mut classes: Vec<CharClass>) -> (u64, u64) fails { GlobError } {
+    let len = raw.len()
+    let pos = start + 1
+    if pos >= len {
+        fail .UnclosedClass { at: start }
+    }
+    let negated = false
+    if raw[pos] == '!' || raw[pos] == '^' {
+        negated = true
+        pos += 1
+    }
+    let ranges: Vec<CharRange> = Vec.new()
+    let first = true
+    while pos < len {
+        if raw[pos] == ']' && !first {
+            let idx = classes.len()
+            classes.push(CharClass { negated: negated, ranges: ranges })
+            return (idx, pos + 1)
+        }
+        first = false
+        let c = raw[pos]
+        if c == '\\' {
+            pos += 1
+            if pos >= len {
+                fail .TrailingEscape { at: pos - 1 }
+            }
+            c = raw[pos]
+        }
+        pos += 1
+        // Check range `c-end`
+        if pos + 1 < len && raw[pos] == '-' && raw[pos + 1] != ']' {
+            pos += 1
+            let end_c = raw[pos]
+            if end_c == '\\' {
+                pos += 1
+                if pos >= len {
+                    fail .TrailingEscape { at: pos - 1 }
+                }
+                end_c = raw[pos]
+            }
+            pos += 1
+            if c > end_c {
+                fail .InvalidRange { at: pos - 1 }
+            }
+            ranges.push(CharRange { lo: c, hi: end_c })
+        } else {
+            ranges.push(CharRange { lo: c, hi: c })
+        }
+    }
+    fail .UnclosedClass { at: start }
+}
+
+fn find_matching_brace(raw: [u8], open: u64) -> u64 fails { GlobError } {
+    let depth: u64 = 1
+    let pos = open + 1
+    let len = raw.len()
+    while pos < len {
+        let c = raw[pos]
+        if c == '\\' {
+            pos += 2
+            continue
+        }
+        if c == '[' {
+            pos += 1
+            if pos < len && (raw[pos] == '!' || raw[pos] == '^') {
+                pos += 1
+            }
+            let first = true
+            while pos < len {
+                if raw[pos] == '\\' {
+                    pos += 2
+                    first = false
+                    continue
+                }
+                if raw[pos] == ']' && !first {
+                    pos += 1
+                    break
+                }
+                first = false
+                pos += 1
+            }
+            continue
+        }
+        if c == '{' {
+            depth += 1
+        } else if c == '}' {
+            depth -= 1
+            if depth == 0 {
+                return pos
+            }
+        }
+        pos += 1
+    }
+    fail .UnclosedBrace { at: open }
+}
+
+fn compile_slice(
+    raw: [u8],
+    from: u64,
+    to: u64,
+    mut classes: Vec<CharClass>,
+    mut alts: Vec<Vec<Token>>,
+) -> (Vec<Token>, bool) fails { GlobError } {
+    let toks: Vec<Token> = Vec.new()
+    let has_alt = false
+    let pos = from
+
+    while pos < to {
+        let c = raw[pos]
+        if c == '\\' {
+            if pos + 1 >= to {
+                fail .TrailingEscape { at: pos }
+            }
+            toks.push(Token.Literal { byte: raw[pos + 1] })
+            pos += 2
+        } else if c == '?' {
+            toks.push(Token.AnyChar)
+            pos += 1
+        } else if c == '*' {
+            // Collapse consecutive `*`: two or more becomes GlobStar (`**`).
+            let stars: u64 = 0
+            while pos < to && raw[pos] == '*' {
+                stars += 1
+                pos += 1
+            }
+            if stars >= 2 {
+                // Only push if previous token wasn't already GlobStar.
+                if toks.len() == 0 {
+                    toks.push(Token.GlobStar)
+                } else {
+                    let prev_is_gs = match toks.get_view(toks.len() - 1) {
+                        .Some(t) => match t {
+                            Token.GlobStar => true,
+                            _ => false,
+                        },
+                        .None => false,
+                    }
+                    if !prev_is_gs {
+                        toks.push(Token.GlobStar)
+                    }
+                }
+            } else {
+                toks.push(Token.Star)
+            }
+        } else if c == '[' {
+            let (cls_idx, next_pos) = parse_char_class(raw, pos, mut classes)?
+            toks.push(Token.Class { idx: cls_idx })
+            pos = next_pos
+        } else if c == '{' {
+            let close = find_matching_brace(raw, pos)?
+            // First pass: count direct top-level comma-separated branches so we can
+            // reserve a contiguous range of slots in `alts` even when branches nest `{...}`.
+            let seg_starts: Vec<u64> = Vec.new()
+            let seg_ends: Vec<u64> = Vec.new()
+            let seg_start = pos + 1
+            let depth: u64 = 0
+            let scan = seg_start
+            while scan <= close {
+                let sc = raw[scan]
+                if sc == '\\' {
+                    scan += 2
+                    continue
+                }
+                if sc == '{' {
+                    depth += 1
+                } else if sc == '}' && scan < close {
+                    depth -= 1
+                } else if (sc == ',' && depth == 0) || scan == close {
+                    seg_starts.push(seg_start)
+                    seg_ends.push(scan)
+                    seg_start = scan + 1
+                }
+                scan += 1
+            }
+            let alt_count = seg_starts.len()
+            let alt_start = alts.len()
+            for _ in 0..alt_count {
+                alts.push(Vec.new())
+            }
+            for bi in 0..alt_count {
+                let (sub, _) = compile_slice(raw, seg_starts[bi], seg_ends[bi], mut classes, mut alts)?
+                alts[alt_start + bi] = sub
+            }
+            has_alt = true
+            toks.push(Token.Alt { start: alt_start, count: alt_count })
+            pos = close + 1
+        } else {
+            toks.push(Token.Literal { byte: c })
+            pos += 1
+        }
+    }
+    (toks, has_alt)
+}
+
+/// Compiles a glob pattern with default options.
+pub fn Glob.compile(pattern: str) -> Glob fails { GlobError } {
+    Glob.compile_with(pattern, default_options())?
+}
+
+/// Compiles a glob pattern with custom `MatchOptions`.
+pub fn Glob.compile_with(pattern: str, opts: MatchOptions) -> Glob fails { GlobError } {
+    let raw: [u8] = pattern
+    let classes: Vec<CharClass> = Vec.new()
+    let alts: Vec<Vec<Token>> = Vec.new()
+    let (tokens, has_alt) = compile_slice(raw, 0, raw.len(), mut classes, mut alts)?
+    Glob {
+        pat: pattern.clone(),
+        opts: opts,
+        tokens: tokens,
+        classes: classes,
+        alts: alts,
+        has_alt: has_alt,
+    }
+}
+
+pub fn Glob.pattern(g: Glob) -> str {
+    g.pat.clone()
+}
+
+// Fast check for leading dot rule when `require_literal_leading_dot` is enabled.
+@inline(always)
+fn is_leading_dot(path: [u8], pos: u64) -> bool {
+    if pos >= path.len() || path[pos] != '.' {
+        return false
+    }
+    pos == 0 || is_sep(path[pos - 1])
+}
+
+fn match_flat_buf(
+    tokens: [Token],
+    classes: [CharClass],
+    opts: MatchOptions,
+    path: [u8],
+    mut prev: [bool],
+    mut curr: [bool],
+) -> bool {
+    let tlen = tokens.len()
+    let plen = path.len()
+    for j in 0..=tlen {
+        prev[j] = false
+        curr[j] = false
+    }
+    prev[0] = true
+
+    // Epsilon transitions at position 0 (before consuming any path byte).
+    let ti: u64 = 0
+    while ti < tlen {
+        if prev[ti] {
+            match tokens[ti] {
+                Token.Star => {
+                    prev[ti + 1] = true
+                },
+                Token.GlobStar => {
+                    prev[ti + 1] = true
+                    if ti + 1 < tlen {
+                        let next_sep = match tokens[ti + 1] {
+                            Token.Literal { byte } => is_sep(byte),
+                            _ => false,
+                        }
+                        if next_sep {
+                            prev[ti + 2] = true
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        ti += 1
+    }
+
+    for pi in 0..plen {
+        let ch = path[pi]
+        let sep_ch = is_sep(ch)
+        let lead_dot = opts.require_literal_leading_dot && is_leading_dot(path, pi)
+        let prev_is_boundary = pi == 0 || is_sep(path[pi - 1])
+
+        for j in 0..=tlen {
+            curr[j] = false
+        }
+
+        for j in 0..tlen {
+            if !prev[j] {
+                continue
+            }
+            match tokens[j] {
+                Token.Literal { byte } => {
+                    if byte_eq(byte, ch, opts.case_insensitive) || (is_sep(byte) && sep_ch) {
+                        curr[j + 1] = true
+                    }
+                },
+                Token.AnyChar => {
+                    let blocked = (opts.require_literal_separator && sep_ch) || lead_dot
+                    if !blocked {
+                        curr[j + 1] = true
+                    }
+                },
+                Token.Class { idx } => {
+                    if !lead_dot && class_matches(classes[idx], ch, opts) {
+                        curr[j + 1] = true
+                    }
+                },
+                Token.Star => {
+                    let blocked = (opts.require_literal_separator && sep_ch) || lead_dot
+                    if !blocked {
+                        curr[j] = true
+                        curr[j + 1] = true
+                    }
+                },
+                Token.GlobStar => {
+                    if !lead_dot {
+                        curr[j] = true
+                        curr[j + 1] = true
+                    }
+                },
+                Token.Alt { .. } => {},
+            }
+        }
+
+        let next_is_boundary = sep_ch
+        let k: u64 = 0
+        while k < tlen {
+            if curr[k] {
+                match tokens[k] {
+                    Token.Star => {
+                        curr[k + 1] = true
+                    },
+                    Token.GlobStar => {
+                        curr[k + 1] = true
+                        if next_is_boundary && k + 1 < tlen {
+                            let next_sep = match tokens[k + 1] {
+                                Token.Literal { byte } => is_sep(byte),
+                                _ => false,
+                            }
+                            if next_sep {
+                                curr[k + 2] = true
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            k += 1
+        }
+
+        if prev_is_boundary {
+            for j in 0..tlen {
+                if !prev[j] {
+                    continue
+                }
+                match tokens[j] {
+                    Token.GlobStar => {
+                        if j + 2 < tlen {
+                            let next_sep = match tokens[j + 1] {
+                                Token.Literal { byte } => is_sep(byte),
+                                _ => false,
+                            }
+                            if next_sep {
+                                match tokens[j + 2] {
+                                    Token.Literal { byte } => {
+                                        if byte_eq(byte, ch, opts.case_insensitive) || (is_sep(byte) && sep_ch) {
+                                            curr[j + 3] = true
+                                        }
+                                    },
+                                    Token.AnyChar => {
+                                        let blocked = (opts.require_literal_separator && sep_ch) || lead_dot
+                                        if !blocked {
+                                            curr[j + 3] = true
+                                        }
+                                    },
+                                    Token.Class { idx } => {
+                                        if !lead_dot && class_matches(classes[idx], ch, opts) {
+                                            curr[j + 3] = true
+                                        }
+                                    },
+                                    Token.Star => {
+                                        curr[j + 2] = true
+                                        curr[j + 3] = true
+                                    },
+                                    Token.GlobStar => {
+                                        curr[j + 2] = true
+                                        curr[j + 3] = true
+                                    },
+                                    Token.Alt { .. } => {},
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+
+        for j in 0..=tlen {
+            prev[j] = curr[j]
+        }
+    }
+
+    prev[tlen]
+}
+
+// Matches a flat (brace-free) token sequence against `path` using a zero-alloc
+// stack-allocated 2-row DP table for patterns with < 64 tokens (heap fallback otherwise).
+// Guaranteed O(|T| * |S|) worst-case time (100% ReDoS-proof).
+fn match_flat(tokens: [Token], classes: [CharClass], opts: MatchOptions, path: [u8]) -> bool {
+    if tokens.len() < 64 {
+        let prev: [bool; 64] = [false; 64]
+        let curr: [bool; 64] = [false; 64]
+        return match_flat_buf(tokens, classes, opts, path, mut prev, mut curr)
+    }
+    let prev: Vec<bool> = Vec.filled(tokens.len() + 1, false)
+    let curr: Vec<bool> = Vec.filled(tokens.len() + 1, false)
+    match_flat_buf(tokens, classes, opts, path, mut prev, mut curr)
+}
+
+// Expands brace alternations (including nested `{a,{b,c}}`) into flat token slices
+// and checks if any expanded sequence matches `path`. Used only when `has_alt == true`.
+fn match_with_alts(
+    g: Glob,
+    tokens: [Token],
+    ti: u64,
+    mut prefix: Vec<Token>,
+    path: [u8],
+) -> bool {
+    let tlen = tokens.len()
+    let pos = ti
+    while pos < tlen {
+        let tok = tokens[pos]
+        match tok {
+            Token.Alt { start, count } => {
+                let saved_len = prefix.len()
+                for i in 0..count {
+                    prefix.truncate(saved_len)
+                    let branch: [Token] = g.alts[start + i]
+                    let expanded: Vec<Token> = Vec.with_capacity(branch.len() + (tlen - pos - 1))
+                    for bt in branch {
+                        expanded.push(bt)
+                    }
+                    for ri in (pos + 1)..tlen {
+                        expanded.push(tokens[ri])
+                    }
+                    if match_with_alts(g, expanded, 0, mut prefix, path) {
+                        return true
+                    }
+                }
+                prefix.truncate(saved_len)
+                return false
+            },
+            _ => {
+                prefix.push(tok)
+                pos += 1
+            },
+        }
+    }
+    match_flat(prefix, g.classes, g.opts, path)
+}
+
+/// Returns `true` if `path` matches the compiled glob pattern.
+pub fn Glob.is_match(g: Glob, path: str) -> bool {
+    let raw: [u8] = path
+    g.is_match_bytes(raw)
+}
+
+/// Returns `true` if `path` bytes match the compiled glob pattern.
+pub fn Glob.is_match_bytes(g: Glob, path: [u8]) -> bool {
+    if !g.has_alt {
+        return match_flat(g.tokens, g.classes, g.opts, path)
+    }
+    let buf: Vec<Token> = Vec.with_capacity(g.tokens.len())
+    match_with_alts(g, g.tokens, 0, mut buf, path)
+}
+
+/// One-shot convenience function compiling and matching `pattern` against `path`.
+pub fn is_match(pattern: str, path: str) -> bool fails { GlobError } {
+    Glob.compile(pattern)?.is_match(path)
+}
+
+/// Creates an empty `GlobSet`.
+pub fn GlobSet.new() -> GlobSet {
+    GlobSet {
+        patterns: Vec.new(),
+        is_negated: Vec.new(),
+    }
+}
+
+/// Adds a positive pattern to the set using default options.
+pub fn GlobSet.add(mut s: GlobSet, pattern: str) fails { GlobError } {
+    s.add_with(pattern, default_options())?
+}
+
+/// Adds a positive pattern to the set with custom `MatchOptions`.
+pub fn GlobSet.add_with(mut s: GlobSet, pattern: str, opts: MatchOptions) fails { GlobError } {
+    s.patterns.push(Glob.compile_with(pattern, opts)?)
+    s.is_negated.push(false)
+}
+
+/// Adds a gitignore-style rule (`!pattern` marks negation; last matching rule wins).
+pub fn GlobSet.add_rule(mut s: GlobSet, rule: str) fails { GlobError } {
+    if rule.starts_with("!") {
+        s.patterns.push(Glob.compile(rule[1..rule.len()].clone())?)
+        s.is_negated.push(true)
+    } else {
+        s.patterns.push(Glob.compile(rule)?)
+        s.is_negated.push(false)
+    }
+}
+
+pub fn GlobSet.len(s: GlobSet) -> u64 {
+    s.patterns.len()
+}
+
+/// Evaluates the set using gitignore-style last-match-wins semantics.
+/// Returns `false` if no rule matches or if the last matching rule is negated (`!`).
+pub fn GlobSet.is_match(s: GlobSet, path: str) -> bool {
+    let raw: [u8] = path
+    let matched = false
+    for i in 0..s.patterns.len() {
+        if s.patterns[i].is_match_bytes(raw) {
+            matched = !s.is_negated[i]
+        }
+    }
+    matched
+}
+
+/// Returns the indices of all matching patterns in the set.
+pub fn GlobSet.matches(s: GlobSet, path: str) -> Vec<u64> {
+    let raw: [u8] = path
+    let out: Vec<u64> = Vec.new()
+    for i in 0..s.patterns.len() {
+        if s.patterns[i].is_match_bytes(raw) {
+            out.push(i)
+        }
+    }
+    out
+}

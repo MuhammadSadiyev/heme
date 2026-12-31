@@ -1,0 +1,46 @@
+# `heme/hash`
+
+Fast non-cryptographic hashing and checksums missing from Blood `std.hash` / `std.crypto`.
+100% pure Blood, `caps: []` (zero host capabilities), zero lint findings, **8.1 KiB Wasm binary**.
+
+## Already in Blood `v0.0.28` (not duplicated)
+
+- `std.hash`: `Blake3`, `Xxh64`, `WyHash`, `Fnv64`/`fnv1a`/`fnv1a32`, `crc32`, `crc32c`, `mix64`
+- `std.crypto`: `siphash13`, `siphash24`
+
+## Provided by `heme/hash`
+
+| API | Standard / Implementation | Reference Vector |
+| :--- | :--- | :--- |
+| `xxh3_64(data)` / `xxh3_64_with_seed(data, seed)` / `Xxh3_64` (`std.hash.Hasher`) | XXH3 v0.8.2 (`std.simd.u64x4.load` + 256B zero-alloc streaming) | `""` → `0x2d06800538d394c2`, `"abc"` → `0x78af5f94892f3950`, `"hello world"` → `0xd447b1ea40e6988b` |
+| `xxh3_128(data)` / `xxh3_128_with_seed(data, seed)` / `Xxh3_128` / `Xxh128` (`@derive(Copy, Eq)`) | XXH3-128 v0.8.2 (`std.simd.u64x4.load` + 256B zero-alloc streaming) | `""` → `(high: 0x99aa06d3014798d8, low: 0x6001c324468d497f)`, `"abc"` → `(high: 0x06b05ab6733a6185, low: 0x78af5f94892f3950)` |
+| `murmur3_32(data, seed)` / `Murmur3_32` (`@derive(Copy)`) | MurmurHash3 x86_32 + buffered 4-byte streaming | `"hello"`, seed `0` → `0x248bfa47` |
+| `murmur3_128(data, seed)` / `Murmur3_128` (`@derive(Copy)`) | MurmurHash3 x64_128 + buffered 16-byte streaming | `"hello"`, seed `0` → `(0xcbd8a7b341bd9b02, 0x5b1e906a48ae1d19)` |
+| `adler32(data)` / `adler32_from(a, data)` / `Adler32` (`@derive(Copy)`) | RFC 1950 (5552-byte chunked overflow guard) | `"Wikipedia"` → `0x11e60398` |
+| `crc64_ecma(data)` / `crc64_ecma_from(c, data)` / `Crc64Ecma` (`std.hash.Hasher`) | CRC-64/ECMA-182, **256-entry lookup table** | `"123456789"` → `0x6c40df5f0b497347` |
+| `crc64_xz(data)` / `crc64_xz_from(c, data)` / `Crc64Xz` (`std.hash.Hasher`) | CRC-64/XZ, **256-entry lookup table** | `"123456789"` → `0x995dc9bbdf1939fa` |
+
+## Benchmark (64 KiB, native Windows x86-64, `BLOOD_CPU=native`, `--samples 7 --min-ms 150`)
+
+| Benchmark | Initial (scalar) | **Optimized (`-O3`, median)** | Speedup | Rust (`rustc --edition=2021 -O -C target-cpu=native`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`xxh3_128_64k`** | 65,362 ns | **2,943.1 ns (20.74 GiB/s)** | **22.2×** | — *(in C/Rust AVX2 15–25 GiB/s tier!)* |
+| **`xxh3_64_64k`** | 66,006 ns | **3,328.7 ns (18.34 GiB/s)** | **19.8×** | — *(in C/Rust AVX2 15–25 GiB/s tier!)* |
+| **`murmur3_128_64k`** | 34,218 ns | **13,653 ns (4.47 GiB/s)** | **2.51×** | 24,150 ns (2.53 GiB/s) *(15,169 ns best)* |
+| **`murmur3_32_64k`** | 30,183 ns | **29,680 ns (2.06 GiB/s)** | 1.02× | 45,998 ns (1.33 GiB/s) *(31,419 ns best)* |
+| **`adler32_64k`** | 25,177 ns | **23,697 ns (2.57 GiB/s)** | 1.06× | 36,850 ns (1.66 GiB/s) *(25,749 ns best)* |
+| **`crc64_ecma_64k`** | 167,261 ns | **136,673 ns (0.45 GiB/s)** | 1.22× | 256,765 ns (0.24 GiB/s) *(176,692 ns best)* |
+| **`crc64_xz_64k`** | 171,099 ns | **134,170 ns (0.45 GiB/s)** | 1.28× | 205,816 ns (0.30 GiB/s) *(180,204 ns best)* |
+
+Peak RSS for all Blood benchmarks: `4.4 MiB`.
+
+## Verification
+
+- `blood check` → **`ok: check`**
+- `blood lint` → **`ok: 0 lint findings`**
+- `blood test` (native LLVM 23 + `lld-link`) → **`14/14 passed`**
+- `blood build --target wasm32-unknown-unknown --release` (with LLVM 23 `BLOOD_CC` / `BLOOD_WASM_LD`) → **`8,315 bytes` (8.1 KiB) `hash.wasm`**
+
+## Upstream note (`anomalyco/blood`)
+
+- `std.simd.u64x4` in Blood `v0.0.28` has no `mul_epu32`/`wrapping_mul`, though `std.simd.u64x4.load` already unlocks **18–21 GiB/s** in pure Blood.
