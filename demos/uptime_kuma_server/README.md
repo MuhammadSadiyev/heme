@@ -19,13 +19,12 @@ Endpoints on `http://127.0.0.1:18080`:
 
 ## Measured Footprint & Live HTTP/1.1 Race (Windows x64, `--release`)
 
-10,000 concurrent keep-alive requests (`concurrency=32`) to `GET /api/status` (JSON), same machine (`node race.mjs`):
+20,000 verified `200 OK` keep-alive requests (`concurrency=32`) to `GET /api/status` (JSON), same machine (`node race.mjs`). All three saturate near ~24K req/s because the single-threaded `node:http` loopback client is the ceiling.
 
-| Metric | Blood (`uptime_kuma_server.exe`) | Node.js (`v24.19.0`) |
-|---|---:|---:|
-| **Binary / Runtime** | **`461.5 KiB`** | Node.js v24 runtime |
-| **Throughput** | `20,844 req/s` | `21,971 req/s` |
-| **Latency (p50 / p95)** | `1.28 ms` / `2.98 ms` | `1.23 ms` / `2.81 ms` |
-| **Live RSS after 10K reqs** | **`5.65 MiB`** | `55.81 MiB` (**`9.9×` more RAM**) |
+| Runtime | Throughput | Latency (p50 / p95) | WorkingSet (RSS) | Private Memory |
+|---|---:|---:|---:|---:|
+| **Blood `0.0.29`** (`461.5 KiB` bin) | `23,986 req/s` | `1.18 / 2.11 ms` | **`5.64 MiB`** | `6.43 MiB` |
+| **Rust `std`** (thread-per-conn) | `23,798 req/s` | `1.25 / 2.00 ms` | `10.20 MiB` | **`0.92 MiB`** |
+| **Node.js `v24.19.0`** | `24,384 req/s` | `1.16 / 2.32 ms` | `56.27 MiB` | `30.63 MiB` |
 
-Reproduce with `node node_baseline.mjs` + `node race.mjs`.
+Reproduce with `rustc -O rust_baseline.rs`, `node node_baseline.mjs`, and `node race.mjs`. Memory is measured via PowerShell `Get-Process` (`WorkingSet64` and `PrivateMemorySize64`).

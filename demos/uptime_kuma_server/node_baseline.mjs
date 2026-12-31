@@ -6,6 +6,11 @@ const PAGE = "<!doctype html><html><head><meta charset='utf-8'><title>Uptime Kum
 const JSON_BODY = '{"status":"ok","runtime":"node-v24","monitors":[{"id":1,"name":"API Gateway","state":"up","uptime_pct":100.0},{"id":2,"name":"Auth Service","state":"up","uptime_pct":100.0}]}';
 
 const server = http.createServer((req, res) => {
+  if (req.method !== "GET") {
+    res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("method not allowed");
+    return;
+  }
   if (req.url === "/healthz") {
     res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
     res.end("ok");

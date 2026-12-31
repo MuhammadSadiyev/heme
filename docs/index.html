@@ -108,14 +108,18 @@
     </section>
 
     <section class="card" style="border-color: rgba(225, 29, 72, 0.45);">
-      <h2>Live HTTP/1.1 Server Race: Blood vs Node.js (10,000 reqs, c=32)</h2>
-      <p class="desc">Same 3 routes (<code>/</code>, <code>/api/status</code>, <code>/healthz</code>), keep-alive JSON responses on the same Windows x64 machine. Both deliver ~21K req/s (~1.25 ms p50) — Blood uses <strong>9.9× less RAM</strong>.</p>
+      <h2>Live HTTP/1.1 Server Race: Blood vs Rust vs Node.js (20K reqs, c=32)</h2>
+      <p class="desc">Uses Blood's first-party <code>http.serve</code> (separate from <code>heme</code>'s <code>caps: []</code> packages) — <a href="https://github.com/MuhammadSadiyev/heme/tree/main/demos/uptime_kuma_server">demos/uptime_kuma_server/</a>. All 3 saturate at ~24K req/s (single-threaded <code>node:http</code> loopback client ceiling). Rust uses thread-per-conn (<code>0.92 MiB</code> private mem, <code>10.20 MiB</code> WS).</p>
       <div class="row">
-        <div class="row-head"><span class="lang">Blood 0.0.29 (461.5 KiB binary · 20,844 req/s · p50 1.28 ms)</span><span class="num">5.65 MiB RSS</span></div>
-        <div class="track"><div class="bar blood" style="width: 10.1%;"></div></div>
+        <div class="row-head"><span class="lang">Blood 0.0.29 (461.5 KiB bin · 23,986 req/s · priv 6.43 MiB)</span><span class="num">5.64 MiB WS</span></div>
+        <div class="track"><div class="bar blood" style="width: 10.0%;"></div></div>
       </div>
       <div class="row">
-        <div class="row-head"><span class="lang">Node.js v24.19.0 (21,971 req/s · p50 1.23 ms)</span><span class="num">55.81 MiB RSS</span></div>
+        <div class="row-head"><span class="lang">Rust std (thread/conn · 23,798 req/s · priv 0.92 MiB)</span><span class="num">10.20 MiB WS</span></div>
+        <div class="track"><div class="bar rust" style="width: 18.1%;"></div></div>
+      </div>
+      <div class="row">
+        <div class="row-head"><span class="lang">Node.js v24.19.0 (24,384 req/s · priv 30.63 MiB)</span><span class="num">56.27 MiB WS</span></div>
         <div class="track"><div class="bar node" style="width: 100%;"></div></div>
       </div>
     </section>

@@ -77,7 +77,7 @@
         <div class="p-stats">
           <div class="m"><div class="k">Probes / s</div><div class="v" id="wOps">—</div></div>
           <div class="m"><div class="k">Frame</div><div class="v" id="wMs">—</div></div>
-          <div class="m"><div class="k">Wasm Mem</div><div class="v" id="wMem">—</div></div>
+          <div class="m"><div class="k">Alerts</div><div class="v" id="wAlerts">0</div></div>
         </div>
         <canvas id="wGrid" width="480" height="300"></canvas>
       </section>
@@ -97,7 +97,7 @@
     </div>
 
     <div class="note">
-      <strong>Why JS wins this micro-race:</strong> Every <code>kuma_step()</code> crosses the JS&harr;Wasm boundary with <code>BigInt</code> (<code>u64</code>) args and runs string-keyed FSM transitions inside Blood, while V8 JIT runs raw integer branches inline. Where Blood shines is native HTTP serving: <a href="index.html"><strong>20,844 req/s at 5.65 MiB RSS vs Node.js 21,971 req/s at 55.81 MiB RSS (9.9&times; less RAM)</strong></a>.
+      <strong>Why JS wins this micro-race:</strong> Every <code>kuma_step()</code> crosses the JS&harr;Wasm boundary with <code>BigInt</code> (<code>u64</code>) args and runs string-keyed FSM transitions inside Blood, while V8 JIT runs raw integer branches inline. See the <a href="index.html"><strong>3-way native HTTP/1.1 race (Blood vs Rust vs Node.js)</strong></a> for server memory &amp; throughput numbers.
     </div>
 
     <footer>
@@ -124,7 +124,7 @@
     let wasm = null, wh = [], jm = [];
     const wState = new Uint8Array(N), jState = new Uint8Array(N);
     const wFlash = new Float32Array(N), jFlash = new Float32Array(N);
-    let ts = 1000n, jAlerts = 0, storm = false, paused = false;
+    let ts = 1000n, wAlerts = 0, jAlerts = 0, storm = false, paused = false;
     let accT = performance.now(), accW = 0, accJ = 0, accProbes = 0;
 
     function makeJsMon() {
@@ -177,9 +177,11 @@
           const off = b * N;
           for (let i = 0; i < N; i++) {
             const ok = probes[off + i];
-            wasm.kuma_step(wh[i], ok, ok ? 18n : 5000n, curTs);
-            const ns = wasm.kuma_state(wh[i]);
-            if (ns !== wState[i]) { wState[i] = ns; wFlash[i] = 1.0; }
+            const ev = Number(wasm.kuma_step(wh[i], ok, ok ? 18n : 5000n, curTs));
+            if (ev === 1 && wState[i] !== 1) { wState[i] = 1; wFlash[i] = 1.0; }
+            else if (ev === 2) { wState[i] = 2; wFlash[i] = 1.0; wAlerts++; }
+            else if (ev === 3) { wState[i] = 0; wFlash[i] = 1.0; wAlerts++; }
+            else if (ok && wState[i] === 1) { wState[i] = 0; wFlash[i] = 1.0; }
           }
         }
         const wDt = performance.now() - w0;
@@ -202,7 +204,7 @@
         accW += wDt; accJ += jDt; accProbes += batch * N;
         document.getElementById("wMs").textContent = `${wDt.toFixed(2)} ms`;
         document.getElementById("jMs").textContent = `${jDt.toFixed(2)} ms`;
-        document.getElementById("wMem").textContent = `${(wasm.memory.buffer.byteLength / 1048576).toFixed(2)} MiB`;
+        document.getElementById("wAlerts").textContent = wAlerts.toLocaleString();
         document.getElementById("jAlerts").textContent = jAlerts.toLocaleString();
 
         const now = performance.now();
@@ -246,7 +248,9 @@
       for (let i = 0; i < N; i++) {
         const r = (i / COLS) | 0, c = i % COLS;
         if (r >= 5 && r <= 19 && c >= 12 && c <= 31) {
-          wasm.kuma_step(wh[i], 0, 5000n, ts); wasm.kuma_step(wh[i], 0, 5000n, ts + 1n);
+          const we1 = Number(wasm.kuma_step(wh[i], 0, 5000n, ts));
+          const we2 = Number(wasm.kuma_step(wh[i], 0, 5000n, ts + 1n));
+          if (we1 === 2 || we2 === 2) wAlerts++;
           wState[i] = wasm.kuma_state(wh[i]); wFlash[i] = 1.0;
           stepJs(jm[i], 0, 5000, Number(ts)); const ev = stepJs(jm[i], 0, 5000, Number(ts) + 1);
           if (ev === 2) jAlerts++;
@@ -257,7 +261,8 @@
     });
     document.getElementById("recoverBtn").addEventListener("click", () => {
       for (let i = 0; i < N; i++) {
-        wasm.kuma_step(wh[i], 1, 16n, ts); wState[i] = wasm.kuma_state(wh[i]); wFlash[i] = 0.8;
+        const we = Number(wasm.kuma_step(wh[i], 1, 16n, ts)); if (we === 3) wAlerts++;
+        wState[i] = wasm.kuma_state(wh[i]); wFlash[i] = 0.8;
         const ev = stepJs(jm[i], 1, 16, Number(ts)); if (ev === 3) jAlerts++;
         jState[i] = jm[i].state; jFlash[i] = 0.8;
       }
