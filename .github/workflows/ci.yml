@@ -13,23 +13,16 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Blood 0.0.29
         run: |
-          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.29/install.sh | sh
-          BLOOD_BIN="$(command -v blood || true)"
+          mkdir -p "$HOME/.local/blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.29/blood-0.0.29-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.local/blood"
+          BLOOD_BIN="$(find "$HOME/.local/blood" -maxdepth 4 -type f -name blood | head -n 1)"
           if [ -z "$BLOOD_BIN" ]; then
-            for candidate in "$HOME/.blood/bin/blood" "$HOME/.local/bin/blood" "$HOME/.local/share/blood/bin/blood" "/usr/local/bin/blood"; do
-              if [ -x "$candidate" ]; then
-                BLOOD_BIN="$candidate"
-                break
-              fi
-            done
-          fi
-          if [ -z "$BLOOD_BIN" ]; then
-            BLOOD_BIN="$(find "$HOME" -maxdepth 5 -type f -name blood -executable 2>/dev/null | head -n 1 || true)"
-          fi
-          if [ -z "$BLOOD_BIN" ]; then
-            echo "error: could not locate installed blood binary" >&2
+            echo "error: blood binary not found after extraction" >&2
+            ls -laR "$HOME/.local/blood"
             exit 1
           fi
+          chmod +x "$BLOOD_BIN"
           echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
           "$BLOOD_BIN" --version
       - name: Workspace check
