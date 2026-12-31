@@ -23,7 +23,7 @@
 </p>
 
 <p>
-  <a href="https://muhammadsadiyev.github.io/heme/kuma.html"><strong>Live Blood Wasm Demo (48.3 KiB) &rarr;</strong></a> &nbsp;&middot;&nbsp;
+  <a href="https://muhammadsadiyev.github.io/heme/kuma.html"><strong>1,000 Live Monitors in 48.3 KiB Blood Wasm &rarr;</strong></a> &nbsp;&middot;&nbsp;
   <a href="https://muhammadsadiyev.github.io/heme/"><strong>Benchmarks &rarr;</strong></a>
 </p>
 
@@ -170,7 +170,7 @@ flowchart BT
   <a href="ROADMAP.md">Roadmap</a> ·
   <a href="LICENSE">MIT</a>
 <p>
-  <a href="https://muhammadsadiyev.github.io/heme/kuma.html"><strong>Live Blood Wasm Demo (48.3 KiB) &rarr;</strong></a> &nbsp;&middot;&nbsp;
+  <a href="https://muhammadsadiyev.github.io/heme/kuma.html"><strong>1,000 Live Monitors in 48.3 KiB Blood Wasm &rarr;</strong></a> &nbsp;&middot;&nbsp;
   <a href="https://muhammadsadiyev.github.io/heme/"><strong>Benchmarks &rarr;</strong></a>
 </p>
 

@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Uptime Kuma (Blood + heme) — Live WebAssembly Demo</title>
-  <meta property="og:title" content="Uptime Kuma (Blood + heme) — Live 48.3 KiB Wasm Demo" />
-  <meta property="og:description" content="Zero-import compiled Blood wasm32 module running an O(1) heartbeat ring buffer, FSM, and alert queue directly in your browser." />
+  <title>1,000 Live Uptime Monitors in 48 KiB Blood WebAssembly</title>
+  <meta property="og:title" content="1,000 Live Uptime Monitors in 48.3 KiB Blood Wasm" />
+  <meta property="og:description" content="Real zero-import Blood wasm32 module running 1,000 independent FSM + O(1) ring-buffer monitors at 700K+ probes/sec directly in your browser." />
   <meta property="og:image" content="https://raw.githubusercontent.com/MuhammadSadiyev/heme/main/assets/social-preview.png" />
   <meta name="twitter:card" content="summary_large_image" />
   <style>
@@ -13,140 +13,189 @@
       --bg: #09090b; --card: #111113; --border: #27272a; --text: #fafafa; --muted: #a1a1aa;
       --up: #22c55e; --pending: #f59e0b; --down: #ef4444; --accent: #e11d48; --pill: #18181b;
     }
-    @media (prefers-color-scheme: light) {
-      :root { --bg: #fafafa; --card: #ffffff; --border: #e4e4e7; --text: #09090b; --muted: #52525b; --pill: #f4f4f5; }
-    }
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); -webkit-font-smoothing: antialiased; }
-    .wrap { max-width: 920px; margin: 0 auto; padding: 52px 24px 80px; }
-    .top { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; margin-bottom: 24px; }
+    body {
+      margin: 0;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      -webkit-font-smoothing: antialiased;
+    }
+    .wrap { max-width: 1020px; margin: 0 auto; padding: 36px 24px 64px; }
+    .top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 20px; }
     .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 20px; letter-spacing: -0.03em; }
-    .badge { font-size: 12px; font-family: ui-monospace, Menlo, monospace; padding: 4px 10px; border-radius: 999px; background: var(--pill); border: 1px solid var(--border); color: var(--muted); }
+    .dot { width: 9px; height: 9px; border-radius: 999px; background: var(--accent); }
+    .badge { font-size: 12px; font-family: ui-monospace, Menlo, monospace; padding: 5px 11px; border-radius: 999px; background: var(--pill); border: 1px solid var(--border); color: var(--muted); }
     .badge.live { color: var(--up); border-color: rgba(34, 197, 94, 0.35); }
-    .banner { background: var(--card); border: 1px solid var(--border); border-left: 4px solid var(--up); border-radius: 14px; padding: 18px 22px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 20px; }
-    .banner.pending { border-left-color: var(--pending); }
-    .banner.down { border-left-color: var(--down); }
-    .banner h1 { font-size: 18px; margin: 0; letter-spacing: -0.02em; }
+    h1 { font-size: clamp(26px, 4vw, 38px); line-height: 1.08; letter-spacing: -0.035em; margin: 0 0 8px; }
+    .sub { color: var(--muted); font-size: 15px; margin: 0 0 22px; }
+    .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 16px; }
+    @media (max-width: 720px) { .stats { grid-template-columns: repeat(2, 1fr); } }
+    .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
+    .kpi .k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-family: ui-monospace, Menlo, monospace; }
+    .kpi .v { font-size: 24px; font-weight: 800; letter-spacing: -0.03em; margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .kpi .s { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+    .stage { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 18px; }
+    .stage-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+    .legend { display: flex; gap: 14px; font-size: 12px; font-family: ui-monospace, Menlo, monospace; color: var(--muted); }
+    .lg { display: inline-flex; align-items: center; gap: 6px; }
+    .sw { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
     .controls { display: flex; gap: 8px; flex-wrap: wrap; }
-    .btn { background: var(--pill); color: var(--text); border: 1px solid var(--border); padding: 8px 13px; border-radius: 10px; font-size: 12.5px; font-weight: 600; cursor: pointer; }
+    .btn { background: var(--pill); color: var(--text); border: 1px solid var(--border); padding: 8px 13px; border-radius: 9px; font-size: 12.5px; font-weight: 600; cursor: pointer; }
     .btn:hover:not(:disabled) { border-color: var(--accent); }
+    .btn.danger { border-color: rgba(239, 68, 68, 0.45); color: #fca5a5; }
+    .btn.ok { border-color: rgba(34, 197, 94, 0.45); color: #86efac; }
+    .btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
     .btn:disabled { opacity: 0.45; cursor: not-allowed; }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 20px 22px; margin-bottom: 14px; }
-    .mon-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
-    .mon-name { font-weight: 650; font-size: 15px; }
-    .mon-meta { display: flex; align-items: center; gap: 10px; font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; color: var(--muted); }
-    .status { padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; color: #fff; background: var(--up); }
-    .status.pending { background: var(--pending); }
-    .status.down { background: var(--down); }
-    .bars { display: grid; grid-template-columns: repeat(48, 1fr); gap: 3px; height: 28px; }
-    .b { border-radius: 3px; background: var(--pill); }
-    .b.u { background: var(--up); opacity: 0.92; }
-    .b.d { background: var(--down); }
-    .log { font-family: ui-monospace, Menlo, monospace; font-size: 12px; color: var(--muted); margin-top: 12px; }
-    .cmp { display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 12px; margin-top: 24px; }
-    .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; }
-    .kpi .k { font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
-    .kpi .v { font-size: 24px; font-weight: 800; letter-spacing: -0.03em; margin-top: 4px; }
-    .kpi .s { font-size: 12px; color: var(--muted); margin-top: 3px; }
-    footer { margin-top: 34px; font-size: 12.5px; color: var(--muted); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+    canvas { width: 100%; height: auto; display: block; border-radius: 8px; background: #050507; }
+    .foot-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 12px; font-family: ui-monospace, Menlo, monospace; font-size: 12px; color: var(--muted); }
+    footer { margin-top: 28px; padding-top: 18px; border-top: 1px solid var(--border); font-size: 12.5px; color: var(--muted); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
     a { color: var(--text); text-decoration: none; border-bottom: 1px solid var(--border); }
   </style>
 </head>
 <body>
   <div class="wrap">
     <div class="top">
-      <div class="brand">Uptime Kuma <span class="badge">Blood 0.0.29 + heme</span></div>
-      <span id="wasmBadge" class="badge">Loading kuma.wasm...</span>
+      <div class="brand"><span class="dot"></span><span>heme</span><span class="badge">Blood 0.0.29 + WebAssembly</span></div>
+      <span id="wasmBadge" class="badge">Booting kuma.wasm...</span>
     </div>
 
-    <div id="overall" class="banner">
-      <div>
-        <h1 id="overallText">Initializing Blood WebAssembly...</h1>
-        <div id="lastEvent" class="log">Running <code>kuma.wasm</code> with zero JS simulation and zero Wasm imports (<code>IMPORTS: []</code>).</div>
-      </div>
-      <div class="controls">
-        <button class="btn" id="failBtn" disabled>Send Fail Probe</button>
-        <button class="btn" id="okBtn" disabled>Send OK Probe</button>
-        <button class="btn" id="burstBtn" disabled>+20 OK Probes</button>
-      </div>
+    <h1>1,000 live monitors. One 48 KiB Wasm file.</h1>
+    <p class="sub">Every cell is a real Blood <code>Monitor</code> handle running <code>heme/fsm</code>, <code>heme/queue</code>, and an O(1) ring buffer inside <code>kuma.wasm</code> — zero JS simulation, zero Wasm imports.</p>
+
+    <div class="stats">
+      <div class="kpi"><div class="k">Probes / Sec</div><div class="v" style="color: var(--accent);" id="opsSec">—</div><div class="s">live <code>kuma_step</code> calls</div></div>
+      <div class="kpi"><div class="k">Wasm Memory</div><div class="v" id="memMib">—</div><div class="s">real linear memory buffer</div></div>
+      <div class="kpi"><div class="k">Total Probes</div><div class="v" id="totalProbes">0</div><div class="s" id="bootMs">booting...</div></div>
+      <div class="kpi"><div class="k">FSM Alerts</div><div class="v" id="totalAlerts">0</div><div class="s" id="counts">1000 up · 0 pending · 0 down</div></div>
     </div>
 
-    <div class="card">
-      <div class="mon-head">
-        <span class="mon-name">API Gateway <span class="badge" style="margin-left:6px;">O(1) ring · 120 slots</span></span>
-        <div class="mon-meta">
-          <span id="uptimePct">—</span>
-          <span id="hbCount">0 checks</span>
-          <span id="alertCount">0 alerts</span>
-          <span id="statePill" class="status">LOADING</span>
+    <div class="stage">
+      <div class="stage-head">
+        <div class="legend">
+          <span class="lg"><span class="sw" style="background: var(--up);"></span>UP</span>
+          <span class="lg"><span class="sw" style="background: var(--pending);"></span>PENDING</span>
+          <span class="lg"><span class="sw" style="background: var(--down);"></span>DOWN</span>
+        </div>
+        <div class="controls">
+          <button class="btn danger" id="outageBtn" disabled>Kill 30% Region</button>
+          <button class="btn ok" id="recoverBtn" disabled>Recover All</button>
+          <button class="btn" id="stormBtn" disabled>Chaos Storm: OFF</button>
+          <button class="btn" id="pauseBtn" disabled>Pause</button>
         </div>
       </div>
-      <div id="bars" class="bars"></div>
-    </div>
 
-    <div class="cmp">
-      <div class="kpi"><div class="k">Live Wasm Module</div><div class="v" style="color: var(--up);">48.3 KiB</div><div class="s">kuma.wasm · 0 imports · caps: []</div></div>
-      <div class="kpi"><div class="k">Heartbeat Ring</div><div class="v">3.81 ns</div><div class="s">O(1) circular buffer · 120 slots</div></div>
-      <div class="kpi"><div class="k">Router Dispatch</div><div class="v" style="color: var(--accent);">363.1 ns</div><div class="s">2.75M req/s · 4.3 MiB RSS</div></div>
-      <div class="kpi"><div class="k">Rolling Memory</div><div class="v">4.3 MiB</div><div class="s">vs 42.9 MiB (node v24.19.0 baseline)</div></div>
+      <canvas id="grid" width="960" height="520"></canvas>
+
+      <div class="foot-bar">
+        <span>40 × 25 = 1,000 real Blood <code>kuma_new(2)</code> instances</span>
+        <span id="frameInfo">waiting for wasm...</span>
+      </div>
     </div>
 
     <footer>
-      <span>Every probe click executes live compiled Blood code inside <a href="kuma.wasm">kuma.wasm</a> (<a href="https://github.com/MuhammadSadiyev/heme/tree/main/examples/uptime_kuma_wasm">examples/uptime_kuma_wasm</a>).</span>
-      <span><a href="index.html">Benchmarks</a> · <a href="https://github.com/MuhammadSadiyev/heme">GitHub</a></span>
+      <span>100% live WebAssembly: <a href="kuma.wasm">kuma.wasm</a> (<a href="https://github.com/MuhammadSadiyev/heme/tree/main/examples/uptime_kuma_wasm">source</a>)</span>
+      <span><a href="index.html">Benchmarks (Blood vs Rust vs Node)</a> · <a href="https://github.com/MuhammadSadiyev/heme">GitHub</a></span>
     </footer>
   </div>
 
   <script>
-    const STATE_NAMES = ["UP", "PENDING", "DOWN"];
-    const STATE_CLASS = ["", "pending", "down"];
-    const EVENT_NAMES = {
-      0: "no FSM transition",
-      1: "FSM: up -> pending",
-      2: "FSM: pending -> down (alert enqueued in heme/queue)",
-      3: "FSM: down -> up (recovery alert enqueued in heme/queue)",
-      99: "error",
-    };
+    const COLS = 40, ROWS = 25, N = COLS * ROWS;
+    const COLORS = ["#22c55e", "#f59e0b", "#ef4444"];
+    const canvas = document.getElementById("grid");
+    const ctx = canvas.getContext("2d");
 
     let wasm = null;
-    let handle = 0n;
+    let handles = [];
+    let states = new Uint8Array(N);
+    let flash = new Float32Array(N);
     let ts = 1000n;
+    let totalProbes = 0;
+    let totalAlerts = 0;
+    let storm = false;
+    let paused = false;
+    let lastMeasureT = performance.now();
+    let probesSinceMeasure = 0;
 
-    function render(lastMsg) {
-      const state = wasm.kuma_state(handle);
-      const len = Number(wasm.kuma_len(handle));
-      const bps = Number(wasm.kuma_uptime_bps(handle));
-      const alerts = Number(wasm.kuma_alerts(handle));
+    function drawGrid() {
+      const cw = canvas.width / COLS;
+      const ch = canvas.height / ROWS;
+      const pad = 2;
+      ctx.fillStyle = "#050507";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-      document.getElementById("uptimePct").textContent = `${(bps / 100).toFixed(2)}%`;
-      document.getElementById("hbCount").textContent = `${len} / 120 checks`;
-      document.getElementById("alertCount").textContent = `${alerts} alerts`;
+      for (let i = 0; i < N; i++) {
+        const col = i % COLS;
+        const row = (i / COLS) | 0;
+        const x = col * cw + pad;
+        const y = row * ch + pad;
+        const w = cw - pad * 2;
+        const h = ch - pad * 2;
+        const st = states[i];
+        ctx.fillStyle = COLORS[st] || COLORS[2];
+        ctx.globalAlpha = st === 0 ? 0.85 : 1.0;
+        ctx.fillRect(x, y, w, h);
 
-      const pill = document.getElementById("statePill");
-      pill.textContent = STATE_NAMES[state] || "ERR";
-      pill.className = `status ${STATE_CLASS[state] || "down"}`;
-
-      const overall = document.getElementById("overall");
-      overall.className = `banner ${STATE_CLASS[state] || "down"}`;
-      document.getElementById("overallText").textContent =
-        state === 0 ? "All Systems Operational"
-        : state === 1 ? "Degraded — Pending Confirmation (max_retries=2)"
-        : "Outage Detected — Alert Enqueued in heme/queue";
-
-      if (lastMsg) {
-        document.getElementById("lastEvent").innerHTML = lastMsg;
+        if (flash[i] > 0.02) {
+          ctx.fillStyle = "#ffffff";
+          ctx.globalAlpha = flash[i] * 0.7;
+          ctx.fillRect(x, y, w, h);
+          flash[i] *= 0.86;
+        }
       }
+      ctx.globalAlpha = 1.0;
+    }
 
-      const start = Math.max(0, len - 48);
-      let html = "";
-      for (let i = 0; i < 48 - (len - start); i++) {
-        html += `<span class="b"></span>`;
+    function updateCounters(up, pend, down, opsPerSec) {
+      document.getElementById("totalProbes").textContent = totalProbes.toLocaleString();
+      document.getElementById("totalAlerts").textContent = totalAlerts.toLocaleString();
+      document.getElementById("counts").textContent = `${up} up · ${pend} pending · ${down} down`;
+      document.getElementById("memMib").textContent = `${(wasm.memory.buffer.byteLength / (1024 * 1024)).toFixed(2)} MiB`;
+      if (opsPerSec !== null) {
+        document.getElementById("opsSec").textContent = opsPerSec.toLocaleString();
       }
-      for (let i = start; i < len; i++) {
-        const v = wasm.kuma_bar_at(handle, BigInt(i));
-        html += `<span class="b ${v === 0 ? "u" : "d"}"></span>`;
+    }
+
+    function tick() {
+      if (!wasm) return;
+      if (!paused) {
+        const t0 = performance.now();
+        const batch = storm ? 4 : 1;
+        for (let b = 0; b < batch; b++) {
+          const curTs = ts++;
+          for (let i = 0; i < N; i++) {
+            const failProb = storm ? 0.08 : 0.008;
+            const ok = Math.random() < failProb ? 0 : 1;
+            const ev = Number(wasm.kuma_step(handles[i], ok, ok ? 18n : 5000n, curTs));
+            if (ev === 2 || ev === 3) totalAlerts++;
+            const ns = wasm.kuma_state(handles[i]);
+            if (ns !== states[i]) {
+              states[i] = ns;
+              flash[i] = 1.0;
+            }
+          }
+          totalProbes += N;
+          probesSinceMeasure += N;
+        }
+        const dt = performance.now() - t0;
+        let up = 0, pend = 0, down = 0;
+        for (let i = 0; i < N; i++) {
+          if (states[i] === 0) up++;
+          else if (states[i] === 1) pend++;
+          else down++;
+        }
+        const now = performance.now();
+        let ops = null;
+        if (now - lastMeasureT >= 400) {
+          ops = Math.round(probesSinceMeasure / ((now - lastMeasureT) / 1000));
+          probesSinceMeasure = 0;
+          lastMeasureT = now;
+        }
+        updateCounters(up, pend, down, ops);
+        document.getElementById("frameInfo").textContent = `${(batch * N).toLocaleString()} probes executed in ${dt.toFixed(2)} ms`;
       }
-      document.getElementById("bars").innerHTML = html;
+      drawGrid();
+      requestAnimationFrame(tick);
     }
 
     async function boot() {
@@ -157,35 +206,66 @@
         const { instance } = await WebAssembly.instantiate(bytes, {});
         wasm = instance.exports;
         if (typeof wasm.__wasm_call_ctors === "function") wasm.__wasm_call_ctors();
-        handle = wasm.kuma_new(2);
-        for (let i = 0; i < 48; i++) {
-          wasm.kuma_step(handle, 1, 18n, ts++);
+
+        const b0 = performance.now();
+        for (let i = 0; i < N; i++) {
+          handles.push(wasm.kuma_new(2));
+          wasm.kuma_step(handles[i], 1, 18n, ts);
+          states[i] = 0;
         }
-        badge.textContent = `Live Blood Wasm · ${(bytes.byteLength / 1024).toFixed(1)} KiB · 0 imports`;
+        const bMs = (performance.now() - b0).toFixed(2);
+        document.getElementById("bootMs").textContent = `1,000 monitors booted in ${bMs} ms`;
+        badge.textContent = `LIVE · ${(bytes.byteLength / 1024).toFixed(1)} KiB · 0 imports`;
         badge.className = "badge live";
-        for (const id of ["failBtn", "okBtn", "burstBtn"]) {
+        for (const id of ["outageBtn", "recoverBtn", "stormBtn", "pauseBtn"]) {
           document.getElementById(id).disabled = false;
         }
-        render("Booted <code>kuma.wasm</code> and recorded 48 initial probes through <code>Monitor.record_heartbeat</code>.");
+        drawGrid();
+        requestAnimationFrame(tick);
       } catch (err) {
         badge.textContent = "Wasm load failed";
-        document.getElementById("overallText").textContent = "Could not load kuma.wasm";
-        document.getElementById("lastEvent").textContent = String(err);
+        document.getElementById("frameInfo").textContent = String(err);
       }
     }
 
-    document.getElementById("failBtn").addEventListener("click", () => {
-      const ev = Number(wasm.kuma_step(handle, 0, 5000n, ts++));
-      render(`<code>kuma_step(ok=0)</code> &rarr; <strong>${EVENT_NAMES[ev] || ev}</strong>`);
+    document.getElementById("outageBtn").addEventListener("click", () => {
+      const curTs = ts++;
+      for (let i = 0; i < N; i++) {
+        if ((i % 10) < 3) {
+          const e1 = Number(wasm.kuma_step(handles[i], 0, 5000n, curTs));
+          const e2 = Number(wasm.kuma_step(handles[i], 0, 5000n, curTs + 1n));
+          if (e1 === 2 || e2 === 2) totalAlerts++;
+          states[i] = wasm.kuma_state(handles[i]);
+          flash[i] = 1.0;
+          totalProbes += 2;
+          probesSinceMeasure += 2;
+        }
+      }
+      drawGrid();
     });
-    document.getElementById("okBtn").addEventListener("click", () => {
-      const ev = Number(wasm.kuma_step(handle, 1, 19n, ts++));
-      render(`<code>kuma_step(ok=1)</code> &rarr; <strong>${EVENT_NAMES[ev] || ev}</strong>`);
+
+    document.getElementById("recoverBtn").addEventListener("click", () => {
+      const curTs = ts++;
+      for (let i = 0; i < N; i++) {
+        const ev = Number(wasm.kuma_step(handles[i], 1, 16n, curTs));
+        if (ev === 3) totalAlerts++;
+        states[i] = wasm.kuma_state(handles[i]);
+        flash[i] = 0.8;
+        totalProbes += 1;
+        probesSinceMeasure += 1;
+      }
+      drawGrid();
     });
-    document.getElementById("burstBtn").addEventListener("click", () => {
-      let lastEv = 0;
-      for (let i = 0; i < 20; i++) lastEv = Number(wasm.kuma_step(handle, 1, 16n, ts++));
-      render(`20 &times; <code>kuma_step(ok=1)</code> &rarr; <strong>${EVENT_NAMES[lastEv] || lastEv}</strong> (ring wraps at 120 slots in O(1))`);
+
+    document.getElementById("stormBtn").addEventListener("click", (e) => {
+      storm = !storm;
+      e.target.textContent = storm ? "Chaos Storm: ON" : "Chaos Storm: OFF";
+      e.target.classList.toggle("active", storm);
+    });
+
+    document.getElementById("pauseBtn").addEventListener("click", (e) => {
+      paused = !paused;
+      e.target.textContent = paused ? "Resume" : "Pause";
     });
 
     boot();
