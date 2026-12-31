@@ -155,7 +155,7 @@ flowchart BT
 
 - **[`examples/uptime_kuma`](examples/uptime_kuma)** — **Uptime Kuma clone** wiring 12 `heme` packages (`363.1 ns` dispatch · `3.81 ns` O(1) ring buffer · `4.3 MiB` RSS)
 - **[`examples/uptime_kuma_wasm`](examples/uptime_kuma_wasm)** — **Real `wasm32` cdylib** (`48.3 KiB`, `0 imports` — **[Try live in browser →](https://muhammadsadiyev.github.io/heme/kuma.html)**)
-- **[`demos/uptime_kuma_server`](demos/uptime_kuma_server)** — **Live HTTP daemon** using Blood's first-party `http` package (`461.5 KiB` binary · **`5.58 MiB` live RSS**)
+- **[`demos/uptime_kuma_server`](demos/uptime_kuma_server)** — **Live HTTP daemon** using Blood's first-party `http` package (`461.5 KiB` binary · **`20,844 req/s` at `5.65 MiB` RSS vs Node.js `21,971 req/s` at `55.81 MiB` RSS — `9.9×` less RAM**)
 - [`examples/lms`](examples/lms/lms_tests.blood) — `router` + `session` + `paginate` + `db` + `admin`
 - [`examples/saas_api`](examples/saas_api/saas_api_tests.blood) — `config_ext` + `kdf` + `totp` + `webhook` + `middleware` + `openapi`
 - [`examples/clinic_booking`](examples/clinic_booking/clinic_booking_tests.blood) — `fsm` + `queue` + `sse_ws`

@@ -107,6 +107,19 @@
       </div>
     </section>
 
+    <section class="card" style="border-color: rgba(225, 29, 72, 0.45);">
+      <h2>Live HTTP/1.1 Server Race: Blood vs Node.js (10,000 reqs, c=32)</h2>
+      <p class="desc">Same 3 routes (<code>/</code>, <code>/api/status</code>, <code>/healthz</code>), keep-alive JSON responses on the same Windows x64 machine. Both deliver ~21K req/s (~1.25 ms p50) — Blood uses <strong>9.9× less RAM</strong>.</p>
+      <div class="row">
+        <div class="row-head"><span class="lang">Blood 0.0.29 (461.5 KiB binary · 20,844 req/s · p50 1.28 ms)</span><span class="num">5.65 MiB RSS</span></div>
+        <div class="track"><div class="bar blood" style="width: 10.1%;"></div></div>
+      </div>
+      <div class="row">
+        <div class="row-head"><span class="lang">Node.js v24.19.0 (21,971 req/s · p50 1.23 ms)</span><span class="num">55.81 MiB RSS</span></div>
+        <div class="track"><div class="bar node" style="width: 100%;"></div></div>
+      </div>
+    </section>
+
     <section class="card">
       <h2>TokenBucket Rate Limiter (lower is better)</h2>
       <p class="desc">Identical deterministic token-bucket refill check across 1,000,000 iterations.</p>

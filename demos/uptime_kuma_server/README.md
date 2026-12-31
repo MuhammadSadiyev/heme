@@ -17,6 +17,15 @@ Endpoints on `http://127.0.0.1:18080`:
 - `GET /api/status` — JSON monitor status
 - `GET /healthz` — health probe (`ok`)
 
-## Measured Footprint (Windows x64, `--release`)
-- Native binary: **`461.5 KiB`** (`472,576 bytes`)
-- Live serving RSS (`WorkingSet64` after serving `/healthz`, `/api/status`, `/`): **`5.58 MiB`**
+## Measured Footprint & Live HTTP/1.1 Race (Windows x64, `--release`)
+
+10,000 concurrent keep-alive requests (`concurrency=32`) to `GET /api/status` (JSON), same machine (`node race.mjs`):
+
+| Metric | Blood (`uptime_kuma_server.exe`) | Node.js (`v24.19.0`) |
+|---|---:|---:|
+| **Binary / Runtime** | **`461.5 KiB`** | Node.js v24 runtime |
+| **Throughput** | `20,844 req/s` | `21,971 req/s` |
+| **Latency (p50 / p95)** | `1.28 ms` / `2.98 ms` | `1.23 ms` / `2.81 ms` |
+| **Live RSS after 10K reqs** | **`5.65 MiB`** | `55.81 MiB` (**`9.9×` more RAM**) |
+
+Reproduce with `node node_baseline.mjs` + `node race.mjs`.
