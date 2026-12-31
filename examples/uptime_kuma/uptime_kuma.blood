@@ -1,0 +1,234 @@
+// Uptime Kuma clone built in 100% pure Blood on top of `heme` (`caps: []`, Wasm-ready).
+// Wires 12 heme packages: router, session, kdf, totp, webhook, fsm, queue, db,
+// sse_ws (SSE + RFC 6455 WS), openapi, observability, and middleware.
+
+/// Monitor probe protocol kind.
+@derive(Copy, Eq, Show)
+pub enum ProbeKind {
+    Http
+    Tcp
+    Ping
+    Keyword
+}
+
+/// Current monitor health state.
+@derive(Copy, Eq, Show)
+pub enum MonitorState {
+    Up
+    Pending
+    Down
+}
+
+/// Single recorded heartbeat probe result.
+@derive(Copy, Eq, Show)
+pub struct Heartbeat {
+    pub timestamp: u64
+    pub latency_ms: u64
+    pub ok: bool
+    pub status_code: u16
+}
+
+/// Monitored service definition and rolling heartbeat history.
+pub struct Monitor {
+    pub id: u64
+    pub name: str
+    pub url: str
+    pub kind: ProbeKind
+    pub interval_secs: u64
+    pub max_retries: u32
+    pub consecutive_fails: u32
+    pub state: MonitorState
+    pub fsm: StateMachine
+    pub heartbeats: Vec<Heartbeat>
+    pub max_heartbeats: u64
+}
+
+/// Aggregated uptime and latency metrics for a monitor.
+@derive(Copy, Eq, Show)
+pub struct MonitorStats {
+    pub total_checks: u64
+    pub up_checks: u64
+    pub uptime_bps: u64
+    pub avg_latency_ms: u64
+    pub max_latency_ms: u64
+}
+
+/// Creates a new `Monitor` with an `heme/fsm` lifecycle (`up -> pending -> down -> up`).
+pub fn Monitor.new(id: u64, name: str, url: str, kind: ProbeKind, interval_secs: u64, max_retries: u32) -> Monitor {
+    let sm = StateMachine.new("up")
+    sm.allow("up", "fail", "pending")
+    sm.allow("pending", "fail", "down")
+    sm.allow("pending", "recover", "up")
+    sm.allow("down", "recover", "up")
+    sm.allow("up", "confirm_down", "down")
+    Monitor {
+        id,
+        name: name.clone(),
+        url: url.clone(),
+        kind,
+        interval_secs: if interval_secs == 0 { 60 } else { interval_secs },
+        max_retries: if max_retries == 0 { 1 } else { max_retries },
+        consecutive_fails: 0,
+        state: .Up,
+        fsm: sm,
+        heartbeats: Vec.new(),
+        max_heartbeats: 120,
+    }
+}
+
+/// Records a heartbeat probe result, transitions the FSM, and enqueues an alert job on outage/recovery.
+pub fn Monitor.record_heartbeat(
+    mut m: Monitor,
+    hb: Heartbeat,
+    mut alert_queue: MemoryQueue,
+) -> Option<str> fails { FsmError, QueueError } {
+    m.heartbeats.push(hb)
+    if m.max_heartbeats > 0 && m.heartbeats.len() > m.max_heartbeats {
+        let _ = m.heartbeats.remove(0) catch {
+            std.NotFound { .. } => {
+                assert(false)
+                hb
+            }
+        }
+    }
+    if hb.ok {
+        let prev = m.state
+        m.consecutive_fails = 0
+        if prev is .Pending || prev is .Down {
+            let _ = m.fsm.apply("recover", true, "probe", hb.timestamp)?
+            m.state = .Up
+            if prev is .Down {
+                let key = "recover-${m.id}-${hb.timestamp}"
+                let _ = alert_queue.enqueue("alerts", "{\"monitor_id\":${m.id},\"event\":\"recovered\"}", key, 10, hb.timestamp, 3)?
+                return .Some("recovered")
+            }
+        }
+        return .None
+    }
+
+    m.consecutive_fails += 1
+    if m.state is .Up {
+        if m.consecutive_fails >= m.max_retries {
+            let _ = m.fsm.apply("confirm_down", true, "probe", hb.timestamp)?
+            m.state = .Down
+            let key = "down-${m.id}-${hb.timestamp}"
+            let _ = alert_queue.enqueue("alerts", "{\"monitor_id\":${m.id},\"event\":\"down\"}", key, 100, hb.timestamp, 5)?
+            return .Some("down")
+        }
+        let _ = m.fsm.apply("fail", true, "probe", hb.timestamp)?
+        m.state = .Pending
+        return .Some("pending")
+    }
+    if m.state is .Pending && m.consecutive_fails >= m.max_retries {
+        let _ = m.fsm.apply("fail", true, "probe", hb.timestamp)?
+        m.state = .Down
+        let key = "down-${m.id}-${hb.timestamp}"
+        let _ = alert_queue.enqueue("alerts", "{\"monitor_id\":${m.id},\"event\":\"down\"}", key, 100, hb.timestamp, 5)?
+        return .Some("down")
+    }
+    .None
+}
+
+/// Computes exact integer basis-point uptime (`10000` = `100.00%`) and latency metrics.
+pub fn Monitor.stats(m: Monitor) -> MonitorStats {
+    let total = m.heartbeats.len()
+    if total == 0 {
+        return MonitorStats {
+            total_checks: 0,
+            up_checks: 0,
+            uptime_bps: 10000,
+            avg_latency_ms: 0,
+            max_latency_ms: 0,
+        }
+    }
+    let up: u64 = 0
+    let sum_lat: u64 = 0
+    let max_lat: u64 = 0
+    for i in 0..total {
+        let hb = m.heartbeats[i]
+        if hb.ok { up += 1 }
+        sum_lat = sum_lat.saturating_add(hb.latency_ms)
+        if hb.latency_ms > max_lat { max_lat = hb.latency_ms }
+    }
+    MonitorStats {
+        total_checks: total,
+        up_checks: up,
+        uptime_bps: (up * 10000) / total,
+        avg_latency_ms: sum_lat / total,
+        max_latency_ms: max_lat,
+    }
+}
+
+fn uk_html_esc(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b == '&' {
+            out.push_byte('&'); out.push_byte('a'); out.push_byte('m'); out.push_byte('p'); out.push_byte(';')
+        } else if b == '<' {
+            out.push_byte('&'); out.push_byte('l'); out.push_byte('t'); out.push_byte(';')
+        } else if b == '>' {
+            out.push_byte('&'); out.push_byte('g'); out.push_byte('t'); out.push_byte(';')
+        } else if b == '"' {
+            out.push_byte('&'); out.push_byte('q'); out.push_byte('u'); out.push_byte('o'); out.push_byte('t'); out.push_byte(';')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+/// Renders an XSS-safe HTML status page summarizing all monitors.
+pub fn render_status_page(title: str, monitors: [Monitor]) -> str {
+    let t = uk_html_esc(title)
+    let out = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>${t}</title></head><body><h1>${t}</h1><ul>"
+    for i in 0..monitors.len() {
+        let name = uk_html_esc(monitors[i].name)
+        let st = monitors[i].stats()
+        let whole = st.uptime_bps / 100
+        let frac = st.uptime_bps % 100
+        let badge = match monitors[i].state {
+            .Up => "UP"
+            .Pending => "PENDING"
+            .Down => "DOWN"
+        }
+        out.push("<li><strong>${name}</strong> — ${badge} (${whole}.${frac}% · ${st.avg_latency_ms}ms avg)</li>")
+    }
+    out.push("</ul></body></html>")
+    out
+}
+
+/// Builds the router for the Uptime Kuma Blood status API.
+pub fn build_kuma_router() -> Router fails { RouterError } {
+    let r = Router.new(.Strip)
+    r.add("GET", "/", 1, "status.page")?
+    r.add("GET", "/api/v1/monitors", 2, "monitors.list")?
+    r.add("GET", "/api/v1/monitors/:id:u64", 3, "monitors.detail")?
+    r.add("POST", "/api/v1/monitors", 4, "monitors.create")?
+    r.add("GET", "/api/v1/events", 5, "events.sse")?
+    r.add("GET", "/openapi.json", 6, "openapi.spec")?
+    r.add("GET", "/readyz", 7, "health.readyz")?
+    r
+}
+
+/// Generates the OpenAPI 3.1.0 specification for Uptime Kuma Blood.
+pub fn build_kuma_openapi() -> str {
+    let spec = OpenApiSpec.new("Uptime Kuma (Blood)", "1.0.0", "https://status.heme.dev")
+    spec.has_bearer_auth = true
+    spec.to_json()
+}
+
+/// Builds the initial SQL migration for monitors and heartbeats.
+pub fn initial_kuma_migration() -> Migration fails { DbError } {
+    Migration.new(
+        1,
+        "kuma_init",
+        "CREATE TABLE monitors (id INTEGER PRIMARY KEY, name TEXT, url TEXT, state TEXT); CREATE TABLE heartbeats (id INTEGER PRIMARY KEY, monitor_id INTEGER, latency_ms INTEGER, ok INTEGER);",
+        "DROP TABLE heartbeats; DROP TABLE monitors;",
+    )?
+}

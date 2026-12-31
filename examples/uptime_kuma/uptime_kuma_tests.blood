@@ -1,0 +1,69 @@
+// End-to-end integration tests for the Uptime Kuma Blood clone (12 heme packages wired together).
+
+test "Uptime Kuma lifecycle: heartbeats, outage FSM, alert queue, signed webhook, SSE/WS, HTML" {
+    let q = MemoryQueue.new(10, 120)
+    let mon = Monitor.new(1, "API Gateway", "https://api.heme.dev/healthz", .Http, 30, 2)
+
+    assert(mon.record_heartbeat(Heartbeat { timestamp: 100, latency_ms: 18, ok: true, status_code: 200 }, mut q)? == .None)
+    assert(mon.record_heartbeat(Heartbeat { timestamp: 130, latency_ms: 22, ok: true, status_code: 200 }, mut q)? == .None)
+    assert(mon.state == .Up)
+
+    // First failure -> pending
+    assert(mon.record_heartbeat(Heartbeat { timestamp: 160, latency_ms: 5000, ok: false, status_code: 503 }, mut q)? == .Some("pending"))
+    assert(mon.state == .Pending)
+
+    // Second consecutive failure -> down + alert queued
+    assert(mon.record_heartbeat(Heartbeat { timestamp: 190, latency_ms: 5000, ok: false, status_code: 503 }, mut q)? == .Some("down"))
+    assert(mon.state == .Down)
+
+    let job_id = q.lease_next(190, 30)
+    assert(job_id is .Some(_))
+
+    // Sign alert webhook with HMAC-SHA256
+    let alert_sig = build_outbound_signature("kuma_alert_secret", 190, "{\"monitor_id\":1,\"event\":\"down\"}", "down-1-190")?
+    verify_generic("kuma_alert_secret", alert_sig.timestamp, "{\"monitor_id\":1,\"event\":\"down\"}", alert_sig.signature, 195, Tolerance.default())?
+
+    // Recovery -> up + recovery alert queued
+    assert(mon.record_heartbeat(Heartbeat { timestamp: 220, latency_ms: 20, ok: true, status_code: 200 }, mut q)? == .Some("recovered"))
+    assert(mon.state == .Up)
+
+    let st = mon.stats()
+    assert(st.total_checks == 5)
+    assert(st.up_checks == 3)
+    assert(st.uptime_bps == 6000)
+
+    // Live SSE + RFC 6455 WebSocket update
+    let sse = encode_sse_event(SseEvent { id: "220", event: "heartbeat", data: "up", retry_ms: .None })?
+    assert(sse.len() > 20)
+    let ws = encode_ws_frame(true, .Text, "up")
+    let (wf, _) = decode_ws_frame(ws, 1024)?
+    let want: [u8] = "up"
+    assert(wf.payload.view_of() == want)
+
+    // Status page HTML
+    let mons: Vec<Monitor> = Vec.new()
+    mons.push(mon)
+    let html = render_status_page("heme Status", mons)
+    assert(html.len() > 80)
+}
+
+test "Uptime Kuma routing, auth (Argon2id + TOTP), OpenAPI 3.1, and DB migration" {
+    let r = build_kuma_router()?
+    match r.dispatch("GET", "/api/v1/monitors/42") {
+        .Found { handler_id, .. } => assert(handler_id == 3)
+        _ => assert(false)
+    }
+
+    let phc = hash_argon2id("Admin-Pass-2027!", "0123456789abcdef", Argon2idConfig.insecure_test_only())?
+    assert(verify_phc("Admin-Pass-2027!", phc)?)
+
+    let code = totp_str("12345678901234567890", 1234567890, 30, .Sha1, 6)?
+    assert(totp_verify_no_replay("12345678901234567890", 1234567890, 30, .Sha1, 6, code, 1, .None)? is .Some(_))
+
+    let oa = build_kuma_openapi()
+    let _parsed = std.json.decode<std.json.Value>(oa)?
+
+    let m = initial_kuma_migration()?
+    let all: [Migration; 1] = [m]
+    assert(plan_pending_migrations(all, [], [])?.len() == 1)
+}

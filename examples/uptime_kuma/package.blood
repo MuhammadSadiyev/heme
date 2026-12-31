@@ -1,0 +1,19 @@
+Package {
+    name: "example_uptime_kuma"
+    version: "1.0.0"
+    caps: []
+    deps: [
+        Dep { name: "fsm" },
+        Dep { name: "queue" },
+        Dep { name: "sse_ws" },
+        Dep { name: "router" },
+        Dep { name: "session" },
+        Dep { name: "kdf" },
+        Dep { name: "totp" },
+        Dep { name: "webhook" },
+        Dep { name: "db" },
+        Dep { name: "openapi" },
+        Dep { name: "observability" },
+        Dep { name: "middleware" },
+    ]
+}

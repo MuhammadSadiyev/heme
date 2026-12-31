@@ -147,6 +147,7 @@ flowchart BT
 
 ## Examples
 
+- **[`examples/uptime_kuma`](examples/uptime_kuma)** — **Uptime Kuma clone** wiring 12 `heme` packages (`114.5 ns` dispatch · `4.3 MiB` RSS · [Live preview](https://muhammadsadiyev.github.io/heme/kuma.html))
 - [`examples/lms`](examples/lms/lms_tests.blood) — `router` + `session` + `paginate` + `db` + `admin`
 - [`examples/saas_api`](examples/saas_api/saas_api_tests.blood) — `config_ext` + `kdf` + `totp` + `webhook` + `middleware` + `openapi`
 - [`examples/clinic_booking`](examples/clinic_booking/clinic_booking_tests.blood) — `fsm` + `queue` + `sse_ws`

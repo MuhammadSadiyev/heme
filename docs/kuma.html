@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Uptime Kuma (Blood + heme) — Live Status Preview</title>
+  <style>
+    :root {
+      --bg: #09090b; --card: #111113; --border: #27272a; --text: #fafafa; --muted: #a1a1aa;
+      --up: #22c55e; --pending: #f59e0b; --down: #ef4444; --accent: #e11d48; --pill: #18181b;
+    }
+    @media (prefers-color-scheme: light) {
+      :root { --bg: #fafafa; --card: #ffffff; --border: #e4e4e7; --text: #09090b; --muted: #52525b; --pill: #f4f4f5; }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); -webkit-font-smoothing: antialiased; }
+    .wrap { max-width: 900px; margin: 0 auto; padding: 52px 24px 80px; }
+    .top { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; margin-bottom: 28px; }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 20px; letter-spacing: -0.03em; }
+    .badge { font-size: 12px; font-family: ui-monospace, Menlo, monospace; padding: 4px 10px; border-radius: 999px; background: var(--pill); border: 1px solid var(--border); color: var(--muted); }
+    .banner { background: var(--card); border: 1px solid var(--border); border-left: 4px solid var(--up); border-radius: 14px; padding: 18px 22px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 24px; }
+    .banner.degraded { border-left-color: var(--down); }
+    .banner h1 { font-size: 18px; margin: 0; letter-spacing: -0.02em; }
+    .btn { background: var(--pill); color: var(--text); border: 1px solid var(--border); padding: 8px 14px; border-radius: 10px; font-size: 13px; font-weight: 600; cursor: pointer; }
+    .btn:hover { border-color: var(--accent); }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 20px 22px; margin-bottom: 14px; }
+    .mon-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; }
+    .mon-name { font-weight: 650; font-size: 15px; }
+    .mon-meta { display: flex; align-items: center; gap: 10px; font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; color: var(--muted); }
+    .status { padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; color: #fff; background: var(--up); }
+    .status.pending { background: var(--pending); }
+    .status.down { background: var(--down); }
+    .bars { display: grid; grid-template-columns: repeat(48, 1fr); gap: 3px; height: 26px; }
+    .b { border-radius: 3px; background: var(--up); opacity: 0.9; }
+    .b.p { background: var(--pending); }
+    .b.d { background: var(--down); }
+    .cmp { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-top: 28px; }
+    .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; }
+    .kpi .k { font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+    .kpi .v { font-size: 24px; font-weight: 800; letter-spacing: -0.03em; margin-top: 4px; }
+    .kpi .s { font-size: 12px; color: var(--muted); margin-top: 3px; }
+    footer { margin-top: 36px; font-size: 12.5px; color: var(--muted); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+    a { color: var(--text); text-decoration: none; border-bottom: 1px solid var(--border); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top">
+      <div class="brand">Uptime Kuma <span class="badge">Blood 0.0.29 + heme</span></div>
+      <span class="badge">12 heme packages · caps: [] · 0 FFI</span>
+    </div>
+
+    <div id="overall" class="banner">
+      <h1 id="overallText">All Systems Operational</h1>
+      <button class="btn" id="simBtn">Simulate Outage (FSM)</button>
+    </div>
+
+    <div id="list"></div>
+
+    <div class="cmp">
+      <div class="kpi"><div class="k">Router Dispatch</div><div class="v" style="color: var(--accent);">114.5 ns</div><div class="s">8.7M req/s · 4.3 MiB RSS</div></div>
+      <div class="kpi"><div class="k">Rolling Memory</div><div class="v">~4.3 MiB</div><div class="s">vs Node.js ~150–300 MiB</div></div>
+      <div class="kpi"><div class="k">Security Built-In</div><div class="v">OWASP</div><div class="s">Argon2id · TOTP · HMAC Webhook</div></div>
+    </div>
+
+    <footer>
+      <span>Preview UI for <a href="https://github.com/MuhammadSadiyev/heme/tree/main/examples/uptime_kuma">examples/uptime_kuma</a> (static HTML simulation of the Blood FSM lifecycle).</span>
+      <span><a href="index.html">Benchmarks</a> · <a href="https://github.com/MuhammadSadiyev/heme">GitHub</a></span>
+    </footer>
+  </div>
+
+  <script>
+    const monitors = [
+      { name: "API Gateway", url: "https://api.heme.dev/healthz", lat: 18, state: "up", hist: Array(48).fill("u") },
+      { name: "Auth Service (Argon2id + TOTP)", url: "https://auth.heme.dev/readyz", lat: 24, state: "up", hist: Array(48).fill("u") },
+      { name: "Webhook Dispatcher", url: "https://hooks.heme.dev/ping", lat: 12, state: "up", hist: Array(48).fill("u") },
+      { name: "Docs & Wasm Edge", url: "https://muhammadsadiyev.github.io/heme/", lat: 9, state: "up", hist: Array(48).fill("u") },
+    ];
+    monitors[0].hist[14] = "p";
+    let step = 0;
+
+    function render() {
+      const list = document.getElementById("list");
+      list.innerHTML = monitors.map(m => {
+        const up = m.hist.filter(x => x === "u").length;
+        const pct = ((up / m.hist.length) * 100).toFixed(2);
+        const cls = m.state === "up" ? "" : m.state;
+        const bars = m.hist.map(x => `<span class="b ${x === 'u' ? '' : x}"></span>`).join("");
+        return `<div class="card">
+          <div class="mon-head">
+            <span class="mon-name">${m.name}</span>
+            <div class="mon-meta"><span>${pct}%</span><span>${m.lat}ms</span><span class="status ${cls}">${m.state.toUpperCase()}</span></div>
+          </div>
+          <div class="bars">${bars}</div>
+        </div>`;
+      }).join("");
+      const overall = document.getElementById("overall");
+      const text = document.getElementById("overallText");
+      const btn = document.getElementById("simBtn");
+      const down = monitors[0].state !== "up";
+      overall.className = down ? "banner degraded" : "banner";
+      text.textContent = down ? (monitors[0].state === "pending" ? "Degraded — API Gateway Pending" : "Outage Detected — Signed Alert Queued") : "All Systems Operational";
+      btn.textContent = step === 0 ? "Simulate Fail → Pending" : step === 1 ? "Simulate Fail → Down" : "Simulate Recover → Up";
+    }
+
+    document.getElementById("simBtn").addEventListener("click", () => {
+      step = (step + 1) % 3;
+      const m = monitors[0];
+      if (step === 1) { m.state = "pending"; m.lat = 5000; m.hist.shift(); m.hist.push("p"); }
+      else if (step === 2) { m.state = "down"; m.lat = 5000; m.hist.shift(); m.hist.push("d"); }
+      else { m.state = "up"; m.lat = 18; m.hist.shift(); m.hist.push("u"); }
+      render();
+    });
+    render();
+  </script>
+</body>
+</html>

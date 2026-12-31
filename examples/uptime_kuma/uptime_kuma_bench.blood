@@ -1,0 +1,36 @@
+// Benchmarks for Uptime Kuma Blood hot paths.
+
+pub fn bench_kuma_record_heartbeat(mut b: std.perf.Bencher) -> u64 {
+    let q = MemoryQueue.new(10, 120)
+    let mon = Monitor.new(1, "API", "https://api.heme.dev", .Http, 30, 3)
+    let ts: u64 = 1000
+    let acc: u64 = 0
+    while b.step() {
+        let _ = mon.record_heartbeat(Heartbeat { timestamp: ts, latency_ms: 15, ok: true, status_code: 200 }, mut q) catch {
+            FsmError.InvalidTransition | FsmError.GuardRejected | QueueError.EmptyPayload | QueueError.DuplicateIdempotencyKey | QueueError.JobNotFound => {
+                assert(false)
+                .None
+            }
+        }
+        ts += 30
+        acc = acc.wrapping_add(1)
+    }
+    acc
+}
+
+pub fn bench_kuma_router_dispatch(mut b: std.perf.Bencher) -> u64 {
+    let r = build_kuma_router() catch {
+        RouterError.InvalidPattern | RouterError.DuplicateRoute | RouterError.ConflictingParam | RouterError.WildcardNotLast | RouterError.UnknownRouteName | RouterError.MissingParam | RouterError.InvalidParamType => {
+            assert(false)
+            Router.new(.Strip)
+        }
+    }
+    let acc: u64 = 0
+    while b.step() {
+        match r.dispatch("GET", "/api/v1/monitors/42") {
+            .Found { handler_id, .. } => { acc = acc.wrapping_add(handler_id) }
+            _ => {}
+        }
+    }
+    acc
+}
