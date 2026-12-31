@@ -2,7 +2,7 @@
 
 Standalone live HTTP server demo built on Blood `v0.0.29`'s first-party `http` package (`caps: [Clock, Fs, Net, Process, Random, Scheduler]`).
 
-> This demo lives in `demos/` (outside the root `workspace.blood`) so all 30 core `heme` packages stay strictly **`caps: []`**, zero-FFI, and Wasm-ready.
+> This demo lives in `demos/` (outside the root `workspace.blood`) so all 30 core `heme` packages stay strictly **`caps: []`**, zero-FFI, and Wasm-ready. Because Blood `v0.0.29` forbids `../` workspace members outside a workspace root, this daemon uses Blood's `http` package standalone rather than importing `packages/*`.
 
 ## Run
 

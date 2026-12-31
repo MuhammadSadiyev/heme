@@ -66,16 +66,52 @@ pub fn WireLimits.default() -> WireLimits {
     }
 }
 
-fn ad_slice_str(raw: [u8], start: u64, end: u64) -> str {
+fn ad_has_ctrl(raw: [u8], start: u64, end: u64) -> bool {
+    for i in start..end {
+        let b = raw[i]
+        if b == 0 || b == '\r' || b == '\n' {
+            return true
+        }
+    }
+    false
+}
+
+fn ad_has_chunked_token(val: str) -> bool {
+    let raw: [u8] = val
+    let pos: u64 = 0
+    while pos <= raw.len() {
+        let comma = pos
+        while comma < raw.len() && raw[comma] != ',' {
+            comma += 1
+        }
+        let (s, e) = ad_trim(raw, pos, comma)
+        if e - s == 7 {
+            let match_ok = (raw[s] == 'c' || raw[s] == 'C')
+                && (raw[s + 1] == 'h' || raw[s + 1] == 'H')
+                && (raw[s + 2] == 'u' || raw[s + 2] == 'U')
+                && (raw[s + 3] == 'n' || raw[s + 3] == 'N')
+                && (raw[s + 4] == 'k' || raw[s + 4] == 'K')
+                && (raw[s + 5] == 'e' || raw[s + 5] == 'E')
+                && (raw[s + 6] == 'd' || raw[s + 6] == 'D')
+            if match_ok {
+                return true
+            }
+        }
+        if comma == raw.len() {
+            break
+        }
+        pos = comma + 1
+    }
+    false
+}
+
+fn ad_slice_str(raw: [u8], start: u64, end: u64) -> str fails { AdapterError } {
     let out = std.bytes.Bytes.with_capacity(end - start)
     for i in start..end {
         out.push_byte(raw[i])
     }
     out.to_str() catch {
-        std.Malformed { .. } => {
-            assert(false)
-            ""
-        }
+        std.Malformed { .. } => { fail .MalformedRequestLine }
     }
 }
 
@@ -252,7 +288,7 @@ pub fn parse_http1_request(raw: [u8], limits: WireLimits) -> WireRequest fails {
     if sp2 <= sp1 + 1 || sp2 >= rl_end {
         fail .MalformedRequestLine
     }
-    let method = ad_slice_str(raw, 0, sp1)
+    let method = ad_slice_str(raw, 0, sp1)?
     if !ad_is_valid_method(method) {
         fail .UnsupportedMethod
     }
@@ -261,7 +297,7 @@ pub fn parse_http1_request(raw: [u8], limits: WireLimits) -> WireRequest fails {
     if target_len > limits.max_uri_bytes {
         fail .UriTooLong
     }
-    let version = ad_slice_str(raw, sp2 + 1, rl_end)
+    let version = ad_slice_str(raw, sp2 + 1, rl_end)?
     if version != "HTTP/1.1" && version != "HTTP/1.0" {
         fail .UnsupportedVersion
     }
@@ -276,9 +312,9 @@ pub fn parse_http1_request(raw: [u8], limits: WireLimits) -> WireRequest fails {
             q_idx = i
         }
     }
-    let path = ad_slice_str(raw, target_start, q_idx)
+    let path = ad_slice_str(raw, target_start, q_idx)?
     let raw_query = if q_idx < sp2 {
-        ad_slice_str(raw, q_idx + 1, sp2)
+        ad_slice_str(raw, q_idx + 1, sp2)?
     } else {
         ""
     }
@@ -305,15 +341,15 @@ pub fn parse_http1_request(raw: [u8], limits: WireLimits) -> WireRequest fails {
         if headers.len() >= limits.max_headers {
             fail .HeaderTooLarge
         }
-        let (vs, ve) = ad_trim(raw, colon + 1, nl)
-        for i in vs..ve {
-            let b = raw[i]
-            if b == 0 || b == '\r' || b == '\n' {
-                fail .HeaderInjection
-            }
+        if ad_has_ctrl(raw, pos, colon) {
+            fail .HeaderInjection
         }
-        let hname = ad_slice_str(raw, pos, colon)
-        let hval = ad_slice_str(raw, vs, ve)
+        let (vs, ve) = ad_trim(raw, colon + 1, nl)
+        if ad_has_ctrl(raw, vs, ve) {
+            fail .HeaderInjection
+        }
+        let hname = ad_slice_str(raw, pos, colon)?
+        let hval = ad_slice_str(raw, vs, ve)?
         let hlen = colon - pos
         let f0 = raw[pos]
         if hlen == 4 && (f0 == 'h' || f0 == 'H') && ad_eq_ci(hname, "host") {
@@ -331,7 +367,7 @@ pub fn parse_http1_request(raw: [u8], limits: WireLimits) -> WireRequest fails {
             }
             content_len_opt = .Some(cl)
         } else if hlen == 17 && (f0 == 't' || f0 == 'T') && ad_eq_ci(hname, "transfer-encoding") {
-            if ad_eq_ci(hval, "chunked") {
+            if ad_has_chunked_token(hval) {
                 is_chunked = true
             }
         } else if hlen == 10 && (f0 == 'c' || f0 == 'C') && ad_eq_ci(hname, "connection") {
@@ -380,8 +416,12 @@ pub fn parse_http1_request(raw: [u8], limits: WireLimits) -> WireRequest fails {
     }
 }
 
-/// Serializes a `WireResponse` to HTTP/1.1 wire bytes, enforcing CRLF header safety.
+/// Serializes a `WireResponse` to HTTP/1.1 wire bytes, enforcing CRLF header and reason safety.
 pub fn encode_http1_response(resp: WireResponse, keep_alive: bool) -> Vec<u8> fails { AdapterError } {
+    let rb: [u8] = resp.reason
+    if ad_has_ctrl(rb, 0, rb.len()) {
+        fail .HeaderInjection
+    }
     let conn = if keep_alive { "keep-alive" } else { "close" }
     let head = "HTTP/1.1 ${resp.status} ${resp.reason}\r\n"
     for i in 0..resp.headers.len() {
@@ -435,7 +475,14 @@ pub fn resolve_client_ip(forwarded_for: str, trusted_proxies: [str], peer_ip: st
         }
         let (s, e) = ad_trim(raw, pos, comma)
         if e > s {
-            hops.push(ad_slice_str(raw, s, e))
+            let hop_opt: Option<str> = try {
+                .Some(ad_slice_str(raw, s, e)?)
+            } catch {
+                AdapterError.MalformedRequestLine | AdapterError.UnsupportedMethod | AdapterError.UnsupportedVersion | AdapterError.MissingHostHeader | AdapterError.DuplicateContentLength | AdapterError.InvalidContentLength | AdapterError.InvalidChunkedBody | AdapterError.HeaderTooLarge | AdapterError.BodyTooLarge | AdapterError.UriTooLong | AdapterError.HeaderInjection | AdapterError.IncompleteRequest => .None
+            }
+            if hop_opt is .Some(hop) {
+                hops.push(hop)
+            }
         }
         if comma == raw.len() {
             break

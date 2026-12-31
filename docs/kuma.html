@@ -4,6 +4,10 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Uptime Kuma (Blood + heme) — Live WebAssembly Demo</title>
+  <meta property="og:title" content="Uptime Kuma (Blood + heme) — Live 48.3 KiB Wasm Demo" />
+  <meta property="og:description" content="Zero-import compiled Blood wasm32 module running an O(1) heartbeat ring buffer, FSM, and alert queue directly in your browser." />
+  <meta property="og:image" content="https://raw.githubusercontent.com/MuhammadSadiyev/heme/main/assets/social-preview.png" />
+  <meta name="twitter:card" content="summary_large_image" />
   <style>
     :root {
       --bg: #09090b; --card: #111113; --border: #27272a; --text: #fafafa; --muted: #a1a1aa;
@@ -127,7 +131,7 @@
       document.getElementById("overallText").textContent =
         state === 0 ? "All Systems Operational"
         : state === 1 ? "Degraded — Pending Confirmation (max_retries=2)"
-        : "Outage Detected — Signed Alert Enqueued";
+        : "Outage Detected — Alert Enqueued in heme/queue";
 
       if (lastMsg) {
         document.getElementById("lastEvent").innerHTML = lastMsg;

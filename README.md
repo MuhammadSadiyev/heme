@@ -79,9 +79,9 @@ Apples-to-apples measurements (`blood bench -O3`, LLVM 23) against zero-dependen
 
 | Workload | `heme` (`-O3`) | `rustc -O` | Node.js (`v24.19.0`) | Notes |
 |---|---:|---:|---:|---|
-| `Peak RSS (RAM)` | **4.3 MiB** | — | `42.9 MiB` | **10.0× less RAM** than Node.js |
+| `Peak RSS (RAM)` | **4.3 MiB** | `4.85 MiB` | `42.9 MiB` | **10.0× less RAM** than Node.js |
 | `middleware / token_bucket` | `2.49 ns` | **`0.87 ns`** | `9.70 ns` | Deterministic refill |
-| `http_core / header_set_get` | **`98.68 ns`** | `211.33 ns` | `409.46 ns` | CRLF/NUL validation in all 3 |
+| `http_core / header_set_get` | **`98.68 ns`** | `211.33 ns` | `409.46 ns` | CRLF/NUL in all 3 (Rust `HashMap` uses SipHash-1-3) |
 | `adapter_http / parse_http1_get` | `1,084.5 ns` | **`203.94 ns`** | `2,248.60 ns` | Owned `WireHeader` allocs vs Rust zero-copy `&str` |
 | `adapter_http / encode_http1` | `606.2 ns` | **`466.86 ns`** | `1,545.90 ns` | Materialized UTF-8 bytes + CRLF check |
 | `hash / xxh3_128_64k` | **20.74 GiB/s** | — | — | 64 KiB SIMD buffer |
@@ -99,7 +99,7 @@ flowchart BT
     A["API Layer (5): session · di_schema · openapi · config_ext · testkit"]
     B["Backend (4): paginate · db · queue · fsm"]
     O["Ops & DX (4): observability · admin · sse_ws · cli"]
-    E["Examples (5): uptime_kuma · lms · saas_api · clinic_booking · inventory_xlsx"]
+    E["Examples (6): uptime_kuma · uptime_kuma_wasm · lms · saas_api · clinic_booking · inventory_xlsx"]
     F --> S & H
     S & H --> A
     A --> B --> O --> E

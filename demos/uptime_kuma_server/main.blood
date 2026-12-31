@@ -1,6 +1,7 @@
 // Standalone live HTTP daemon demo built with Blood's first-party `http` package.
-// Demonstrates real socket serving alongside `heme`'s pure `caps: []` web primitives.
-// Keep `packages/*` strictly `caps: []` — this demo lives outside the root workspace.
+// Lives in `demos/` outside the root workspace so all 30 core `heme` packages stay
+// strictly `caps: []` and Wasm-ready. (Blood v0.0.29 forbids `../` workspace members,
+// so this minimal daemon demonstrates live socket serving with Blood `http` directly.)
 
 layer KumaServer: http.App {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {

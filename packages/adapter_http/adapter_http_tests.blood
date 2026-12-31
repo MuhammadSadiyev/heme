@@ -67,3 +67,75 @@ test "Serialize HTTP/1.1 response with Content-Length and trusted-proxy IP check
     assert(resolve_client_ip("203.0.113.9, 198.51.100.7, 10.0.0.2", proxies, "10.0.0.1") == "198.51.100.7")
     assert(resolve_client_ip("203.0.113.9", proxies, "198.51.100.42") == "198.51.100.42")
 }
+
+test "Reject invalid UTF-8, reason CRLF, header-name NUL, and gzip+chunked smuggling" {
+    // 1. Invalid UTF-8 byte 0xFF in path returns MalformedRequestLine instead of panicking
+    let bad_utf8: Vec<u8> = Vec.new()
+    let pfx: [u8] = "GET /"
+    for b in pfx { bad_utf8.push(b) }
+    bad_utf8.push(0xFF)
+    let sfx: [u8] = " HTTP/1.1\r\nHost: a\r\n\r\n"
+    for b in sfx { bad_utf8.push(b) }
+    let utf8_err = false
+    let _ = parse_http1_request(bad_utf8.view_of(), WireLimits.default()) catch {
+        AdapterError.MalformedRequestLine => {
+            utf8_err = true
+            WireRequest { method: "", path: "", raw_query: "", version: "", keep_alive: false, headers: Vec.new(), body: Vec.new() }
+        }
+        AdapterError.UnsupportedMethod | AdapterError.UnsupportedVersion | AdapterError.MissingHostHeader | AdapterError.DuplicateContentLength | AdapterError.InvalidContentLength | AdapterError.InvalidChunkedBody | AdapterError.HeaderTooLarge | AdapterError.BodyTooLarge | AdapterError.UriTooLong | AdapterError.HeaderInjection | AdapterError.IncompleteRequest => {
+            assert(false)
+            WireRequest { method: "", path: "", raw_query: "", version: "", keep_alive: false, headers: Vec.new(), body: Vec.new() }
+        }
+    }
+    assert(utf8_err)
+
+    // 2. CRLF in response reason phrase fails with HeaderInjection
+    let bad_resp = WireResponse { status: 200, reason: "OK\r\nX-Evil: 1", headers: Vec.new(), body: Vec.new() }
+    let reason_err = false
+    let _ = encode_http1_response(bad_resp, false) catch {
+        AdapterError.HeaderInjection => {
+            reason_err = true
+            Vec<u8>.new()
+        }
+        AdapterError.MalformedRequestLine | AdapterError.UnsupportedMethod | AdapterError.UnsupportedVersion | AdapterError.MissingHostHeader | AdapterError.DuplicateContentLength | AdapterError.InvalidContentLength | AdapterError.InvalidChunkedBody | AdapterError.HeaderTooLarge | AdapterError.BodyTooLarge | AdapterError.UriTooLong | AdapterError.IncompleteRequest => {
+            assert(false)
+            Vec<u8>.new()
+        }
+    }
+    assert(reason_err)
+
+    // 3. NUL byte in header name fails with HeaderInjection
+    let bad_hdr_raw: Vec<u8> = Vec.new()
+    let h1: [u8] = "GET / HTTP/1.1\r\nHost: a\r\nX"
+    for b in h1 { bad_hdr_raw.push(b) }
+    bad_hdr_raw.push(0x00)
+    let h2: [u8] = "Bad: 1\r\n\r\n"
+    for b in h2 { bad_hdr_raw.push(b) }
+    let name_err = false
+    let _ = parse_http1_request(bad_hdr_raw.view_of(), WireLimits.default()) catch {
+        AdapterError.HeaderInjection => {
+            name_err = true
+            WireRequest { method: "", path: "", raw_query: "", version: "", keep_alive: false, headers: Vec.new(), body: Vec.new() }
+        }
+        AdapterError.MalformedRequestLine | AdapterError.UnsupportedMethod | AdapterError.UnsupportedVersion | AdapterError.MissingHostHeader | AdapterError.DuplicateContentLength | AdapterError.InvalidContentLength | AdapterError.InvalidChunkedBody | AdapterError.HeaderTooLarge | AdapterError.BodyTooLarge | AdapterError.UriTooLong | AdapterError.IncompleteRequest => {
+            assert(false)
+            WireRequest { method: "", path: "", raw_query: "", version: "", keep_alive: false, headers: Vec.new(), body: Vec.new() }
+        }
+    }
+    assert(name_err)
+
+    // 4. Transfer-Encoding: gzip, chunked + Content-Length fails with DuplicateContentLength
+    let multi_te = "POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"
+    let te_err = false
+    let _ = parse_http1_request(multi_te, WireLimits.default()) catch {
+        AdapterError.DuplicateContentLength => {
+            te_err = true
+            WireRequest { method: "", path: "", raw_query: "", version: "", keep_alive: false, headers: Vec.new(), body: Vec.new() }
+        }
+        AdapterError.MalformedRequestLine | AdapterError.UnsupportedMethod | AdapterError.UnsupportedVersion | AdapterError.MissingHostHeader | AdapterError.InvalidContentLength | AdapterError.InvalidChunkedBody | AdapterError.HeaderTooLarge | AdapterError.BodyTooLarge | AdapterError.UriTooLong | AdapterError.HeaderInjection | AdapterError.IncompleteRequest => {
+            assert(false)
+            WireRequest { method: "", path: "", raw_query: "", version: "", keep_alive: false, headers: Vec.new(), body: Vec.new() }
+        }
+    }
+    assert(te_err)
+}
