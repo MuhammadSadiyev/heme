@@ -22,7 +22,7 @@ All three runtimes enforce the same `Host` requirement, CRLF/NUL validation, and
 
 ```powershell
 node benchmarks/showdown/showdown.mjs
-rustc -O benchmarks/showdown/showdown.rs -o target/showdown_rs.exe && ./target/showdown_rs.exe
+rustc -O benchmarks/showdown/showdown.rs -o target/showdown_rs.exe; ./target/showdown_rs.exe
 blood bench packages/middleware
 blood bench packages/adapter_http
 blood bench packages/http_core
