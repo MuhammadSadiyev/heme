@@ -18,7 +18,7 @@
   <a href="https://github.com/MuhammadSadiyev/heme/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/release-v1.0.0-e11d48?style=flat-square" alt="Release v1.0.0"></a>
   <a href="https://github.com/MuhammadSadiyev/heme/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/MuhammadSadiyev/heme/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
   <img src="https://img.shields.io/badge/Blood-0.0.29-18181b?style=flat-square" alt="Blood 0.0.29">
-  <img src="https://img.shields.io/badge/tests-142%2F142-16a34a?style=flat-square" alt="142/142 Tests">
+  <img src="https://img.shields.io/badge/tests-144%2F144-16a34a?style=flat-square" alt="144/144 Tests">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-475569?style=flat-square" alt="MIT"></a>
 </p>
 
@@ -68,18 +68,19 @@ test "heme quick start" {
 
 ## Benchmarks
 
-Measured with `blood bench` (`-O3`, LLVM 23) against zero-dependency pure-`std` Rust scripts (`rustc -O`):
+Apples-to-apples measurements (`blood bench -O3`, LLVM 23) against zero-dependency pure-`std` Rust (`rustc 1.98.1 -O`) and Node.js (`v24.19.0`) on the same Windows x64 machine — identical `Host`, CRLF/NUL, and smuggling checks plus materialized UTF-8 buffers.
 
-| Workload | `heme` | `rustc -O` baseline | Notes |
-|---|---:|---:|---|
-| `hash / xxh3_128_64k` | **20.74 GiB/s** | — | 64 KiB SIMD buffer |
-| `middleware / token_bucket` | **1.24 ns** | `5.77 ns` | Deterministic refill |
-| `http_core / header_set_get` | **97.85 ns** | `810.4 ns` | Rust uses `HashMap` |
-| `password / hibp_query` | **112.5 ns** | `1,753.1 ns` | Naive allocating Rust SHA-1 |
-| `adapter_http / encode_http1` | **158.7 ns** | `313.2 ns` | CRLF-checked encoder |
-| `adapter_http / parse_http1_get` | **329.0 ns** | `450.7 ns` | Rust is slice-only |
-| `router / dispatch_static` (50) | **574.2 ns** | `594.4 ns` | Rust is linear scan |
-| `kdf / owasp_19m` | **17.8 ms** | — | 19 MiB, `t=2`, `23.3 MiB` RSS |
+**[Live interactive showdown →](https://muhammadsadiyev.github.io/heme/)** · [Reproducible source](benchmarks/showdown/)
+
+| Workload | `heme` (`-O3`) | `rustc -O` | Node.js (`v24.19.0`) | Notes |
+|---|---:|---:|---:|---|
+| `Peak RSS (RAM)` | **4.3 MiB** | — | `42.9 MiB` | **10.0× less RAM** than Node.js |
+| `middleware / token_bucket` | `2.49 ns` | **`0.87 ns`** | `9.70 ns` | Deterministic refill |
+| `http_core / header_set_get` | **`98.68 ns`** | `211.33 ns` | `409.46 ns` | CRLF/NUL validation in all 3 |
+| `adapter_http / parse_http1_get` | `996.0 ns` | **`203.94 ns`** | `2,248.60 ns` | `Host`, smuggling (CL+TE), CRLF, size limits |
+| `adapter_http / encode_http1` | `663.6 ns` | **`466.86 ns`** | `1,545.90 ns` | Materialized UTF-8 bytes + CRLF check |
+| `hash / xxh3_128_64k` | **20.74 GiB/s** | — | — | 64 KiB SIMD buffer |
+| `kdf / owasp_19m` | **17.8 ms** | — | — | 19 MiB, `t=2`, `23.3 MiB` RSS |
 
 ---
 
@@ -93,7 +94,7 @@ flowchart BT
     A["API Layer (5): session · di_schema · openapi · config_ext · testkit"]
     B["Backend (4): paginate · db · queue · fsm"]
     O["Ops & DX (4): observability · admin · sse_ws · cli"]
-    E["Examples (4): lms · saas_api · clinic_booking · inventory_xlsx"]
+    E["Examples (5): uptime_kuma · lms · saas_api · clinic_booking · inventory_xlsx"]
     F --> S & H
     S & H --> A
     A --> B --> O --> E
@@ -147,7 +148,7 @@ flowchart BT
 
 ## Examples
 
-- **[`examples/uptime_kuma`](examples/uptime_kuma)** — **Uptime Kuma clone** wiring 12 `heme` packages (`114.5 ns` dispatch · `4.3 MiB` RSS · [Live preview](https://muhammadsadiyev.github.io/heme/kuma.html))
+- **[`examples/uptime_kuma`](examples/uptime_kuma)** — **Uptime Kuma clone** wiring 12 `heme` packages (`363.1 ns` dispatch · `3.81 ns` O(1) ring buffer · `4.3 MiB` RSS · [UI simulation preview](https://muhammadsadiyev.github.io/heme/kuma.html))
 - [`examples/lms`](examples/lms/lms_tests.blood) — `router` + `session` + `paginate` + `db` + `admin`
 - [`examples/saas_api`](examples/saas_api/saas_api_tests.blood) — `config_ext` + `kdf` + `totp` + `webhook` + `middleware` + `openapi`
 - [`examples/clinic_booking`](examples/clinic_booking/clinic_booking_tests.blood) — `fsm` + `queue` + `sse_ws`
