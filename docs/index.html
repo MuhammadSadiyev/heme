@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>heme — Blood vs Rust vs Node.js Showdown</title>
+  <style>
+    :root {
+      --bg: #09090b;
+      --card: #111113;
+      --border: #27272a;
+      --text: #fafafa;
+      --muted: #a1a1aa;
+      --blood: #e11d48;
+      --rust: #f97316;
+      --node: #22c55e;
+      --pill: #18181b;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #fafafa;
+        --card: #ffffff;
+        --border: #e4e4e7;
+        --text: #09090b;
+        --muted: #52525b;
+        --pill: #f4f4f5;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+    .wrap { max-width: 960px; margin: 0 auto; padding: 64px 24px 88px; }
+    header { margin-bottom: 48px; }
+    .brand { display: flex; align-items: center; gap: 12px; font-weight: 800; font-size: 22px; letter-spacing: -0.03em; margin-bottom: 18px; }
+    .dot { width: 10px; height: 10px; border-radius: 999px; background: var(--blood); }
+    h1 { font-size: clamp(32px, 5vw, 48px); line-height: 1.08; letter-spacing: -0.04em; margin: 0 0 14px; }
+    .sub { color: var(--muted); font-size: 17px; max-width: 680px; margin: 0; }
+    .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 22px; }
+    .chip { background: var(--pill); border: 1px solid var(--border); padding: 6px 12px; border-radius: 999px; font-size: 12.5px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin: 36px 0; }
+    .stat { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 20px; }
+    .stat .label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+    .stat .value { font-size: 30px; font-weight: 800; letter-spacing: -0.03em; margin-top: 6px; }
+    .stat .note { font-size: 12.5px; color: var(--muted); margin-top: 4px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 28px; margin-bottom: 20px; }
+    .card h2 { font-size: 18px; margin: 0 0 6px; letter-spacing: -0.02em; }
+    .card p.desc { color: var(--muted); font-size: 13.5px; margin: 0 0 22px; }
+    .row { margin-bottom: 18px; }
+    .row:last-child { margin-bottom: 0; }
+    .row-head { display: flex; justify-content: space-between; font-size: 13px; margin-bottom: 6px; }
+    .row-head .lang { font-weight: 600; }
+    .row-head .num { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); }
+    .track { height: 10px; background: var(--pill); border-radius: 999px; overflow: hidden; }
+    .bar { height: 100%; border-radius: 999px; }
+    .bar.blood { background: var(--blood); }
+    .bar.rust { background: var(--rust); }
+    .bar.node { background: var(--node); }
+    footer { margin-top: 48px; padding-top: 24px; border-top: 1px solid var(--border); color: var(--muted); font-size: 13px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; }
+    a { color: var(--text); text-decoration: none; border-bottom: 1px solid var(--border); }
+    a:hover { border-color: var(--blood); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand"><span class="dot"></span><span>heme</span></div>
+      <h1>Blood vs Rust vs Node.js</h1>
+      <p class="sub">Real, reproducible back-to-back measurements on the same machine. Zero FFI, <code>caps: []</code>, Wasm-ready. Lower latency and memory are better.</p>
+      <div class="chips">
+        <span class="chip">blood 0.0.29 (-O3, LLVM 23)</span>
+        <span class="chip">rustc 1.98.1 (-O)</span>
+        <span class="chip">node v24.19.0 (V8)</span>
+        <span class="chip">Windows x64</span>
+      </div>
+    </header>
+
+    <section class="grid">
+      <div class="stat">
+        <div class="label">TokenBucket Winner</div>
+        <div class="value" style="color: var(--blood);">3.53 ns</div>
+        <div class="note">1.96× faster than Rust · 2.65× vs Node</div>
+      </div>
+      <div class="stat">
+        <div class="label">Peak RAM (RSS)</div>
+        <div class="value">4.3 MiB</div>
+        <div class="note">9.7× smaller than Node.js (41.6 MiB)</div>
+      </div>
+      <div class="stat">
+        <div class="label">Core Packages</div>
+        <div class="value">30 / 30</div>
+        <div class="note">All compile to wasm32 (--release)</div>
+      </div>
+      <div class="stat">
+        <div class="label">Linux CI Tests</div>
+        <div class="value">142 / 142</div>
+        <div class="note">Passing in 23s on GitHub Actions</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>TokenBucket Rate Limiter (lower is better)</h2>
+      <p class="desc">Identical deterministic token-bucket refill check across 1,000,000 iterations.</p>
+      <div class="row">
+        <div class="row-head"><span class="lang">Blood (heme/middleware)</span><span class="num">3.53 ns/iter</span></div>
+        <div class="track"><div class="bar blood" style="width: 37.8%;"></div></div>
+      </div>
+      <div class="row">
+        <div class="row-head"><span class="lang">Rust (rustc 1.98.1 -O)</span><span class="num">6.92 ns/iter</span></div>
+        <div class="track"><div class="bar rust" style="width: 74.1%;"></div></div>
+      </div>
+      <div class="row">
+        <div class="row-head"><span class="lang">Node.js (v24.19.0)</span><span class="num">9.34 ns/iter</span></div>
+        <div class="track"><div class="bar node" style="width: 100%;"></div></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>HeaderMap Set &amp; Lookup (lower is better)</h2>
+      <p class="desc">Blood validates CRLF/NUL injection. Rust uses std::collections::HashMap. Node uses JS Map (no CRLF check).</p>
+      <div class="row">
+        <div class="row-head"><span class="lang">Node.js (Map, no CRLF check)</span><span class="num">100.02 ns/iter</span></div>
+        <div class="track"><div class="bar node" style="width: 14.5%;"></div></div>
+      </div>
+      <div class="row">
+        <div class="row-head"><span class="lang">Blood (heme/http_core, CRLF-safe)</span><span class="num">327.1 ns/iter</span></div>
+        <div class="track"><div class="bar blood" style="width: 47.3%;"></div></div>
+      </div>
+      <div class="row">
+        <div class="row-head"><span class="lang">Rust (std::collections::HashMap)</span><span class="num">691.43 ns/iter</span></div>
+        <div class="track"><div class="bar rust" style="width: 100%;"></div></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>HTTP/1.1 GET Parse (lower is better)</h2>
+      <p class="desc">Blood enforces Host requirement, smuggling rejection, CRLF validation, and size limits. Rust &amp; Node perform minimal slice splitting.</p>
+      <div class="row">
+        <div class="row-head"><span class="lang">Rust (slice-only)</span><span class="num">442.01 ns/iter</span></div>
+        <div class="track"><div class="bar rust" style="width: 42.2%;"></div></div>
+      </div>
+      <div class="row">
+        <div class="row-head"><span class="lang">Node.js (slice-only)</span><span class="num">924.80 ns/iter</span></div>
+        <div class="track"><div class="bar node" style="width: 88.2%;"></div></div>
+      </div>
+      <div class="row">
+        <div class="row-head"><span class="lang">Blood (heme/adapter_http, full checks)</span><span class="num">1,048.3 ns/iter</span></div>
+        <div class="track"><div class="bar blood" style="width: 100%;"></div></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Peak Memory RSS (lower is better)</h2>
+      <p class="desc">Resident set size measured during HTTP/middleware benchmark execution.</p>
+      <div class="row">
+        <div class="row-head"><span class="lang">Blood (heme native binary)</span><span class="num">4.3 MiB</span></div>
+        <div class="track"><div class="bar blood" style="width: 10.3%;"></div></div>
+      </div>
+      <div class="row">
+        <div class="row-head"><span class="lang">Node.js (v24.19.0 runtime)</span><span class="num">41.6 MiB</span></div>
+        <div class="track"><div class="bar node" style="width: 100%;"></div></div>
+      </div>
+    </section>
+
+    <footer>
+      <span>Reproducible source: <a href="https://github.com/MuhammadSadiyev/heme/tree/main/benchmarks/showdown">benchmarks/showdown/</a></span>
+      <span><a href="https://github.com/MuhammadSadiyev/heme">GitHub</a> · <a href="https://github.com/MuhammadSadiyev/heme/releases/tag/v1.0.0">v1.0.0</a></span>
+    </footer>
+  </div>
+</body>
+</html>
