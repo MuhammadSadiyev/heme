@@ -22,6 +22,11 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-475569?style=flat-square" alt="MIT"></a>
 </p>
 
+<p>
+  <a href="https://muhammadsadiyev.github.io/heme/kuma.html"><strong>Live Blood Wasm Demo (48.3 KiB) &rarr;</strong></a> &nbsp;&middot;&nbsp;
+  <a href="https://muhammadsadiyev.github.io/heme/"><strong>Benchmarks &rarr;</strong></a>
+</p>
+
 </div>
 
 ---
@@ -77,8 +82,8 @@ Apples-to-apples measurements (`blood bench -O3`, LLVM 23) against zero-dependen
 | `Peak RSS (RAM)` | **4.3 MiB** | — | `42.9 MiB` | **10.0× less RAM** than Node.js |
 | `middleware / token_bucket` | `2.49 ns` | **`0.87 ns`** | `9.70 ns` | Deterministic refill |
 | `http_core / header_set_get` | **`98.68 ns`** | `211.33 ns` | `409.46 ns` | CRLF/NUL validation in all 3 |
-| `adapter_http / parse_http1_get` | `996.0 ns` | **`203.94 ns`** | `2,248.60 ns` | `Host`, smuggling (CL+TE), CRLF, size limits |
-| `adapter_http / encode_http1` | `663.6 ns` | **`466.86 ns`** | `1,545.90 ns` | Materialized UTF-8 bytes + CRLF check |
+| `adapter_http / parse_http1_get` | `1,084.5 ns` | **`203.94 ns`** | `2,248.60 ns` | Owned `WireHeader` allocs vs Rust zero-copy `&str` |
+| `adapter_http / encode_http1` | `606.2 ns` | **`466.86 ns`** | `1,545.90 ns` | Materialized UTF-8 bytes + CRLF check |
 | `hash / xxh3_128_64k` | **20.74 GiB/s** | — | — | 64 KiB SIMD buffer |
 | `kdf / owasp_19m` | **17.8 ms** | — | — | 19 MiB, `t=2`, `23.3 MiB` RSS |
 
@@ -148,7 +153,9 @@ flowchart BT
 
 ## Examples
 
-- **[`examples/uptime_kuma`](examples/uptime_kuma)** — **Uptime Kuma clone** wiring 12 `heme` packages (`363.1 ns` dispatch · `3.81 ns` O(1) ring buffer · `4.3 MiB` RSS · [UI simulation preview](https://muhammadsadiyev.github.io/heme/kuma.html))
+- **[`examples/uptime_kuma`](examples/uptime_kuma)** — **Uptime Kuma clone** wiring 12 `heme` packages (`363.1 ns` dispatch · `3.81 ns` O(1) ring buffer · `4.3 MiB` RSS)
+- **[`examples/uptime_kuma_wasm`](examples/uptime_kuma_wasm)** — **Real `wasm32` cdylib** (`48.3 KiB`, `0 imports` — **[Try live in browser →](https://muhammadsadiyev.github.io/heme/kuma.html)**)
+- **[`demos/uptime_kuma_server`](demos/uptime_kuma_server)** — **Live HTTP daemon** using Blood's first-party `http` package (`461.5 KiB` binary · **`5.58 MiB` live RSS**)
 - [`examples/lms`](examples/lms/lms_tests.blood) — `router` + `session` + `paginate` + `db` + `admin`
 - [`examples/saas_api`](examples/saas_api/saas_api_tests.blood) — `config_ext` + `kdf` + `totp` + `webhook` + `middleware` + `openapi`
 - [`examples/clinic_booking`](examples/clinic_booking/clinic_booking_tests.blood) — `fsm` + `queue` + `sse_ws`
@@ -162,4 +169,9 @@ flowchart BT
   <a href="CHANGELOG.md">Changelog</a> ·
   <a href="ROADMAP.md">Roadmap</a> ·
   <a href="LICENSE">MIT</a>
+<p>
+  <a href="https://muhammadsadiyev.github.io/heme/kuma.html"><strong>Live Blood Wasm Demo (48.3 KiB) &rarr;</strong></a> &nbsp;&middot;&nbsp;
+  <a href="https://muhammadsadiyev.github.io/heme/"><strong>Benchmarks &rarr;</strong></a>
+</p>
+
 </div>

@@ -1,0 +1,36 @@
+// Standalone live HTTP daemon demo built with Blood's first-party `http` package.
+// Demonstrates real socket serving alongside `heme`'s pure `caps: []` web primitives.
+// Keep `packages/*` strictly `caps: []` — this demo lives outside the root workspace.
+
+layer KumaServer: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/", 1u32)?
+        b.add(http.Method.Get, "/api/status", 2u32)?
+        b.add(http.Method.Get, "/healthz", 3u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        match http.unmatched_response(req) {
+            .Some(r) => return r
+            .None => {}
+        }
+        match req.route_id {
+            1u32 => {
+                let page = "<!doctype html><html><head><meta charset='utf-8'><title>Uptime Kuma (Blood)</title></head><body style='font-family:sans-serif;background:#09090b;color:#fafafa;padding:48px'><h1>Uptime Kuma — Live Blood HTTP Daemon</h1><p>Status: <strong style='color:#22c55e'>All Systems Operational</strong></p><p><a style='color:#e11d48' href='/api/status'>/api/status</a> &middot; <a style='color:#e11d48' href='/healthz'>/healthz</a></p></body></html>"
+                http.Response.text(200u16, page).with_content_type("text/html; charset=utf-8")
+            }
+            2u32 => {
+                let json = "{\"status\":\"ok\",\"runtime\":\"blood-0.0.29\",\"monitors\":[{\"id\":1,\"name\":\"API Gateway\",\"state\":\"up\",\"uptime_pct\":100.0},{\"id\":2,\"name\":\"Auth Service\",\"state\":\"up\",\"uptime_pct\":100.0}]}"
+                http.Response.text(200u16, json).with_content_type("application/json")
+            }
+            3u32 => http.Response.ok("ok")
+            _ => http.Response.text(404u16, "not found")
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    provide { KumaServer } {
+        http.serve(18080u16)?
+    }
+}

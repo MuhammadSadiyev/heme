@@ -15,8 +15,8 @@ All three runtimes enforce the same `Host` requirement, CRLF/NUL validation, and
 | **Peak RSS (RAM)** | **`4.3 MiB`** | — | `42.9 MiB` | Blood uses **10.0× less RAM** than Node.js |
 | **`token_bucket_check`** | `2.49 ns` (p95 `3.91`) | **`0.87 ns`** | `9.70 ns` | Identical deterministic token-bucket refill |
 | **`header_set_get`** | **`98.68 ns`** (p95 `109.3`) | `211.33 ns` | `409.46 ns` | CRLF/NUL validation in all 3; Rust `HashMap`, Node `Map` |
-| **`parse_http1_get`** | `996.0 ns` (p95 `1,307.4`) | **`203.94 ns`** | `2,248.60 ns` | Full `Host`, smuggling (CL+TE), CRLF/NUL, and size checks |
-| **`encode_http1_response`** | `663.6 ns` (p95 `783.9`) | **`466.86 ns`** | `1,545.90 ns` | Materialized UTF-8 byte buffer + CRLF/NUL checks |
+| **`parse_http1_get`** | `1,084.5 ns` (p95 `1,715.6`) | **`203.94 ns`** | `2,248.60 ns` | Owned `WireHeader` allocs vs Rust zero-copy `&str`; full `Host`/CL+TE/CRLF checks |
+| **`encode_http1_response`** | `606.2 ns` (p95 `1,166.9`) | **`466.86 ns`** | `1,545.90 ns` | Materialized UTF-8 byte buffer + CRLF/NUL checks |
 
 ## Reproduce
 

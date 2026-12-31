@@ -1,0 +1,122 @@
+// Real wasm32-unknown-unknown cdylib wrapper around `examples/uptime_kuma`.
+// Exposes the live Blood Monitor, O(1) circular ring buffer, heme/fsm lifecycle,
+// and heme/queue alert counter directly to docs/kuma.html.
+
+struct KumaBox {
+    monitor: Monitor
+    alerts: MemoryQueue
+    alert_count: u64
+}
+
+@export("kuma_new")
+pub fn kuma_new(max_retries: u32) -> u64 {
+    let m = Monitor.new(1, "API Gateway", "https://api.heme.dev/healthz", .Http, 60, max_retries)
+    let q = MemoryQueue.new(5, 300)
+    let b = KumaBox { monitor: m, alerts: q, alert_count: 0 }
+    match std.hot.try_box_new(b) {
+        .Ok(h) => h
+        .Err(_) => 0
+    }
+}
+
+/// Records one real heartbeat probe through `Monitor.record_heartbeat`.
+/// Returns: 0 = no transition, 1 = pending, 2 = down, 3 = recovered, 99 = error.
+@export("kuma_step")
+pub fn kuma_step(handle: u64, ok: u32, latency_ms: u64, ts: u64) -> u64 {
+    let hb = Heartbeat {
+        timestamp: ts,
+        latency_ms,
+        ok: ok != 0,
+        status_code: if ok != 0 { 200 } else { 503 },
+    }
+    let out = std.hot.try_with_box_mut<KumaBox, u64>(handle, |mut b| {
+        let ev = b.monitor.record_heartbeat(hb, mut b.alerts) catch {
+            FsmError.InvalidTransition | FsmError.GuardRejected => return 99
+            QueueError.EmptyPayload | QueueError.DuplicateIdempotencyKey | QueueError.JobNotFound => return 98
+        }
+        match ev {
+            .None => 0
+            .Some("pending") => 1
+            .Some("down") => {
+                b.alert_count += 1
+                2
+            }
+            .Some("recovered") => {
+                b.alert_count += 1
+                3
+            }
+            .Some(_) => 0
+        }
+    })
+    match out {
+        .Some(code) => code
+        .None => 99
+    }
+}
+
+/// Returns current FSM state: 0 = Up, 1 = Pending, 2 = Down, 99 = invalid handle.
+@export("kuma_state")
+pub fn kuma_state(handle: u64) -> u32 {
+    let out = std.hot.try_with_box<KumaBox, u32>(handle, |b| {
+        match b.monitor.state {
+            .Up => 0
+            .Pending => 1
+            .Down => 2
+        }
+    })
+    match out {
+        .Some(s) => s
+        .None => 99
+    }
+}
+
+@export("kuma_len")
+pub fn kuma_len(handle: u64) -> u64 {
+    match std.hot.try_with_box<KumaBox, u64>(handle, |b| b.monitor.heartbeats.len()) {
+        .Some(n) => n
+        .None => 0
+    }
+}
+
+@export("kuma_uptime_bps")
+pub fn kuma_uptime_bps(handle: u64) -> u64 {
+    match std.hot.try_with_box<KumaBox, u64>(handle, |b| b.monitor.stats().uptime_bps) {
+        .Some(bps) => bps
+        .None => 0
+    }
+}
+
+/// Returns oldest-to-newest slot `idx` from the O(1) circular ring buffer.
+/// 0 = Up, 1 = Down/Fail, 3 = empty/out-of-range.
+@export("kuma_bar_at")
+pub fn kuma_bar_at(handle: u64, idx: u64) -> u32 {
+    let out = std.hot.try_with_box<KumaBox, u32>(handle, |b| {
+        let n = b.monitor.heartbeats.len()
+        if idx >= n {
+            return 3
+        }
+        let pos = if b.monitor.max_heartbeats > 0 && n >= b.monitor.max_heartbeats {
+            (b.monitor.hb_head + idx) % n
+        } else {
+            idx
+        }
+        if b.monitor.heartbeats[pos].ok { 0 } else { 1 }
+    })
+    match out {
+        .Some(v) => v
+        .None => 3
+    }
+}
+
+@export("kuma_alerts")
+pub fn kuma_alerts(handle: u64) -> u64 {
+    match std.hot.try_with_box<KumaBox, u64>(handle, |b| b.alert_count) {
+        .Some(n) => n
+        .None => 0
+    }
+}
+
+@export("kuma_drop")
+pub fn kuma_drop(handle: u64) -> u32 {
+    if std.hot.try_box_drop<KumaBox>(handle) { 1 } else { 0 }
+}

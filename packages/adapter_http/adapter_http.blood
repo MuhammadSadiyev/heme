@@ -256,34 +256,34 @@ pub fn parse_http1_request(raw: [u8], limits: WireLimits) -> WireRequest fails {
     if !ad_is_valid_method(method) {
         fail .UnsupportedMethod
     }
-    let target_len = sp2 - (sp1 + 1)
+    let target_start = sp1 + 1
+    let target_len = sp2 - target_start
     if target_len > limits.max_uri_bytes {
         fail .UriTooLong
     }
-    let target = ad_slice_str(raw, sp1 + 1, sp2)
     let version = ad_slice_str(raw, sp2 + 1, rl_end)
     if version != "HTTP/1.1" && version != "HTTP/1.0" {
         fail .UnsupportedVersion
     }
 
-    let tb: [u8] = target
-    let q_idx: u64 = tb.len()
-    for i in 0..tb.len() {
-        if tb[i] == 0 || tb[i] == '\r' || tb[i] == '\n' {
+    let q_idx: u64 = sp2
+    for i in target_start..sp2 {
+        let b = raw[i]
+        if b == 0 || b == '\r' || b == '\n' {
             fail .MalformedRequestLine
         }
-        if tb[i] == '?' && q_idx == tb.len() {
+        if b == '?' && q_idx == sp2 {
             q_idx = i
         }
     }
-    let path = ad_slice_str(tb, 0, q_idx)
-    let raw_query = if q_idx < tb.len() {
-        ad_slice_str(tb, q_idx + 1, tb.len())
+    let path = ad_slice_str(raw, target_start, q_idx)
+    let raw_query = if q_idx < sp2 {
+        ad_slice_str(raw, q_idx + 1, sp2)
     } else {
         ""
     }
 
-    let headers: Vec<WireHeader> = Vec.new()
+    let headers: Vec<WireHeader> = Vec.with_capacity(8)
     let has_host = false
     let content_len_opt: Option<u64> = .None
     let is_chunked = false
@@ -306,17 +306,19 @@ pub fn parse_http1_request(raw: [u8], limits: WireLimits) -> WireRequest fails {
             fail .HeaderTooLarge
         }
         let (vs, ve) = ad_trim(raw, colon + 1, nl)
-        let hname = ad_slice_str(raw, pos, colon)
-        let hval = ad_slice_str(raw, vs, ve)
-        let hb: [u8] = hval
-        for b in hb {
+        for i in vs..ve {
+            let b = raw[i]
             if b == 0 || b == '\r' || b == '\n' {
                 fail .HeaderInjection
             }
         }
-        if ad_eq_ci(hname, "host") {
+        let hname = ad_slice_str(raw, pos, colon)
+        let hval = ad_slice_str(raw, vs, ve)
+        let hlen = colon - pos
+        let f0 = raw[pos]
+        if hlen == 4 && (f0 == 'h' || f0 == 'H') && ad_eq_ci(hname, "host") {
             has_host = true
-        } else if ad_eq_ci(hname, "content-length") {
+        } else if hlen == 14 && (f0 == 'c' || f0 == 'C') && ad_eq_ci(hname, "content-length") {
             if content_len_opt is .Some(_) {
                 fail .DuplicateContentLength
             }
@@ -328,11 +330,11 @@ pub fn parse_http1_request(raw: [u8], limits: WireLimits) -> WireRequest fails {
                 fail .BodyTooLarge
             }
             content_len_opt = .Some(cl)
-        } else if ad_eq_ci(hname, "transfer-encoding") {
+        } else if hlen == 17 && (f0 == 't' || f0 == 'T') && ad_eq_ci(hname, "transfer-encoding") {
             if ad_eq_ci(hval, "chunked") {
                 is_chunked = true
             }
-        } else if ad_eq_ci(hname, "connection") {
+        } else if hlen == 10 && (f0 == 'c' || f0 == 'C') && ad_eq_ci(hname, "connection") {
             if ad_eq_ci(hval, "close") {
                 keep_alive = false
             } else if ad_eq_ci(hval, "keep-alive") {

@@ -1,6 +1,7 @@
 .blood/
 *.exe
 *.wasm
+!docs/kuma.wasm
 *.pdb
 *.obj
 *.o

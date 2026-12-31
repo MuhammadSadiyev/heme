@@ -1,0 +1,22 @@
+Package {
+    name: "example_uptime_kuma_wasm"
+    version: "1.0.0"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "kuma_new",
+            "kuma_step",
+            "kuma_state",
+            "kuma_len",
+            "kuma_uptime_bps",
+            "kuma_bar_at",
+            "kuma_alerts",
+            "kuma_drop",
+        ]
+    }
+    deps: [
+        Dep { name: "example_uptime_kuma" },
+        Dep { name: "fsm" },
+        Dep { name: "queue" },
+    ]
+}
