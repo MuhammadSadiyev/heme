@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>1,000 Live Uptime Monitors in 48 KiB Blood WebAssembly</title>
-  <meta property="og:title" content="1,000 Live Uptime Monitors in 48.3 KiB Blood Wasm" />
-  <meta property="og:description" content="Real zero-import Blood wasm32 module running 1,000 independent FSM + O(1) ring-buffer monitors at 700K+ probes/sec directly in your browser." />
+  <title>1,000 Blood FSM Engines in 48.3 KiB WebAssembly</title>
+  <meta property="og:title" content="1,000 Blood FSM Engines in 48.3 KiB Wasm" />
+  <meta property="og:description" content="Real zero-import Blood wasm32 module running 1,000 independent FSM + O(1) ring-buffer handles. Synthetic probes (zero I/O): ~60K–240K/s in browser rAF, 732K/s in Node.js Wasm bench." />
   <meta property="og:image" content="https://raw.githubusercontent.com/MuhammadSadiyev/heme/main/assets/social-preview.png" />
   <meta name="twitter:card" content="summary_large_image" />
   <style>
@@ -60,8 +60,8 @@
       <span id="wasmBadge" class="badge">Booting kuma.wasm...</span>
     </div>
 
-    <h1>1,000 live monitors. One 48 KiB Wasm file.</h1>
-    <p class="sub">Every cell is a real Blood <code>Monitor</code> handle running <code>heme/fsm</code>, <code>heme/queue</code>, and an O(1) ring buffer inside <code>kuma.wasm</code> — zero JS simulation, zero Wasm imports.</p>
+    <h1>1,000 Blood FSM engines. One 48 KiB Wasm file.</h1>
+    <p class="sub">Each cell is a real Blood <code>Monitor</code> handle running <code>heme/fsm</code>, <code>heme/queue</code>, and an O(1) ring buffer inside <code>kuma.wasm</code> (<code>IMPORTS: []</code>). Probes are synthetic (<code>Math.random()</code>, zero TCP/DNS I/O) to stress-test Wasm state transitions live.</p>
 
     <div class="stats">
       <div class="kpi"><div class="k">Probes / Sec</div><div class="v" style="color: var(--accent);" id="opsSec">—</div><div class="s">live <code>kuma_step</code> calls</div></div>
@@ -88,7 +88,7 @@
       <canvas id="grid" width="960" height="520"></canvas>
 
       <div class="foot-bar">
-        <span>40 × 25 = 1,000 real Blood <code>kuma_new(2)</code> instances</span>
+        <span>40 × 25 = 1,000 Blood <code>kuma_new(2)</code> handles · synthetic probes (no network I/O)</span>
         <span id="frameInfo">waiting for wasm...</span>
       </div>
     </div>

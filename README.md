@@ -18,12 +18,12 @@
   <a href="https://github.com/MuhammadSadiyev/heme/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/release-v1.0.0-e11d48?style=flat-square" alt="Release v1.0.0"></a>
   <a href="https://github.com/MuhammadSadiyev/heme/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/MuhammadSadiyev/heme/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
   <img src="https://img.shields.io/badge/Blood-0.0.29-18181b?style=flat-square" alt="Blood 0.0.29">
-  <img src="https://img.shields.io/badge/tests-144%2F144-16a34a?style=flat-square" alt="144/144 Tests">
+  <img src="https://img.shields.io/badge/tests-145%2F145-16a34a?style=flat-square" alt="145/145 Tests">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-475569?style=flat-square" alt="MIT"></a>
 </p>
 
 <p>
-  <a href="https://muhammadsadiyev.github.io/heme/kuma.html"><strong>1,000 Live Monitors in 48.3 KiB Blood Wasm &rarr;</strong></a> &nbsp;&middot;&nbsp;
+  <a href="https://muhammadsadiyev.github.io/heme/kuma.html"><strong>1,000 Blood FSM Engines in 48.3 KiB Wasm &rarr;</strong></a> &nbsp;&middot;&nbsp;
   <a href="https://muhammadsadiyev.github.io/heme/"><strong>Benchmarks &rarr;</strong></a>
 </p>
 
@@ -170,7 +170,7 @@ flowchart BT
   <a href="ROADMAP.md">Roadmap</a> ·
   <a href="LICENSE">MIT</a>
 <p>
-  <a href="https://muhammadsadiyev.github.io/heme/kuma.html"><strong>1,000 Live Monitors in 48.3 KiB Blood Wasm &rarr;</strong></a> &nbsp;&middot;&nbsp;
+  <a href="https://muhammadsadiyev.github.io/heme/kuma.html"><strong>1,000 Blood FSM Engines in 48.3 KiB Wasm &rarr;</strong></a> &nbsp;&middot;&nbsp;
   <a href="https://muhammadsadiyev.github.io/heme/"><strong>Benchmarks &rarr;</strong></a>
 </p>
 
