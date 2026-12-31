@@ -1,63 +1,181 @@
-# `heme` — 100% Pure Blood Modular Full-Stack Web & API Framework
+<div align="center">
 
-Zero C/C++/Rust FFI shortcuts · `caps: []` Wasm-ready core · built on **`blood 0.0.29`** (native LLVM 23).
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/banner-light.svg">
+  <img alt="heme — 100% Pure Blood Modular Full-Stack Web & API Framework" src="assets/banner-dark.svg" width="100%">
+</picture>
 
-- **`blood check`:** `ok: check` (all 34 workspace members: 30 packages + 4 real integration examples)
-- **`blood test`:** `142/142 passed` (`0 failed`, `0 skipped`, `0 refused`)
-- **`wasm32-unknown-unknown --release`:** **30/30 packages compiled cleanly!**
+<p>
+  <a href="https://github.com/MuhammadSadiyev/heme/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/release-v1.0.0-e11d48?style=flat-square" alt="Release v1.0.0"></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.29-be123c?style=flat-square" alt="Blood 0.0.29"></a>
+  <a href="https://github.com/MuhammadSadiyev/heme/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/MuhammadSadiyev/heme/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
+  <img src="https://img.shields.io/badge/packages-30-0f172a?style=flat-square" alt="30 Packages">
+  <img src="https://img.shields.io/badge/tests-142%2F142%20passed-16a34a?style=flat-square" alt="142/142 Tests">
+  <img src="https://img.shields.io/badge/wasm32-30%2F30%20ok-2563eb?style=flat-square" alt="30/30 Wasm">
+  <img src="https://img.shields.io/badge/caps-%5B%5D-7c3aed?style=flat-square" alt="caps: []">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-475569?style=flat-square" alt="MIT License"></a>
+</p>
 
-> **Blood `v0.0.29` catalog boundary (honest note):** `blood pkg show http` confirms Blood already ships a first-party `http` package (`1,800` signatures, `caps: [Clock, Fs, Net, Process, Random, Scheduler]`) with live HTTP/1.1+HTTP/2 sockets, routing, OpenAPI, SSE, and WebSockets. **`heme`** intentionally provides the **100% `caps: []`, zero-OS-dependency, Wasm-ready** core libraries and security/workflow layers that plug into Blood's runtime packages when live I/O is needed.
+<p>
+  <a href="#highlights">Highlights</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#packages">Packages</a> ·
+  <a href="#examples">Examples</a> ·
+  <a href="SECURITY.md">Security</a> ·
+  <a href="ROADMAP.md">Roadmap</a>
+</p>
 
-## Packages (30 total)
+</div>
 
-### `v0.1.0` — Foundation (9 packages)
-- `hash` (`8.1 KiB` wasm) — `xxh3_64`/`128` (20.74 GiB/s), `murmur3_32`/`128`, `adler32`, table-driven `crc64`
-- `id` (`33.1 KiB` wasm) — RFC 9562 `Uuid`, `Ulid` + `UlidGen`, `Ksuid`, `NanoId`
-- `glob` (`18.0 KiB` wasm) — ReDoS-safe zero-alloc stack DP, nested braces, `GlobSet`
-- `validate` (`39.3 KiB` wasm) — All-error `Report` (`to_json`), UTF-8 `char_len`, 20+ validators
-- `template` (`141.7 KiB` wasm) — HTML auto-escape, quote-aware splitter, `if`/`elif`/`for`/`loop.*`
-- `oauth` (`19.0 KiB` wasm) — RFC 7636 PKCE, CSRF verify, RFC 6749/8628, OIDC Discovery
-- `storage` (`99.4 KiB` wasm) — `ObjectStore`, S3/R2/MinIO/GCS/Azure URLs, sorted `MemStore`, `LocalStore`
-- `xlsx` (`28.6 KiB` wasm) — A1, Lotus 1900 dates, OOXML + `.rels`, real DEFLATE `.xlsx` ZIP round-trip
-- `i18n` (`51.8 KiB` wasm) — BCP 47, CLDR plurals, `i64.MIN`-safe currency, fallback `Catalog`
+---
 
-### `v0.2.0` — Security & Trust Core (4 packages · `0 lint` · `rustc -O` baselines)
-- `totp` (`35,863 B` wasm) — RFC 4226/6238 HOTP/TOTP, `otpauth://` URI, replay guard, recovery codes (`std.crypto.ct_eq`)
-- `password` (`38,474 B` wasm) — NIST SP 800-63B policy, 120 common/leet checks, unbiased rejection sampling, `WORDLIST_256`, HIBP k-anonymity
-- `kdf` (`148,439 B` wasm) — Strict PHC string format wrapper over `std.crypto.{argon2id, scrypt, pbkdf2}` + `owasp_19m` (**`17.8 ms/iter`**)
-- `webhook` (`22,715 B` wasm) — Generic, GitHub, Stripe multi-`v1`, Slack, Shopify HMAC-SHA256 + `NonceWindow`
+## Highlights
 
-### `v0.3.0` — Transport-Agnostic HTTP Core (4 packages · `0 lint` · `rustc -O` baselines)
-- `http_core` (`37,016 B` wasm) — RFC 9110/6265/3986/7578 headers, cookies, query, multipart, ETag `304`, Range `206`
-- `router` (`29,119 B` wasm) — Segment-trie router, typed params (`:id:u64`, `:slug:slug`), conflicts, `405` + `Allow`, reverse `url_for`
-- `middleware` (`24,968 B` wasm) — Security headers, strict CORS, CSRF, `TokenBucket` (**`1.24 ns`**), limits, RFC 9457 JSON
-- `adapter_http` (`21,295 B` wasm) — HTTP/1.1 wire parser/encoder (**`329 ns`** / **`159 ns`**), smuggling defense, trusted-proxy `X-Forwarded-For`
+<table width="100%">
+  <tr>
+    <td width="33%" valign="top">
+      <h3>Pure Blood &amp; <code>caps: []</code></h3>
+      Zero C, C++, or Rust FFI shortcuts. Every core package runs with zero OS capabilities — safe for sandboxes, edge workers, and deterministic testing.
+    </td>
+    <td width="33%" valign="top">
+      <h3>Native LLVM 23 Speed</h3>
+      <code>xxh3_128</code> at <strong>20.74 GiB/s</strong>, <code>TokenBucket</code> at <strong>1.24 ns</strong>, <code>HeaderMap</code> at <strong>97.85 ns</strong>, HTTP/1.1 encode at <strong>158.7 ns</strong>, and OWASP Argon2id (<code>19 MiB</code>) at <strong>17.8 ms</strong>.
+    </td>
+    <td width="33%" valign="top">
+      <h3>Wasm-Ready Everywhere</h3>
+      All <strong>30/30</strong> packages compile cleanly to <code>wasm32-unknown-unknown --release</code>. Compact binaries ranging from <code>211 B</code> to <code>145 KiB</code>.
+    </td>
+  </tr>
+</table>
 
-### `v0.4.0` — API Contract, Auth State & TestKit (5 packages · `0 lint`)
-- `session` (`7,593 B` wasm) — TTL/rotation/flash `MemSessionStore`, signed cookies, wildcard RBAC & ownership
-- `di_schema` (`2,238 B` wasm) — Explicit DI registry & DFS circular-dependency detector
-- `openapi` (`43,590 B` wasm) — OpenAPI 3.1.0 + JSON Schema Draft 2020-12 generator (`std.json.decode` verified)
-- `config_ext` (`2,247 B` wasm) — Fail-fast prod config validator & secret redaction
-- `testkit` (`2,268 B` wasm) — Socketless in-process `TestClient`, cookie jar, JSON assertions
+> **Honest Blood `v0.0.29` boundary:** Blood ships a first-party `http` catalog package (`1,800` signatures: HTTP/1.1 + HTTP/2 sockets, routing, OpenAPI, SSE, WebSockets, `caps: [Clock, Fs, Net, Process, Random, Scheduler]`). `heme` intentionally occupies the **100% `caps: []`, zero-OS-dependency, Wasm-ready** core layer that plugs cleanly into Blood's runtime packages when live I/O is needed.
 
-### `v0.5.0` — Data, Jobs & Workflows (4 packages · `0 lint`)
-- `paginate` (`13,369 B` wasm) — Offset, keyset, HMAC-signed opaque cursors, RFC 8288 `Link` headers
-- `db` (`2,455 B` wasm) — 100% parameterized SQL query builder (`Sqlite`/`Postgres`) & SHA-256 migration drift planner
-- `queue` (`2,211 B` wasm) — Priority/delayed jobs, exponential backoff, lease expiry, idempotency dedup, DLQ
-- `fsm` (`2,454 B` wasm) — Workflow state machine, guards, audit log, Mermaid `stateDiagram-v2` export
+---
 
-### `v0.6.0` & `v0.7.0` — Ops, Admin, SSE/WebSocket & CLI (4 packages · `0 lint`)
-- `observability` (`211 B` wasm) — Secret-redacting JSON access logs, latency histogram buckets, `/readyz`
-- `admin` (`2,306 B` wasm) — Explicit `ModelAdmin` descriptor, mass-assignment allowlist, XSS-safe table HTML
-- `sse_ws` (`34,448 B` wasm) — WHATWG SSE (`text/event-stream`) + **RFC 6455 WebSocket handshake & framing** (official §1.3 & §5.7 vectors verified)
-- `cli` (`14,920 B` wasm) — CLI arg parser & `heme new` API/Full-Stack project scaffold generator
+## Quick Start
 
-## Security & CI
-- Security checklist: [SECURITY.md](SECURITY.md)
-- GitHub Actions workflow: [.github/workflows/ci.yml](.github/workflows/ci.yml)
-- Architecture recipe outlines (`examples/`): [examples/README.md](examples/README.md)
+```blood
+// Declare only what you use in package.blood:
+// test_deps: [Dep { name: "router" }, Dep { name: "session" }, Dep { name: "kdf" }, Dep { name: "totp" }, Dep { name: "openapi" }]
 
-## Honest Future Integration Work (`OCHIQ / WIP` beyond pure `caps: []` core)
-- Live socket/driver integration examples bridging `heme` into Blood's first-party `http`, `bsqlite`, and `pg` packages (requires OS caps beyond `caps: []`).
-- Full multi-file runnable apps in `examples/` (currently architecture recipe outlines).
-- Per-package `rustc -O` comparison benchmarks for the `v0.4.0–v0.7.0` packages (completed for `v0.1.0–v0.3.0`).
+let r = Router.new(.Strip)
+r.add_grouped("/api/v1", "GET", "/courses/:slug:slug", 10, "course.show")?
+
+let rbac = RbacPolicy.new()
+rbac.grant("teacher", "courses:*")
+assert(rbac.is_allowed(["teacher"], "courses:edit"))
+
+let phc = hash_argon2id("Cedar-Harbor-84!", salt, Argon2idConfig.owasp_19m())?
+assert(verify_phc("Cedar-Harbor-84!", phc)?)
+
+let code = totp_str(totp_secret, 1234567890, 30, .Sha1, 6)?
+let step = totp_verify_no_replay(totp_secret, 1234567890, 30, .Sha1, 6, code, 1, .None)?
+
+let spec = OpenApiSpec.new("My API", "1.0.0", "https://api.example.com")
+let json = spec.to_json()
+```
+
+Verify the full workspace (**34 members: 30 packages + 4 real integration apps**):
+
+```powershell
+blood check
+blood test
+```
+
+---
+
+## Architecture
+
+<p align="center">
+  <img src="assets/architecture.svg" alt="heme Layered Architecture" width="100%">
+</p>
+
+---
+
+## Benchmarks
+
+<p align="center">
+  <img src="assets/benchmarks.svg" alt="heme vs rustc -O pure-std benchmarks" width="100%">
+</p>
+
+| Package / Hot Path | Blood (`-O3`) | `rustc -O` baseline | Notes |
+|---|---:|---:|---|
+| `hash / xxh3_128_64k` | **20.74 GiB/s** (`2,943 ns`) | — | SIMD 64 KiB buffer |
+| `middleware / token_bucket` | **1.24 ns** | `5.77 ns` | Deterministic refill |
+| `http_core / header_set_get` | **97.85 ns** | `810.4 ns` | Rust baseline uses `HashMap` |
+| `password / hibp_query` | **112.5 ns** | `1,753.1 ns` | Naive `Vec`-allocating Rust SHA-1 |
+| `adapter_http / encode_http1` | **158.7 ns** | `313.2 ns` | With CRLF injection check |
+| `adapter_http / parse_http1_get` | **329.0 ns** | `450.7 ns` | Rust baseline is slice-only |
+| `router / dispatch_static` (50) | **574.2 ns** | `594.4 ns` | Rust baseline is linear scan |
+| `kdf / owasp_19m` (19 MiB, t=2) | **17.8 ms** | — | `23.3 MiB` peak RSS |
+
+<sub>Full per-package numbers and honest baseline notes live in each package's <code>README.md</code>.</sub>
+
+---
+
+## Packages
+
+<details open>
+<summary><strong>Click to expand/collapse all 30 packages</strong> (100% <code>caps: []</code> · 30/30 <code>wasm32</code> OK)</summary>
+
+| Layer | Package | Wasm (`--release`) | Highlights |
+|---|---|---:|---|
+| **Foundation** | [`hash`](packages/hash) | `8.1 KiB` | `xxh3_64`/`128`, `murmur3_32`/`128`, `adler32`, table-driven `crc64` |
+| **Foundation** | [`id`](packages/id) | `33.1 KiB` | RFC 9562 `Uuid`, `Ulid` + `UlidGen`, `Ksuid`, `NanoId` |
+| **Foundation** | [`glob`](packages/glob) | `18.0 KiB` | ReDoS-safe zero-alloc stack DP, nested braces, `GlobSet` |
+| **Foundation** | [`validate`](packages/validate) | `39.3 KiB` | All-error `Report` (`to_json`), UTF-8 `char_len`, 20+ validators |
+| **Foundation** | [`template`](packages/template) | `141.7 KiB` | HTML auto-escape, filters, `if`/`elif`/`for`/`loop.*` |
+| **Foundation** | [`oauth`](packages/oauth) | `19.0 KiB` | RFC 7636 PKCE, CSRF verify, RFC 6749/8628, OIDC Discovery |
+| **Foundation** | [`storage`](packages/storage) | `99.4 KiB` | `ObjectStore`, S3/R2/MinIO/GCS/Azure URLs, `MemStore`, `LocalStore` |
+| **Foundation** | [`xlsx`](packages/xlsx) | `28.6 KiB` | A1, Lotus 1900 dates, OOXML + real DEFLATE `.xlsx` ZIP round-trip |
+| **Foundation** | [`i18n`](packages/i18n) | `51.8 KiB` | BCP 47, CLDR plurals, `i64.MIN`-safe currency, fallback `Catalog` |
+| **Security** | [`totp`](packages/totp) | `35.0 KiB` | RFC 4226/6238 HOTP/TOTP, `otpauth://`, replay guard, recovery codes |
+| **Security** | [`password`](packages/password) | `37.6 KiB` | NIST SP 800-63B, 120 common/leet, unbiased rejection sampling, HIBP |
+| **Security** | [`kdf`](packages/kdf) | `145.0 KiB` | PHC format wrapper over `std.crypto.{argon2id, scrypt, pbkdf2}` |
+| **Security** | [`webhook`](packages/webhook) | `22.2 KiB` | Generic, GitHub, Stripe multi-`v1`, Slack, Shopify + `NonceWindow` |
+| **HTTP Core** | [`http_core`](packages/http_core) | `36.1 KiB` | RFC 9110/6265/3986/7578 headers, cookies, multipart, ETag, Range |
+| **HTTP Core** | [`router`](packages/router) | `28.4 KiB` | Segment-trie router, typed params, conflicts, `405`, reverse `url_for` |
+| **HTTP Core** | [`middleware`](packages/middleware) | `24.4 KiB` | Security headers, strict CORS, CSRF, `TokenBucket`, RFC 9457 JSON |
+| **HTTP Core** | [`adapter_http`](packages/adapter_http) | `20.8 KiB` | HTTP/1.1 wire codec, smuggling defense, trusted-proxy `X-Forwarded-For` |
+| **API Layer** | [`session`](packages/session) | `7.4 KiB` | TTL, fixation rotation, flash, signed cookies, wildcard RBAC |
+| **API Layer** | [`di_schema`](packages/di_schema) | `2.2 KiB` | Explicit DI registry & DFS circular-dependency detector |
+| **API Layer** | [`openapi`](packages/openapi) | `42.6 KiB` | OpenAPI 3.1.0 + JSON Schema Draft 2020-12 (`std.json.decode` verified) |
+| **API Layer** | [`config_ext`](packages/config_ext) | `2.2 KiB` | Fail-fast prod boot validator & automatic secret redaction |
+| **API Layer** | [`testkit`](packages/testkit) | `2.2 KiB` | Socketless in-process `TestClient`, cookie jar, JSON assertions |
+| **Backend** | [`paginate`](packages/paginate) | `13.1 KiB` | Offset, keyset, HMAC-signed opaque cursors, RFC 8288 `Link` |
+| **Backend** | [`db`](packages/db) | `2.4 KiB` | Parameterized SQL query builder & SHA-256 migration drift planner |
+| **Backend** | [`queue`](packages/queue) | `2.2 KiB` | Priority/delayed jobs, backoff, lease reclaim, idempotency, DLQ |
+| **Backend** | [`fsm`](packages/fsm) | `2.4 KiB` | State machine, guards, audit log, Mermaid `stateDiagram-v2` export |
+| **Ops & DX** | [`observability`](packages/observability) | `211 B` | Secret-redacting JSON access logs, latency histograms, `/readyz` |
+| **Ops & DX** | [`admin`](packages/admin) | `2.3 KiB` | Explicit `ModelAdmin`, mass-assignment allowlist, XSS-safe HTML |
+| **Ops & DX** | [`sse_ws`](packages/sse_ws) | `33.6 KiB` | WHATWG SSE + RFC 6455 WebSocket handshake & framing (§1.3/§5.7) |
+| **Ops & DX** | [`cli`](packages/cli) | `14.6 KiB` | CLI arg parser & `heme new` API/Full-Stack project scaffold |
+
+</details>
+
+---
+
+## Examples
+
+Four real, `blood check` + `blood test` verified integration workspace members in [`examples/`](examples/README.md):
+
+- **[`examples/lms`](examples/lms/lms_tests.blood)** — `router` + `session` (rotation & RBAC) + `paginate` + `db` + `admin`
+- **[`examples/saas_api`](examples/saas_api/saas_api_tests.blood)** — `config_ext` + `kdf` + `totp` + `webhook` + `middleware` + `openapi`
+- **[`examples/clinic_booking`](examples/clinic_booking/clinic_booking_tests.blood)** — `fsm` + `queue` + `sse_ws` (SSE & RFC 6455 WebSocket)
+- **[`examples/inventory_xlsx`](examples/inventory_xlsx/inventory_xlsx_tests.blood)** — `db` migrations + `observability` + `testkit` + `cli`
+
+---
+
+<div align="center">
+  <p>
+    <a href="CONTRIBUTING.md">Contributing</a> ·
+    <a href="SECURITY.md">Security</a> ·
+    <a href="CHANGELOG.md">Changelog</a> ·
+    <a href="ROADMAP.md">Roadmap</a> ·
+    <a href="LICENSE">MIT License</a>
+  </p>
+  <p><sub>Built in pure Blood with ❤️ by <a href="https://github.com/MuhammadSadiyev">Muhammad Sadiyev</a></sub></p>
+</div>

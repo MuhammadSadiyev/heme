@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="390" viewBox="0 0 1200 390" fill="none">
+  <rect width="1200" height="390" rx="16" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+  <text x="40" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="20" font-weight="700" fill="#f8fafc">Measured Hot-Path Latency (Lower is Better · Blood 0.0.29 -O3 vs rustc -O pure-std baseline)</text>
+
+  <!-- Legend -->
+  <rect x="40" y="62" width="12" height="12" rx="3" fill="#e11d48"/>
+  <text x="59" y="73" font-family="-apple-system, 'Segoe UI', sans-serif" font-size="13" fill="#e6edf3">heme (Blood 0.0.29, LLVM 23 -O3)</text>
+  <rect x="300" y="62" width="12" height="12" rx="3" fill="#475569"/>
+  <text x="319" y="73" font-family="-apple-system, 'Segoe UI', sans-serif" font-size="13" fill="#94a3b8">rustc -O pure-std baseline</text>
+
+  <!-- Row 1: TokenBucket -->
+  <text x="40" y="122" font-family="ui-monospace, Menlo, monospace" font-size="14" fill="#e6edf3">middleware / token_bucket</text>
+  <rect x="310" y="103" width="18" height="14" rx="4" fill="#e11d48"/>
+  <text x="336" y="115" font-family="ui-monospace, Menlo, monospace" font-size="12.5" font-weight="700" fill="#fda4af">1.24 ns</text>
+  <rect x="310" y="121" width="82" height="14" rx="4" fill="#475569"/>
+  <text x="400" y="133" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#94a3b8">5.77 ns</text>
+
+  <!-- Row 2: HeaderMap -->
+  <text x="40" y="176" font-family="ui-monospace, Menlo, monospace" font-size="14" fill="#e6edf3">http_core / header_set_get</text>
+  <rect x="310" y="157" width="84" height="14" rx="4" fill="#e11d48"/>
+  <text x="402" y="169" font-family="ui-monospace, Menlo, monospace" font-size="12.5" font-weight="700" fill="#fda4af">97.85 ns</text>
+  <rect x="310" y="175" width="700" height="14" rx="4" fill="#475569"/>
+  <text x="1020" y="187" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#94a3b8">810.4 ns</text>
+
+  <!-- Row 3: HTTP/1.1 Encode -->
+  <text x="40" y="230" font-family="ui-monospace, Menlo, monospace" font-size="14" fill="#e6edf3">adapter_http / encode_http1</text>
+  <rect x="310" y="211" width="137" height="14" rx="4" fill="#e11d48"/>
+  <text x="455" y="223" font-family="ui-monospace, Menlo, monospace" font-size="12.5" font-weight="700" fill="#fda4af">158.7 ns</text>
+  <rect x="310" y="229" width="271" height="14" rx="4" fill="#475569"/>
+  <text x="589" y="241" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#94a3b8">313.2 ns</text>
+
+  <!-- Row 4: HTTP/1.1 Parse -->
+  <text x="40" y="284" font-family="ui-monospace, Menlo, monospace" font-size="14" fill="#e6edf3">adapter_http / parse_http1_get</text>
+  <rect x="310" y="265" width="284" height="14" rx="4" fill="#e11d48"/>
+  <text x="602" y="277" font-family="ui-monospace, Menlo, monospace" font-size="12.5" font-weight="700" fill="#fda4af">329.0 ns</text>
+  <rect x="310" y="283" width="389" height="14" rx="4" fill="#475569"/>
+  <text x="707" y="295" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#94a3b8">450.7 ns (slice-only)</text>
+
+  <!-- Row 5: Router 50 static -->
+  <text x="40" y="338" font-family="ui-monospace, Menlo, monospace" font-size="14" fill="#e6edf3">router / dispatch_static (50)</text>
+  <rect x="310" y="319" width="496" height="14" rx="4" fill="#e11d48"/>
+  <text x="814" y="331" font-family="ui-monospace, Menlo, monospace" font-size="12.5" font-weight="700" fill="#fda4af">574.2 ns</text>
+  <rect x="310" y="337" width="513" height="14" rx="4" fill="#475569"/>
+  <text x="831" y="349" font-family="ui-monospace, Menlo, monospace" font-size="12" fill="#94a3b8">594.4 ns (linear scan)</text>
+
+  <text x="40" y="373" font-family="-apple-system, 'Segoe UI', sans-serif" font-size="11.5" fill="#64748b">Note: Zero-dependency pure-std Rust scripts were used as lower-bound baselines (no external crates). Full crypto notes in each package README.</text>
+</svg>

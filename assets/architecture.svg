@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="440" viewBox="0 0 1200 440" fill="none">
+  <rect width="1200" height="440" rx="16" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+  <text x="40" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif" font-size="20" font-weight="700" fill="#f8fafc">heme Layered Architecture · 30 Pure Blood Packages (caps: []) + 4 Verified Integration Apps</text>
+
+  <!-- Layer 6: Examples -->
+  <rect x="40" y="68" width="1120" height="52" rx="10" fill="#1f1720" stroke="#e11d48" stroke-opacity="0.6"/>
+  <text x="60" y="99" font-family="ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#fda4af">EXAMPLES (4)</text>
+  <text x="210" y="99" font-family="-apple-system, 'Segoe UI', sans-serif" font-size="14" fill="#e6edf3">examples/lms · examples/saas_api · examples/clinic_booking · examples/inventory_xlsx</text>
+
+  <!-- Layer 5: Ops, Admin, Realtime, CLI -->
+  <rect x="40" y="132" width="1120" height="52" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="60" y="163" font-family="ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#79c0ff">OPS &amp; DX (4)</text>
+  <text x="210" y="163" font-family="ui-monospace, Menlo, monospace" font-size="14" fill="#c9d1d9">observability · admin · sse_ws (SSE + RFC 6455 WS) · cli</text>
+
+  <!-- Layer 4: Data, Jobs & Workflows -->
+  <rect x="40" y="196" width="1120" height="52" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="60" y="227" font-family="ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#7ee787">BACKEND (4)</text>
+  <text x="210" y="227" font-family="ui-monospace, Menlo, monospace" font-size="14" fill="#c9d1d9">paginate · db (Parameterized SQL + Migrations) · queue (DLQ) · fsm (Mermaid)</text>
+
+  <!-- Layer 3: API Contract & Auth State -->
+  <rect x="40" y="260" width="1120" height="52" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="60" y="291" font-family="ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#d2a8ff">API LAYER (5)</text>
+  <text x="210" y="291" font-family="ui-monospace, Menlo, monospace" font-size="14" fill="#c9d1d9">session (RBAC + Rotation) · di_schema · openapi 3.1.0 · config_ext · testkit</text>
+
+  <!-- Layer 2: HTTP Core + Security -->
+  <rect x="40" y="324" width="552" height="52" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="60" y="355" font-family="ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#ffa657">HTTP CORE (4)</text>
+  <text x="190" y="355" font-family="ui-monospace, Menlo, monospace" font-size="13" fill="#c9d1d9">http_core · router · middleware · adapter_http</text>
+
+  <rect x="608" y="324" width="552" height="52" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="628" y="355" font-family="ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#ff7b72">SECURITY (4)</text>
+  <text x="752" y="355" font-family="ui-monospace, Menlo, monospace" font-size="13" fill="#c9d1d9">totp · password · kdf (PHC) · webhook</text>
+
+  <!-- Layer 1: Foundation -->
+  <rect x="40" y="388" width="1120" height="36" rx="8" fill="#111827" stroke="#30363d"/>
+  <text x="60" y="411" font-family="ui-monospace, Menlo, monospace" font-size="12.5" font-weight="700" fill="#94a3b8">FOUNDATION (9)</text>
+  <text x="210" y="411" font-family="ui-monospace, Menlo, monospace" font-size="13" fill="#e2e8f0">hash · id · glob · validate · template · oauth · storage · xlsx · i18n</text>
+</svg>
