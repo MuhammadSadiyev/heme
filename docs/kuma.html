@@ -58,8 +58,8 @@
       <span id="wasmBadge" class="badge">Loading kuma.wasm...</span>
     </div>
 
-    <h1>Blood Wasm vs Pure JS — same 1,000 FSMs.</h1>
-    <p class="sub">Both engines receive the exact same deterministic sequence of synthetic probes (<code>mulberry32</code>, zero network I/O) and update 1,000 independent FSM + 120-slot ring-buffer handles. No rigging.</p>
+    <h1>48.3 KiB zero-import Blood Wasm — 1,000 FSMs.</h1>
+    <p class="sub">Left: real compiled <code>kuma.wasm</code> running 1,000 Blood FSM + 120-slot ring-buffer handles. Right: pure JS baseline given the exact same synthetic probes (<code>mulberry32</code>, zero network I/O).</p>
 
     <div class="controls">
       <button class="btn danger" id="outageBtn" disabled>Kill 30% Region</button>

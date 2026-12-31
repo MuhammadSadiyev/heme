@@ -108,7 +108,7 @@
     </section>
 
     <section class="card" style="border-color: rgba(225, 29, 72, 0.45);">
-      <h2>Live HTTP/1.1 Server Race: Blood vs Rust vs Node.js (20K reqs, c=32)</h2>
+      <h2>Live HTTP/1.1 Server Footprint (Blood <code>http.serve</code> · 20K reqs, c=32)</h2>
       <p class="desc">Uses Blood's first-party <code>http.serve</code> (separate from <code>heme</code>'s <code>caps: []</code> packages) — <a href="https://github.com/MuhammadSadiyev/heme/tree/main/demos/uptime_kuma_server">demos/uptime_kuma_server/</a>. All 3 saturate at ~24K req/s (single-threaded <code>node:http</code> loopback client ceiling). Rust uses thread-per-conn (<code>0.92 MiB</code> private mem, <code>10.20 MiB</code> WS).</p>
       <div class="row">
         <div class="row-head"><span class="lang">Blood 0.0.29 (461.5 KiB bin · 23,986 req/s · priv 6.43 MiB)</span><span class="num">5.64 MiB WS</span></div>

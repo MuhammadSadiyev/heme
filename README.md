@@ -10,9 +10,9 @@
 
 <br><br>
 
-<p><strong>Fast, sandboxed web primitives for Blood.</strong></p>
+<p><strong>Sandboxed web primitives for <a href="https://github.com/anomalyco/blood">Blood</a>.</strong></p>
 
-<p>Zero FFI. <code>caps: []</code> by default. Native LLVM 23 &amp; WebAssembly ready.</p>
+<p>Zero FFI. <code>caps: []</code> (no network, disk, or runtime permissions) &mdash; runs on native LLVM 23 &amp; WebAssembly.</p>
 
 <p>
   <a href="https://github.com/MuhammadSadiyev/heme/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/release-v1.0.0-e11d48?style=flat-square" alt="Release v1.0.0"></a>
@@ -23,7 +23,7 @@
 </p>
 
 <p>
-  <a href="https://muhammadsadiyev.github.io/heme/kuma.html"><strong>1,000 Blood FSM Engines in 48.3 KiB Wasm &rarr;</strong></a> &nbsp;&middot;&nbsp;
+  <a href="https://muhammadsadiyev.github.io/heme/kuma.html"><strong>Live 48.3 KiB Wasm Demo (0 imports) &rarr;</strong></a> &nbsp;&middot;&nbsp;
   <a href="https://muhammadsadiyev.github.io/heme/"><strong>Benchmarks &rarr;</strong></a>
 </p>
 
@@ -31,7 +31,11 @@
 
 ---
 
-**`heme`** is a modular suite of **30 pure-Blood packages** for building APIs, backends, and edge services — with zero C/C++/Rust dependencies and full `wasm32-unknown-unknown` support.
+**`heme`** is a suite of **30 pure-Blood packages** for APIs, backends, and edge services — with zero C/C++/Rust dependencies and full `wasm32-unknown-unknown` support.
+
+- **HTTP & API:** `router`, `http_core`, `middleware`, `adapter_http`, `openapi` (3.1), `sse_ws`
+- **Auth & Security:** `kdf` (Argon2id/scrypt/PBKDF2), `totp`, `password`, `oauth` (PKCE), `webhook`, `session` / RBAC
+- **Data, Files & Ops:** `db`, `queue`, `fsm`, `paginate`, `storage`, `xlsx` (DEFLATE), `template`, `i18n`, `validate`, `hash`, `id`, `glob`, `config_ext`, `di_schema`, `observability`, `admin`, `testkit`, `cli`
 
 ```bash
 git clone https://github.com/MuhammadSadiyev/heme.git
@@ -170,7 +174,7 @@ flowchart BT
   <a href="ROADMAP.md">Roadmap</a> ·
   <a href="LICENSE">MIT</a>
 <p>
-  <a href="https://muhammadsadiyev.github.io/heme/kuma.html"><strong>1,000 Blood FSM Engines in 48.3 KiB Wasm &rarr;</strong></a> &nbsp;&middot;&nbsp;
+  <a href="https://muhammadsadiyev.github.io/heme/kuma.html"><strong>Live 48.3 KiB Wasm Demo (0 imports) &rarr;</strong></a> &nbsp;&middot;&nbsp;
   <a href="https://muhammadsadiyev.github.io/heme/"><strong>Benchmarks &rarr;</strong></a>
 </p>
 
