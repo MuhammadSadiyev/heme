@@ -6,15 +6,17 @@ Back-to-back measurements taken on the same Windows x64 machine (no cherry-picki
 - **Rust:** `rustc 1.98.1 (48a229cea 2026-09-01)` (`-O`)
 - **Node.js:** `v24.19.0` (V8)
 
-## Results
+## Results (Apples-to-Apples)
 
-| Workload | Blood (`heme`) | Rust (`rustc -O`) | Node.js (`v24.19.0`) | Workload Note |
+All three runtimes enforce the same `Host` requirement, CRLF/NUL validation, and `Content-Length`/`Transfer-Encoding` smuggling checks, and materialize UTF-8 byte buffers for response encoding.
+
+| Workload | Blood (`heme`, `-O3`) | Rust (`rustc -O`) | Node.js (`v24.19.0`) | Workload Note |
 |---|---:|---:|---:|---|
-| **Peak RSS (RAM)** | **`4.3 MiB`** | — | `41.6 MiB` | Blood uses **9.7× less RAM** than Node.js |
-| **`token_bucket_check`** | **`3.53 ns`** | `6.92 ns` | `9.34 ns` | Identical deterministic token-bucket refill |
-| **`header_set_get`** | **`327.1 ns`** | `691.43 ns` | `100.02 ns` | Blood validates CRLF/NUL; Rust uses `HashMap`; Node uses `Map` |
-| **`parse_http1_get`** | `1,048.3 ns` | `442.01 ns` | `924.80 ns` | Blood enforces `Host`, smuggling, CRLF, and size limits |
-| **`encode_http1_response`** | `538.2 ns` | `264.23 ns` | `12.56 ns` | Node returns V8 lazy cons-string (no byte materialization) |
+| **Peak RSS (RAM)** | **`4.3 MiB`** | — | `42.9 MiB` | Blood uses **10.0× less RAM** than Node.js |
+| **`token_bucket_check`** | `2.49 ns` (p95 `3.91`) | **`0.87 ns`** | `9.70 ns` | Identical deterministic token-bucket refill |
+| **`header_set_get`** | **`98.68 ns`** (p95 `109.3`) | `211.33 ns` | `409.46 ns` | CRLF/NUL validation in all 3; Rust `HashMap`, Node `Map` |
+| **`parse_http1_get`** | `996.0 ns` (p95 `1,307.4`) | **`203.94 ns`** | `2,248.60 ns` | Full `Host`, smuggling (CL+TE), CRLF/NUL, and size checks |
+| **`encode_http1_response`** | `663.6 ns` (p95 `783.9`) | **`466.86 ns`** | `1,545.90 ns` | Materialized UTF-8 byte buffer + CRLF/NUL checks |
 
 ## Reproduce
 

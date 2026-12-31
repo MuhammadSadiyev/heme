@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Uptime Kuma (Blood + heme) — Live Status Preview</title>
+  <title>Uptime Kuma (Blood + heme) — UI Simulation Preview</title>
   <style>
     :root {
       --bg: #09090b; --card: #111113; --border: #27272a; --text: #fafafa; --muted: #a1a1aa;
@@ -47,7 +47,11 @@
   <div class="wrap">
     <div class="top">
       <div class="brand">Uptime Kuma <span class="badge">Blood 0.0.29 + heme</span></div>
-      <span class="badge">12 heme packages · caps: [] · 0 FFI</span>
+      <span class="badge">UI simulation · 12 heme packages · caps: [] · 0 FFI</span>
+    </div>
+
+    <div class="card" style="border-left: 3px solid var(--pending); padding: 12px 16px; margin-bottom: 18px; font-size: 12.5px; color: var(--muted);">
+      <strong style="color: var(--text);">Transparent preview:</strong> This browser page runs a static JavaScript simulation of the Blood <code>heme/fsm</code> lifecycle (not a live TCP socket server). The core logic is pure <code>caps: []</code> Blood in <code>examples/uptime_kuma</code>; binding real HTTP/TCP sockets via Blood's <code>http</code> package is separate future work.
     </div>
 
     <div id="overall" class="banner">
@@ -58,13 +62,14 @@
     <div id="list"></div>
 
     <div class="cmp">
-      <div class="kpi"><div class="k">Router Dispatch</div><div class="v" style="color: var(--accent);">114.5 ns</div><div class="s">8.7M req/s · 4.3 MiB RSS</div></div>
-      <div class="kpi"><div class="k">Rolling Memory</div><div class="v">~4.3 MiB</div><div class="s">vs Node.js ~150–300 MiB</div></div>
+      <div class="kpi"><div class="k">Router Dispatch</div><div class="v" style="color: var(--accent);">363.1 ns</div><div class="s">2.75M req/s · 4.3 MiB RSS</div></div>
+      <div class="kpi"><div class="k">Heartbeat Ring</div><div class="v">3.81 ns</div><div class="s">O(1) circular buffer · 120 slots</div></div>
+      <div class="kpi"><div class="k">Rolling Memory</div><div class="v">4.3 MiB</div><div class="s">vs 42.9 MiB (node v24.19.0 baseline)</div></div>
       <div class="kpi"><div class="k">Security Built-In</div><div class="v">OWASP</div><div class="s">Argon2id · TOTP · HMAC Webhook</div></div>
     </div>
 
     <footer>
-      <span>Preview UI for <a href="https://github.com/MuhammadSadiyev/heme/tree/main/examples/uptime_kuma">examples/uptime_kuma</a> (static HTML simulation of the Blood FSM lifecycle).</span>
+      <span>Interactive JS simulation preview for <a href="https://github.com/MuhammadSadiyev/heme/tree/main/examples/uptime_kuma">examples/uptime_kuma</a>. Benchmarks measured via <code>blood bench examples/uptime_kuma</code> (-O3).</span>
       <span><a href="index.html">Benchmarks</a> · <a href="https://github.com/MuhammadSadiyev/heme">GitHub</a></span>
     </footer>
   </div>

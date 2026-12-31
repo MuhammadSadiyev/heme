@@ -41,6 +41,7 @@ pub struct Monitor {
     pub fsm: StateMachine
     pub heartbeats: Vec<Heartbeat>
     pub max_heartbeats: u64
+    pub hb_head: u64
 }
 
 /// Aggregated uptime and latency metrics for a monitor.
@@ -73,6 +74,7 @@ pub fn Monitor.new(id: u64, name: str, url: str, kind: ProbeKind, interval_secs:
         fsm: sm,
         heartbeats: Vec.new(),
         max_heartbeats: 120,
+        hb_head: 0,
     }
 }
 
@@ -82,14 +84,12 @@ pub fn Monitor.record_heartbeat(
     hb: Heartbeat,
     mut alert_queue: MemoryQueue,
 ) -> Option<str> fails { FsmError, QueueError } {
-    m.heartbeats.push(hb)
-    if m.max_heartbeats > 0 && m.heartbeats.len() > m.max_heartbeats {
-        let _ = m.heartbeats.remove(0) catch {
-            std.NotFound { .. } => {
-                assert(false)
-                hb
-            }
-        }
+    // O(1) circular ring buffer — flat memory and zero shift overhead at any window size.
+    if m.max_heartbeats > 0 && m.heartbeats.len() >= m.max_heartbeats {
+        m.heartbeats[m.hb_head] = hb
+        m.hb_head = (m.hb_head + 1) % m.max_heartbeats
+    } else {
+        m.heartbeats.push(hb)
     }
     if hb.ok {
         let prev = m.state

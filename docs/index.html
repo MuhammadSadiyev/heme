@@ -71,7 +71,7 @@
     <header>
       <div class="brand"><span class="dot"></span><span>heme</span></div>
       <h1>Blood vs Rust vs Node.js</h1>
-      <p class="sub">Real, reproducible back-to-back measurements on the same machine. Zero FFI, <code>caps: []</code>, Wasm-ready. Lower latency and memory are better.</p>
+      <p class="sub">Apples-to-apples, reproducible back-to-back measurements on the same machine: identical <code>Host</code>, CRLF/NUL, and smuggling checks plus materialized UTF-8 buffers. Zero FFI, <code>caps: []</code>, Wasm-ready. Lower latency and memory are better.</p>
       <div class="chips">
         <span class="chip">blood 0.0.29 (-O3, LLVM 23)</span>
         <span class="chip">rustc 1.98.1 (-O)</span>
@@ -82,14 +82,14 @@
 
     <section class="grid">
       <div class="stat">
-        <div class="label">TokenBucket Winner</div>
-        <div class="value" style="color: var(--blood);">3.53 ns</div>
-        <div class="note">1.96× faster than Rust · 2.65× vs Node</div>
+        <div class="label">HeaderMap Winner</div>
+        <div class="value" style="color: var(--blood);">98.68 ns</div>
+        <div class="note">2.1× faster than Rust · 4.1× vs Node</div>
       </div>
       <div class="stat">
         <div class="label">Peak RAM (RSS)</div>
         <div class="value">4.3 MiB</div>
-        <div class="note">9.7× smaller than Node.js (41.6 MiB)</div>
+        <div class="note">10.0× smaller than Node.js (42.9 MiB)</div>
       </div>
       <div class="stat">
         <div class="label">Core Packages</div>
@@ -99,7 +99,7 @@
       <div class="stat">
         <div class="label">Linux CI Tests</div>
         <div class="value">142 / 142</div>
-        <div class="note">Passing in 23s on GitHub Actions</div>
+        <div class="note">Passing on GitHub Actions</div>
       </div>
     </section>
 
@@ -107,50 +107,67 @@
       <h2>TokenBucket Rate Limiter (lower is better)</h2>
       <p class="desc">Identical deterministic token-bucket refill check across 1,000,000 iterations.</p>
       <div class="row">
-        <div class="row-head"><span class="lang">Blood (heme/middleware)</span><span class="num">3.53 ns/iter</span></div>
-        <div class="track"><div class="bar blood" style="width: 37.8%;"></div></div>
+        <div class="row-head"><span class="lang">Rust (rustc 1.98.1 -O)</span><span class="num">0.87 ns/iter</span></div>
+        <div class="track"><div class="bar rust" style="width: 9.0%;"></div></div>
       </div>
       <div class="row">
-        <div class="row-head"><span class="lang">Rust (rustc 1.98.1 -O)</span><span class="num">6.92 ns/iter</span></div>
-        <div class="track"><div class="bar rust" style="width: 74.1%;"></div></div>
+        <div class="row-head"><span class="lang">Blood (heme/middleware)</span><span class="num">2.49 ns/iter</span></div>
+        <div class="track"><div class="bar blood" style="width: 25.7%;"></div></div>
       </div>
       <div class="row">
-        <div class="row-head"><span class="lang">Node.js (v24.19.0)</span><span class="num">9.34 ns/iter</span></div>
+        <div class="row-head"><span class="lang">Node.js (v24.19.0)</span><span class="num">9.70 ns/iter</span></div>
         <div class="track"><div class="bar node" style="width: 100%;"></div></div>
       </div>
     </section>
 
     <section class="card">
       <h2>HeaderMap Set &amp; Lookup (lower is better)</h2>
-      <p class="desc">Blood validates CRLF/NUL injection. Rust uses std::collections::HashMap. Node uses JS Map (no CRLF check).</p>
+      <p class="desc">Apples-to-apples CRLF/NUL validation in all 3 languages (500,000 iterations).</p>
       <div class="row">
-        <div class="row-head"><span class="lang">Node.js (Map, no CRLF check)</span><span class="num">100.02 ns/iter</span></div>
-        <div class="track"><div class="bar node" style="width: 14.5%;"></div></div>
+        <div class="row-head"><span class="lang">Blood (heme/http_core, CRLF-safe)</span><span class="num">98.68 ns/iter</span></div>
+        <div class="track"><div class="bar blood" style="width: 24.1%;"></div></div>
       </div>
       <div class="row">
-        <div class="row-head"><span class="lang">Blood (heme/http_core, CRLF-safe)</span><span class="num">327.1 ns/iter</span></div>
-        <div class="track"><div class="bar blood" style="width: 47.3%;"></div></div>
+        <div class="row-head"><span class="lang">Rust (std::collections::HashMap, CRLF-safe)</span><span class="num">211.33 ns/iter</span></div>
+        <div class="track"><div class="bar rust" style="width: 51.6%;"></div></div>
       </div>
       <div class="row">
-        <div class="row-head"><span class="lang">Rust (std::collections::HashMap)</span><span class="num">691.43 ns/iter</span></div>
-        <div class="track"><div class="bar rust" style="width: 100%;"></div></div>
+        <div class="row-head"><span class="lang">Node.js (Map, CRLF-safe)</span><span class="num">409.46 ns/iter</span></div>
+        <div class="track"><div class="bar node" style="width: 100%;"></div></div>
       </div>
     </section>
 
     <section class="card">
       <h2>HTTP/1.1 GET Parse (lower is better)</h2>
-      <p class="desc">Blood enforces Host requirement, smuggling rejection, CRLF validation, and size limits. Rust &amp; Node perform minimal slice splitting.</p>
+      <p class="desc">All 3 enforce Host requirement, smuggling rejection (CL+TE), CRLF/NUL validation, and header/target limits.</p>
       <div class="row">
-        <div class="row-head"><span class="lang">Rust (slice-only)</span><span class="num">442.01 ns/iter</span></div>
-        <div class="track"><div class="bar rust" style="width: 42.2%;"></div></div>
+        <div class="row-head"><span class="lang">Rust (full checks)</span><span class="num">203.94 ns/iter</span></div>
+        <div class="track"><div class="bar rust" style="width: 9.1%;"></div></div>
       </div>
       <div class="row">
-        <div class="row-head"><span class="lang">Node.js (slice-only)</span><span class="num">924.80 ns/iter</span></div>
-        <div class="track"><div class="bar node" style="width: 88.2%;"></div></div>
+        <div class="row-head"><span class="lang">Blood (heme/adapter_http, full checks)</span><span class="num">996.0 ns/iter</span></div>
+        <div class="track"><div class="bar blood" style="width: 44.3%;"></div></div>
       </div>
       <div class="row">
-        <div class="row-head"><span class="lang">Blood (heme/adapter_http, full checks)</span><span class="num">1,048.3 ns/iter</span></div>
-        <div class="track"><div class="bar blood" style="width: 100%;"></div></div>
+        <div class="row-head"><span class="lang">Node.js (full checks)</span><span class="num">2,248.60 ns/iter</span></div>
+        <div class="track"><div class="bar node" style="width: 100%;"></div></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>HTTP/1.1 Response Encode (lower is better)</h2>
+      <p class="desc">Materialized UTF-8 byte buffer with CRLF/NUL header validation in all 3 languages.</p>
+      <div class="row">
+        <div class="row-head"><span class="lang">Rust (Vec&lt;u8&gt;, CRLF-safe)</span><span class="num">466.86 ns/iter</span></div>
+        <div class="track"><div class="bar rust" style="width: 30.2%;"></div></div>
+      </div>
+      <div class="row">
+        <div class="row-head"><span class="lang">Blood (heme/adapter_http, CRLF-safe)</span><span class="num">663.6 ns/iter</span></div>
+        <div class="track"><div class="bar blood" style="width: 42.9%;"></div></div>
+      </div>
+      <div class="row">
+        <div class="row-head"><span class="lang">Node.js (Buffer.concat, CRLF-safe)</span><span class="num">1,545.90 ns/iter</span></div>
+        <div class="track"><div class="bar node" style="width: 100%;"></div></div>
       </div>
     </section>
 
@@ -159,10 +176,10 @@
       <p class="desc">Resident set size measured during HTTP/middleware benchmark execution.</p>
       <div class="row">
         <div class="row-head"><span class="lang">Blood (heme native binary)</span><span class="num">4.3 MiB</span></div>
-        <div class="track"><div class="bar blood" style="width: 10.3%;"></div></div>
+        <div class="track"><div class="bar blood" style="width: 10.0%;"></div></div>
       </div>
       <div class="row">
-        <div class="row-head"><span class="lang">Node.js (v24.19.0 runtime)</span><span class="num">41.6 MiB</span></div>
+        <div class="row-head"><span class="lang">Node.js (v24.19.0 runtime)</span><span class="num">42.9 MiB</span></div>
         <div class="track"><div class="bar node" style="width: 100%;"></div></div>
       </div>
     </section>
