@@ -183,23 +183,36 @@ fn run_s3_presign(ts: std.time.Timestamp) needs { std.sys.Env, crypto.Crypto, st
         region_name: "us-east-1",
         service_name: "s3",
     }
+    let host = if endpoint.starts_with("https://") {
+        let raw: [u8] = endpoint
+        endpoint[8u64..raw.len()].clone()
+    } else if endpoint.starts_with("http://") {
+        let raw: [u8] = endpoint
+        endpoint[7u64..raw.len()].clone()
+    } else {
+        endpoint.clone()
+    }
     let obj_path = "/${bucket}/ci/probe.txt"
     let put_url = s3.sigv4.presign_url(creds, scope, endpoint, s3.sigv4.SignInput {
         method: "PUT",
         path: obj_path.clone(),
         query: [],
-        headers: [],
+        headers: [("host", host.clone())],
         payload: .Unsigned,
         timestamp: ts,
-    }, std.time.seconds(300))?
+    }, std.time.seconds(300)) catch {
+        e => { std.sys.Stdio.eprintln("[s3] presign PUT failed: ${e}"); fail e }
+    }
     let get_url = s3.sigv4.presign_url(creds, scope, endpoint, s3.sigv4.SignInput {
         method: "GET",
         path: obj_path,
         query: [],
-        headers: [],
+        headers: [("host", host)],
         payload: .Unsigned,
         timestamp: ts,
-    }, std.time.seconds(300))?
+    }, std.time.seconds(300)) catch {
+        e => { std.sys.Stdio.eprintln("[s3] presign GET failed: ${e}"); fail e }
+    }
     println_ci("S3_PUT_URL=${put_url}")
     println_ci("S3_GET_URL=${get_url}")
 }
