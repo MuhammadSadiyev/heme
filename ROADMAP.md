@@ -24,12 +24,17 @@ Full-stack `v2/*` modules build directly on top of Blood **`v0.0.30`** first-par
 - **`v1.8.0` — Blood `cache`/`config`/`otel` + `heme dev`:** `ResponseCache`, `.env`+OS env loader (`std.Redacted<str>`, `strict_tls`, placeholder guard), W3C `traceparent` tracing, streaming pure-Blood polling file watcher (`heme dev`).
 - **`v1.9.0` — Flagship Showcases RC:** `examples/heme_saas` (`5.69 MiB`, `9.60 MiB` WS / `7.19 MiB` priv RAM) and `examples/heme_uptime` (`5.46 MiB`, `9.62 MiB` WS / `7.43 MiB` priv RAM), dual-directive CSP3 fix in `packages/middleware`.
 
-## Open / WIP (`OCHIQ / WIP`)
+## Shipped — `v2.1.0` (Live Showcases, Playwright, PG/Redis/S3, Linux `oha` Shootout)
 
-- **Linux cross-framework shootout (`oha`/`wrk`):** Apples-to-apples throughput/latency comparison vs FastAPI, Django, Laravel, Fastify, and Axum has not yet been executed on Linux.
-- **External service integration tests:** Live PostgreSQL (`sql.pg`), Redis, and S3/R2 SigV4 endpoint tests (`s3.sigv4` requires caller-supplied `crypto.Crypto`, intentionally excluded from core zero-FFI packages).
-- **Automated browser visual smoke tests:** Playwright checks across Admin Studio and `heme_live` dashboards.
-- **Interactive full-stack CRUD wiring in showcase binaries:** `heme_saas` and `heme_uptime` binaries serve boot-time snapshots from real in-memory SQLite 3 (full DB mutations and auth flows are verified in their integration test suites).
+- **Interactive Showcase Binaries:** Upgraded `examples/heme_saas` (`7.87 MiB`) and `examples/heme_uptime` (`7.32 MiB`) from boot-time snapshots to persistent SQLite 3 interactive HTTP servers with Argon2id auth, atomic first-user admin, RBAC, double-submit CSRF, `Content-Type: application/json` (`415`), HTML form + JSON atomic bulk updates, percent/`+` search+sort, `LIKE` wildcard escaping, `SAAS_COOKIE_SECRET` persistence, `?page=` overflow guard, and 2-fail alert transitions.
+- **Playwright Browser Smoke CI:** [`tests/e2e/smoke.mjs`](tests/e2e/smoke.mjs) + [`.github/workflows/browser-smoke.yml`](.github/workflows/browser-smoke.yml) (green on Ubuntu Chromium [run `53155225351`](https://github.com/MuhammadSadiyev/heme/actions/runs/53155225351) and Windows Edge) — `0` console/page/CSP3 errors, real screenshots in `assets/screenshots/`.
+- **Live PostgreSQL 16, Redis 7 & RustFS S3 SigV4 CI:** [`integration/services/`](integration/services) (outside root `workspace.blood`, preserving zero-FFI core) + [`.github/workflows/services-ci.yml`](.github/workflows/services-ci.yml) (green [run `53157120791`](https://github.com/MuhammadSadiyev/heme/actions/runs/53157120791)).
+- **Linux `oha` Cross-Framework Shootout:** [`.github/workflows/bench-linux.yml`](.github/workflows/bench-linux.yml) + [`benchmarks/linux-oha/`](benchmarks/linux-oha) ([run `53156487046`](https://github.com/MuhammadSadiyev/heme/actions/runs/53156487046)): 1-thread `heme` **`144,569.7 req/s`** (`2.67 MiB` RSS, `0.66 MiB` bin) vs 1-thread Axum (`119,779.5`), 5-thread Axum (`153,556.1`), Fastify (`44,868.2`), PHP CLI (`15,016.6`), Django 4-worker (`6,843.3`), FastAPI (`2,627.9`).
+
+## Honest Caveats
+
+- Showcase `Set-Cookie` omits `Secure` on local `http://127.0.0.1` dev (enable behind HTTPS in production); `heme_uptime` is a local single-operator demo intended behind reverse-proxy auth.
+- Linux shootout benchmarks minimal `php -S` CLI dev server, not PHP-FPM/Laravel/Octane.
 
 ## Non-Goals
 

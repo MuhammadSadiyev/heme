@@ -2,6 +2,30 @@
 
 All notable changes to `heme` are documented here.
 
+## `v2.1.0` — 2027-01-01
+
+Closes all 4 open items from `v2.0.0`: interactive persistent SQLite 3 showcases, automated Playwright browser smoke CI, live PostgreSQL 16 / Redis 7 / RustFS S3 SigV4 CI, and reproducible Linux `oha` cross-framework shootout.
+
+### Added
+- **Interactive `examples/heme_saas` (`7.87 MiB` Windows `--release`) & `examples/heme_uptime` (`7.32 MiB` Windows `--release`):**
+  - `heme_saas`: `SAAS_DB` SQLite persistence, `SAAS_COOKIE_SECRET` session survival across restarts, Argon2id `owasp_19m` register/login/logout/me, atomic first-user `admin` promotion on `heme_memberships` (`TxMode.Immediate`), RBAC (`admin:items:read`, `admin:items:write`, `admin:items:export`, `admin:queues:read`, `admin:mail:read`, `jobs:write`), CSRF protection, HTML form (`application/x-www-form-urlencoded`) + JSON atomic bulk updates (`dedup`, cap `100`, `303`), `%20`/`+` query decoding, `LIKE` wildcard escaping (`ESCAPE '\\'`), combined search+sort, `?page=` bounds guard (`1..=10_000`), exact `heme_mail_outbox` count, atomic item+job insert, `20 req/s` (`burst 60`) rate limit, `/favicon.ico -> 204`, `autocomplete` attributes.
+  - `heme_uptime`: `UPTIME_DB` SQLite persistence, `uptime_csrf` double-submit + `Content-Type: application/json` (`415`), atomic 100-monitor cap (`429`), SSRF guard, empty `UPTIME_WEBHOOK_URL` disabling webhooks, `max_retries: 2` UI default, trimmed unused runtime deps (`kdf`/`password`/`totp` moved to `test_deps`).
+- **UI shell CSS (`v2/live/live.blood`):** High-contrast links (`10.71:1`), dark form/table styling, and `#heme-toast:empty{display:none}`.
+- **Playwright Browser Smoke (`tests/e2e/smoke.mjs`, `.github/workflows/browser-smoke.yml`):** Real browser E2E verifying 0 console/page/CSP3 errors, authz `401`/`403`, CSRF `403`, `415`, SSRF `422`, HTML bulk form, search+sort, `?page=` overflow guard, XLSX `PK` header, DB + session persistence across restart, 2-fail alert transition, and capturing `assets/screenshots/heme_{saas,uptime}.png`.
+- **Live PostgreSQL 16, Redis 7 & RustFS S3 SigV4 (`integration/services/`, `.github/workflows/services-ci.yml`):** Isolated outside root `workspace.blood` so core `packages/*` and `v2/*` stay zero-FFI. Tested `heme_data` + `heme_auth` + `heme_ops` live on PostgreSQL 16, `redis.Client.connect_url` live on Redis 7, and `s3.sigv4.presign_url` (`crypto.awslc.Live` + `host` header) PUT/GET round-trip live on RustFS.
+- **Linux `oha` Cross-Framework Shootout (`.github/workflows/bench-linux.yml`, `benchmarks/linux-oha/`):** Measured on Ubuntu Linux `4` vCPUs (`oha -z 10s -c 64 --json`): `heme` (1 thread, security headers + metrics) **`144,569.7 req/s`** (`2.67 MiB` RSS, `0.66 MiB` binary) vs Axum `current_thread` (`119,779.5`, `4.33 MiB`), Axum `multi_thread` 5t (`153,556.1`, `4.94 MiB`), Fastify (`44,868.2`, `94.25 MiB`), PHP `php -S` CLI (`15,016.6`, `64.48 MiB`), Django 4w (`6,843.3`, `181.97 MiB`), FastAPI (`2,627.9`, `50.69 MiB`).
+
+### Fixed (Devil's Advocate Rounds 1–3 → `yaxshi`)
+- Round 1: atomic first-user admin race, unauthenticated admin/export/queue/mail routes, `heme_uptime` CSRF + `415` + 100-monitor cap, HTML bulk form vs JSON mismatch, `query_param` percent/`+` decoding, search+sort + `LIKE` escaping, `SAAS_COOKIE_SECRET` persistence, rate limiting (`20/60`), atomic bulk/item+job transactions, OpenAPI `bearer_auth`, `rustfs/rustfs:latest`, `stderr` pipe deadlock, Blood `0.0.30` SHA-256 pinning, `Dep { name: "template" }`.
+- Round 2: `heme_outbox` → `heme_mail_outbox` SQL table typo, `member` access on `/admin/queues` and `/__heme/mail` (`admin:queues:read`, `admin:mail:read`), `?page=` `integer_overflow` crash guard, `browser-smoke.yml` `paths:`, RustFS `/minio/health/ready`.
+- Round 3: **`yaxshi`** (0 genuine bugs remaining).
+
+### Verification (All Green)
+- `heme CI`: [run `53157120806`](https://github.com/MuhammadSadiyev/heme/actions/runs/53157120806) — `0 lint findings`, **`165/165` tests passed**.
+- `Browser Smoke (Playwright)`: [run `53155225351`](https://github.com/MuhammadSadiyev/heme/actions/runs/53155225351) — **PASS** on Ubuntu Chromium (and locally on Windows Edge).
+- `Live Services Integration`: [run `53157120791`](https://github.com/MuhammadSadiyev/heme/actions/runs/53157120791) — **PASS** (PG16 + Redis 7 + RustFS S3 SigV4).
+- `Linux Cross-Framework Benchmark (oha)`: [run `53156487046`](https://github.com/MuhammadSadiyev/heme/actions/runs/53156487046) — **PASS**.
+
 ## `v2.0.0` — 2027-01-01
 
 Final **`v2.0.0`** flagship release uniting `heme`'s **30 pure-Blood `caps: []` Wasm-ready packages** with **8 `v2/*` full-stack modules/binaries** and **2 single-binary flagship showcases** built directly on **Blood `v0.0.30`** first-party bricks (`http`, `sql`, `sql.sqlite`, `jwt`, `ratelimit`, `metrics`, `cache`, `config`, `otel`, `schedule`, `html`, `zip`, `image`) — **zero C/C++/Rust FFI**.

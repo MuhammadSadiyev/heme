@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>heme — Blood vs Rust vs Node.js Showdown</title>
   <meta property="og:title" content="heme — Blood vs Rust vs Node.js Benchmarks" />
-  <meta property="og:description" content="30 zero-FFI, Wasm-ready web primitives in Blood 0.0.29. Honest apples-to-apples benchmarks: 4.3 MiB RSS vs 4.85 MiB Rust vs 42.9 MiB Node.js." />
+  <meta property="og:description" content="30 zero-FFI, Wasm-ready web primitives &amp; full-stack v2 framework on Blood 0.0.30. Linux oha: 144.6K req/s at 2.67 MiB RSS." />
   <meta property="og:image" content="https://raw.githubusercontent.com/MuhammadSadiyev/heme/main/assets/social-preview.png" />
   <meta name="twitter:card" content="summary_large_image" />
   <style>
@@ -103,7 +103,40 @@
       <div class="stat">
         <div class="label">Workspace Tests</div>
         <div class="value">165 / 165</div>
-        <div class="note">Passing on Blood 0.0.30 (v2.0.0)</div>
+        <div class="note">Passing on Blood 0.0.30 (v2.1.0)</div>
+      </div>
+    </section>
+
+    <section class="card" style="border-color: rgba(225, 29, 72, 0.55);">
+      <h2>Linux <code>oha</code> Cross-Framework <code>/healthz</code> Shootout (4 vCPU, c=64, 10s)</h2>
+      <p class="desc">Measured live on GitHub Actions Ubuntu Linux (<a href="https://github.com/MuhammadSadiyev/heme/actions/runs/53156487046">run 53156487046</a>). <code>heme</code> runs security headers + duration metrics middleware on every request; Axum/Fastify/FastAPI/Django/PHP are minimal baselines. Higher req/s is better.</p>
+      <div class="row">
+        <div class="row-head"><span class="lang">Axum (Rust, multi_thread 5t · 4.94 MiB RSS · 1.82 MiB bin)</span><span class="num">153,556.1 req/s</span></div>
+        <div class="track"><div class="bar rust" style="width: 100%;"></div></div>
+      </div>
+      <div class="row">
+        <div class="row-head"><span class="lang">heme v2/core_live (Blood 0.0.30, 1t · 2.67 MiB RSS · 0.66 MiB bin)</span><span class="num">144,569.7 req/s</span></div>
+        <div class="track"><div class="bar blood" style="width: 94.1%;"></div></div>
+      </div>
+      <div class="row">
+        <div class="row-head"><span class="lang">Axum (Rust, current_thread 1t · 4.33 MiB RSS · 1.82 MiB bin)</span><span class="num">119,779.5 req/s</span></div>
+        <div class="track"><div class="bar rust" style="width: 78.0%;"></div></div>
+      </div>
+      <div class="row">
+        <div class="row-head"><span class="lang">Fastify (Node.js 22 · 94.25 MiB RSS)</span><span class="num">44,868.2 req/s</span></div>
+        <div class="track"><div class="bar node" style="width: 29.2%;"></div></div>
+      </div>
+      <div class="row">
+        <div class="row-head"><span class="lang">PHP built-in CLI (php -S, NOT Laravel/FPM · 64.48 MiB RSS)</span><span class="num">15,016.6 req/s</span></div>
+        <div class="track"><div class="bar node" style="width: 9.8%; opacity: 0.7;"></div></div>
+      </div>
+      <div class="row">
+        <div class="row-head"><span class="lang">Django (Gunicorn sync 4w · 181.97 MiB RSS)</span><span class="num">6,843.3 req/s</span></div>
+        <div class="track"><div class="bar node" style="width: 4.5%; opacity: 0.55;"></div></div>
+      </div>
+      <div class="row">
+        <div class="row-head"><span class="lang">FastAPI (Uvicorn 1w · 50.69 MiB RSS)</span><span class="num">2,627.9 req/s</span></div>
+        <div class="track"><div class="bar node" style="width: 1.7%; opacity: 0.45;"></div></div>
       </div>
     </section>
 
@@ -211,7 +244,7 @@
 
     <footer>
       <span>Reproducible source: <a href="https://github.com/MuhammadSadiyev/heme/tree/main/benchmarks/showdown">benchmarks/showdown/</a></span>
-      <span><a href="kuma.html">Live Blood Wasm Demo</a> · <a href="https://github.com/MuhammadSadiyev/heme">GitHub</a> · <a href="https://github.com/MuhammadSadiyev/heme/releases/tag/v2.0.0">v2.0.0</a></span>
+      <span><a href="kuma.html">Live Blood Wasm Demo</a> · <a href="https://github.com/MuhammadSadiyev/heme">GitHub</a> · <a href="https://github.com/MuhammadSadiyev/heme/releases/tag/v2.1.0">v2.1.0</a></span>
     </footer>
   </div>
 </body>

@@ -342,4 +342,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: linux-oha-shootout
-          path: /tmp/bench/out/*
+          path: |
+            /tmp/bench/out/summary.md
+            /tmp/bench/out/bench-results.json
