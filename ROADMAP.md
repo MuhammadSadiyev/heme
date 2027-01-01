@@ -12,9 +12,9 @@ Full-stack `v2/*` modules build directly on top of Blood **`v0.0.30`** first-par
 - **Backend (4):** `paginate`, `db`, `queue`, `fsm`
 - **Ops & DX (4):** `observability`, `admin`, `sse_ws`, `cli`
 
-## Shipped — `v1.1.0` → `v1.9.0` (Full-Stack Framework on Blood `0.0.30`)
+## Shipped — `v1.1.0` → `v2.0.0` (Full-Stack Framework on Blood `0.0.30`)
 
-- **`v1.1.0` — `v2/core` (`heme_core`) + `v2/core_live`:** Unified `HemeApp`, `/healthz`, `/readyz`, `/metrics`, `/openapi.json`, `/docs`, rate limiting, strict CORS, CSP3 nonces, RFC 9457 problems (`604.5 KiB` demo binary).
+- **`v1.1.0` — `v2/core` (`heme_core`) + `v2/core_live`:** Unified `HemeApp`, `/healthz`, `/readyz`, `/metrics`, `/openapi.json`, `/docs`, rate limiting, strict CORS, CSP3 nonces, RFC 9457 problems (`621.0 KiB` binary at `v2.0.0`).
 - **`v1.2.0` — `v2/data` (`heme_data`):** Reversible migrations (`migrate_up`, `migration_status`, `rollback_last`), atomic checksum-verified seeds, `TenantScope`, soft delete/restore, optimistic CAS, bound keyset pagination, `sql.load_many_with_key`.
 - **`v1.3.0` — `v2/auth` (`heme_auth`):** Orgs/users/memberships, Argon2id, signed DB sessions, email verify & password reset, org invites, AES-256-GCM TOTP 2FA + recovery codes, RBAC, scoped PATs, pure-Blood HS256 JWT (`jwt.verify_with`), strict OAuth 2.1 PKCE presets, audit log.
 - **`v1.4.0` — `v2/admin` (`heme_admin`) + `v2/live` (`heme_live`):** Both `caps: []` Wasm-ready — Admin Studio with real DEFLATE `.xlsx`, formula-safe RFC 4180 CSV, RBAC/CSRF, CSP3 nonces; typed `html.Html` SSE DOM patch engine + zero-CDN client shell.

@@ -2,6 +2,31 @@
 
 All notable changes to `heme` are documented here.
 
+## `v2.0.0` — 2027-01-01
+
+Final **`v2.0.0`** flagship release uniting `heme`'s **30 pure-Blood `caps: []` Wasm-ready packages** with **8 `v2/*` full-stack modules/binaries** and **2 single-binary flagship showcases** built directly on **Blood `v0.0.30`** first-party bricks (`http`, `sql`, `sql.sqlite`, `jwt`, `ratelimit`, `metrics`, `cache`, `config`, `otel`, `schedule`, `html`, `zip`, `image`) — **zero C/C++/Rust FFI**.
+
+### Release Summary (`v1.0.0` → `v2.0.0`)
+- **`v1.1.0`:** `v2/core` (`heme_core`) + `v2/core_live` (`621.0 KiB` `--release`, `5.75 MiB` WS / `6.41 MiB` priv RAM re-measured at `v2.0.0`).
+- **`v1.2.0`:** `v2/data` (`heme_data`) — reversible migrations, atomic checksum-verified seeds, `TenantScope`, soft delete/restore, optimistic CAS, bound keyset pagination.
+- **`v1.3.0`:** `v2/auth` (`heme_auth`) — orgs/users/memberships, Argon2id, DB sessions, email verify & reset, invites, AES-256-GCM TOTP 2FA, RBAC, PATs, pure HS256 JWT, OAuth 2.1 PKCE, audit log.
+- **`v1.4.0`:** `v2/admin` (`heme_admin`, `caps: []`) + `v2/live` (`heme_live`, `caps: []`) — Admin Studio w/ real DEFLATE `.xlsx` & typed `html.Html` SSE patch engine.
+- **`v1.5.0`:** `v2/ops` (`heme_ops`) — persistent SQL job queue + DLQ, Blood `schedule` 5-field cron, safe storage keys, CSP dev mailbox, SSRF-guarded signed webhooks.
+- **`v1.6.0`:** `v2/cli` (`heme_cli`, `5.26 MiB` w/ embedded SQLite 3) — `new`, `generate`/`g`, live SQLite `migrate`, `doctor`, `routes`, `openapi export`.
+- **`v1.7.0`:** Ops `/admin/queues` monitoring UI, pure-Blood `image` PNG thumbnails, authenticated O(1)-ring `RealtimeHub` SSE channels.
+- **`v1.8.0`:** Blood `cache`/`config`/`otel` integrations in `heme_core` + streaming pure-Blood polling file watcher (`heme dev`).
+- **`v1.9.0`:** Flagship showcases `examples/heme_saas` (`5.69 MiB`, `9.60 MiB` WS / `7.19 MiB` priv RAM) & `examples/heme_uptime` (`5.46 MiB`, `9.62 MiB` WS / `7.43 MiB` priv RAM), dual-nonce CSP3 fix in `packages/middleware`.
+
+### Verification
+- Full workspace (`blood 0.0.30`, LLVM 23): **`165/165` tests passed** (`0 failed`, `0 skipped`, `0 refused`), **`0 lint findings`** across all linted core, Wasm, `v2/*`, and flagship showcase packages.
+- Every phase (`v1.1.0` → `v1.9.0`) passed independent Devil's Advocate audits (**`yaxshi`**) and green Ubuntu Linux CI before tagging.
+
+### Honest Open / WIP (`OCHIQ / WIP`)
+- Linux `oha`/`wrk` cross-framework shootout vs FastAPI, Django, Laravel, Fastify, and Axum.
+- Live PostgreSQL (`sql.pg`), Redis, and S3/R2 SigV4 endpoint tests (`s3.sigv4` requires caller-supplied `crypto.Crypto`).
+- Automated Playwright browser visual checks across Admin Studio & `heme_live` dashboards.
+- Interactive write/auth HTTP endpoints in `heme_saas` and `heme_uptime` binaries (currently boot-time snapshots from real in-memory SQLite 3; full DB/auth/TOTP/webhook mutations are verified in their test suites).
+
 ## `v1.9.0` — 2027-01-01
 
 Release candidate for **`v2.0.0`**: adds flagship single-binary showcase apps **`examples/heme_saas`** and **`examples/heme_uptime`**, fixes dual-directive CSP3 nonce headers in **`packages/middleware`**, updates `ROADMAP.md` & `README.md`, and publishes live measured Windows loopback binary/RAM numbers.

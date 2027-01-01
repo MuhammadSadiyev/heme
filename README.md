@@ -15,9 +15,10 @@
 <p>Zero FFI. Built on Blood <code>v0.0.30</code> first-party bricks &mdash; 30 <code>caps: []</code> Wasm-ready packages + 7 full-stack <code>v2</code> pillars + single-binary showcases.</p>
 
 <p>
-  <a href="https://github.com/MuhammadSadiyev/heme/releases/tag/v1.9.0"><img src="https://img.shields.io/badge/release-v1.9.0-e11d48?style=flat-square" alt="Release v1.9.0"></a>
+  <a href="https://github.com/MuhammadSadiyev/heme/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/release-v2.0.0-e11d48?style=flat-square" alt="Release v2.0.0"></a>
   <a href="https://github.com/MuhammadSadiyev/heme/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/MuhammadSadiyev/heme/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
   <img src="https://img.shields.io/badge/Blood-0.0.30-18181b?style=flat-square" alt="Blood 0.0.30">
+  <img src="https://img.shields.io/badge/tests-165%2F165-16a34a?style=flat-square" alt="165/165 Tests">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-475569?style=flat-square" alt="MIT"></a>
 </p>
 
@@ -90,7 +91,7 @@ test "heme quick start" {
 
 | Binary | Size | Working Set (RAM) | Private RAM | Notes |
 |---|---:|---:|---:|---|
-| [`v2/core_live`](v2/core_live) | `604.5 KiB` | `5.21 MiB` | `6.38 MiB` | Live HTTP/1.1 API spine |
+| [`v2/core_live`](v2/core_live) | `621.0 KiB` | `5.75 MiB` | `6.41 MiB` | Live HTTP/1.1 API spine |
 | [`v2/cli`](v2/cli) (`heme.exe`) | `5.26 MiB` | — | — | CLI + embedded SQLite 3 (`bsqlite`) |
 | [`examples/heme_uptime`](examples/heme_uptime) | `5.46 MiB` | `9.62 MiB` | `7.43 MiB` | Boot-time SQLite snapshot + SSE + monitor UI |
 | [`examples/heme_saas`](examples/heme_saas) | `5.69 MiB` | `9.60 MiB` | `7.19 MiB` | Boot-time SQLite snapshot + Admin + XLSX/CSV + Queues + Mail |
@@ -127,10 +128,11 @@ flowchart BT
     A["API Layer (5): session · di_schema · openapi · config_ext · testkit"]
     B["Backend (4): paginate · db · queue · fsm"]
     O["Ops & DX (4): observability · admin · sse_ws · cli"]
-    E["Examples (6): uptime_kuma · uptime_kuma_wasm · lms · saas_api · clinic_booking · inventory_xlsx"]
+    V2["Full-Stack v2 (8): core · core_live · data · auth · admin · live · ops · cli"]
+    E["Examples (8): heme_saas · heme_uptime · uptime_kuma · uptime_kuma_wasm · lms · saas_api · clinic_booking · inventory_xlsx"]
     F --> S & H
     S & H --> A
-    A --> B --> O --> E
+    A --> B --> O --> V2 --> E
 ```
 
 ---
@@ -181,7 +183,7 @@ flowchart BT
 
 ## Examples
 
-- **[`examples/heme_saas`](examples/heme_saas)** — **Multi-tenant SaaS starter** wiring all 6 `v2` modules (`5.69 MiB` single binary, boot-time SQLite snapshot + Admin Studio + CSV + real DEFLATE `.xlsx` + Queue Monitor + Dev Mailbox)
+- **[`examples/heme_saas`](examples/heme_saas)** — **Multi-tenant SaaS starter** wiring all 6 `v2` library modules (`heme_core`, `heme_data`, `heme_auth`, `heme_admin`, `heme_live`, `heme_ops` — `5.69 MiB` single binary, boot-time SQLite snapshot + Admin Studio + CSV + real DEFLATE `.xlsx` + Queue Monitor + Dev Mailbox)
 - **[`examples/heme_uptime`](examples/heme_uptime)** — **Self-hosted Uptime Monitor showcase** (`5.46 MiB` single binary, atomic CAS SQLite probes + monotonic `state_seq` alerts + TOTP 2FA suite + SSRF-safe signed webhooks + SSE snapshot)
 - **[`examples/uptime_kuma`](examples/uptime_kuma)** — **Uptime Kuma clone** wiring 12 `heme` packages (`363.1 ns` dispatch · `3.81 ns` O(1) ring buffer · `4.3 MiB` RSS)
 - **[`examples/uptime_kuma_wasm`](examples/uptime_kuma_wasm)** — **Real `wasm32` cdylib** (`48.3 KiB`, `0 imports` — **[Try live in browser →](https://muhammadsadiyev.github.io/heme/kuma.html)**)
