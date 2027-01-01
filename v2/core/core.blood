@@ -1,0 +1,408 @@
+// Flagship heme v2.0 application spine — built directly ON TOP of Blood v0.0.30's
+// `http`, `ratelimit`, and `metrics` bricks, unified with heme's unique `validate`,
+// `openapi`, `di_schema`, `session` (RBAC), and `middleware` (SecurityHeaders, ProblemDetails).
+namespace heme_core
+
+pub const SYS_HEALTHZ: u32 = 90001u32
+pub const SYS_READYZ: u32 = 90002u32
+pub const SYS_METRICS: u32 = 90003u32
+pub const SYS_OPENAPI: u32 = 90004u32
+pub const SYS_DOCS: u32 = 90005u32
+
+/// Errors raised during `heme_core` boot/setup.
+@derive(Copy, Eq, Show)
+pub enum CoreError {
+    MetricsInitFailed
+    DiValidationFailed
+    UnsafeProdConfig
+}
+
+/// Framework runtime configuration with safe defaults.
+pub struct HemeConfig {
+    pub service_name: str
+    pub version: str
+    pub server_url: str
+    pub port: u16
+    pub is_prod: bool
+    pub enable_docs: bool
+    pub ready: bool
+    pub rate_per_sec: u64
+    pub rate_burst: u64
+    pub csp_nonce: str
+    pub cors_origin: str
+}
+
+/// Safe default configuration for APIs and local development.
+pub fn HemeConfig.default(service_name: str, version: str) -> HemeConfig {
+    HemeConfig {
+        service_name: service_name.clone(),
+        version: version.clone(),
+        server_url: "http://127.0.0.1:8080",
+        port: 8080u16,
+        is_prod: false,
+        enable_docs: true,
+        ready: true,
+        rate_per_sec: 100u64,
+        rate_burst: 200u64,
+        csp_nonce: "",
+        cors_origin: "",
+    }
+}
+
+/// Declarative route entry registered on both Blood's `http.RouterBuilder` and `heme/openapi`.
+pub struct HemeRoute {
+    pub method: http.Method
+    pub path: str
+    pub id: u32
+}
+
+/// Unified heme v2 application runtime combining Blood's `ratelimit` & `metrics`
+/// with heme's `openapi`, `di_schema`, and `middleware` security headers.
+pub struct HemeApp {
+    pub config: HemeConfig
+    pub limiter: ratelimit.AtomicLimiter
+    pub metrics_reg: metrics.Registry
+    pub req_counter: metrics.Counter
+    pub err_counter: metrics.Counter
+    pub rl_counter: metrics.Counter
+    pub latency_ms: metrics.Histogram
+    pub openapi: OpenApiSpec
+    pub di: DiContainer
+    pub security: SecurityHeaders
+    pub routes: Vec<HemeRoute>
+}
+
+/// Initializes a new `HemeApp` with Blood Prometheus metrics and atomic rate limiting.
+pub fn HemeApp.new(move config: HemeConfig) -> HemeApp fails { CoreError } {
+    let reg = metrics.Registry.new()
+    errdefer metrics.Registry.close(move reg)
+    let buckets: [f64; 8] = [0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 50.0, 250.0]
+    let req_c = reg.counter("heme_http_requests_total", "Total HTTP requests handled") catch {
+        _ => { fail .MetricsInitFailed }
+    }
+    errdefer metrics.Counter.close(move req_c)
+    let err_c = reg.counter("heme_http_errors_total", "Total HTTP 4xx/5xx responses") catch {
+        _ => { fail .MetricsInitFailed }
+    }
+    errdefer metrics.Counter.close(move err_c)
+    let rl_c = reg.counter("heme_http_rate_limited_total", "Total HTTP 429 rate-limited responses") catch {
+        _ => { fail .MetricsInitFailed }
+    }
+    errdefer metrics.Counter.close(move rl_c)
+    let lat_h = reg.histogram("heme_http_request_duration_ms", "HTTP request latency in ms", buckets) catch {
+        _ => { fail .MetricsInitFailed }
+    }
+    errdefer metrics.Histogram.close(move lat_h)
+    let rl_cfg = if config.rate_per_sec == 0u64 {
+        ratelimit.Config.unlimited()
+    } else {
+        ratelimit.Config.per_second(config.rate_per_sec, config.rate_burst)
+    }
+    let spec = OpenApiSpec.new(config.service_name, config.version, config.server_url)
+    spec.has_bearer_auth = true
+    let sec = SecurityHeaders.default(config.csp_nonce)
+    HemeApp {
+        config,
+        limiter: ratelimit.AtomicLimiter.new(rl_cfg),
+        metrics_reg: reg,
+        req_counter: req_c,
+        err_counter: err_c,
+        rl_counter: rl_c,
+        latency_ms: lat_h,
+        openapi: spec,
+        di: DiContainer.new(),
+        security: sec,
+        routes: Vec.new(),
+    }
+}
+
+/// Closes owned Blood `metrics` handles cleanly on shutdown.
+pub fn close_heme_app(move app: HemeApp) {
+    let HemeApp { metrics_reg, req_counter, err_counter, rl_counter, latency_ms, .. } = move app
+    metrics.Counter.close(move req_counter)
+    metrics.Counter.close(move err_counter)
+    metrics.Counter.close(move rl_counter)
+    metrics.Histogram.close(move latency_ms)
+    metrics.Registry.close(move metrics_reg)
+}
+
+/// Ambient framework runtime service wired into `http.App` layers via `provide`.
+pub service HemeRuntime {
+    fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict }
+    fn prelude(req: http.Request, now_ns: u64) -> Option<http.Response>
+    fn finalize(start_ns: u64, move resp: http.Response) -> http.Response
+}
+
+/// Default live `HemeRuntime` layer backed by a `HemeApp` instance (auto-closed on exit).
+pub layer LiveHemeRuntime(move app: HemeApp): HemeRuntime {
+    defer close_heme_app(move app)
+    fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        app.register_system_routes(mut b)?
+        for i in 0..app.routes.len() {
+            let rt = app.routes[i]
+            b.add(rt.method, rt.path, rt.id)?
+        }
+    }
+    fn prelude(req: http.Request, now_ns: u64) -> Option<http.Response> {
+        app.handle_prelude(req, now_ns)
+    }
+    fn finalize(start_ns: u64, move resp: http.Response) -> http.Response {
+        app.finalize_response(start_ns, move resp)
+    }
+}
+
+/// Validates boot invariants: DI cycle check (returning topological boot order) and strict prod config guards.
+pub fn HemeApp.boot_check(app: HemeApp) -> Vec<str> fails { CoreError } {
+    let order = app.di.resolve_boot_order() catch {
+        DiError.DuplicateService | DiError.UnknownService | DiError.CircularDependency => {
+            fail .DiValidationFailed
+        }
+    }
+    if app.config.is_prod && app.config.cors_origin == "*" {
+        fail .UnsafeProdConfig
+    }
+    order
+}
+
+/// Registers built-in system routes (`/healthz`, `/readyz`, `/metrics`, `/openapi.json`, `/docs`).
+pub fn HemeApp.register_system_routes(app: HemeApp, mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(http.Method.Get, "/healthz", SYS_HEALTHZ)?
+    b.add(http.Method.Get, "/readyz", SYS_READYZ)?
+    b.add(http.Method.Get, "/metrics", SYS_METRICS)?
+    b.add(http.Method.Get, "/openapi.json", SYS_OPENAPI)?
+    if app.config.enable_docs {
+        b.add(http.Method.Get, "/docs", SYS_DOCS)?
+    }
+}
+
+fn method_str(m: http.Method) -> str {
+    match m {
+        .Get => "get"
+        .Post => "post"
+        .Put => "put"
+        .Patch => "patch"
+        .Delete => "delete"
+        .Head => "head"
+        .Options => "options"
+        _ => "get"
+    }
+}
+
+/// Declares an application route on `app`, wiring BOTH `http.RouterBuilder` and OpenAPI 3.1.
+pub fn HemeApp.route(
+    mut app: HemeApp,
+    method: http.Method,
+    path: str,
+    id: u32,
+    operation_id: str,
+    summary: str,
+    tag: str,
+    bearer_auth: bool,
+) {
+    app.routes.push(HemeRoute { method, path: path.clone(), id })
+    let op = OpenApiOperation {
+        method: method_str(method),
+        path: path.clone(),
+        operation_id: operation_id.clone(),
+        summary: summary.clone(),
+        tag: tag.clone(),
+        params: Vec.new(),
+        request_schema: "",
+        response_status: 200u16,
+        response_schema: "",
+        security_scheme: if bearer_auth { "bearerAuth" } else { "" },
+    }
+    app.openapi.add_operation(move op)
+}
+
+/// Escapes minimal JSON string characters (`"`, `\`, `\r`, `\n`).
+fn esc_json(s: str) -> str {
+    let raw: [u8] = s
+    let out = ""
+    for b in raw {
+        if b == '"' { out.push("\\\"") }
+        else if b == '\\' { out.push("\\\\") }
+        else if b == '\r' { out.push("\\r") }
+        else if b == '\n' { out.push("\\n") }
+        else {
+            let tmp = std.bytes.Bytes.with_capacity(1)
+            tmp.push_byte(b)
+            let ch = tmp.to_str() catch { std.Malformed { .. } => "?" }
+            out.push(ch)
+        }
+    }
+    out
+}
+
+/// Builds a `200 OK` JSON response.
+pub fn json_ok(move body: str) -> http.Response {
+    http.Response.text(200u16, move body).with_content_type("application/json")
+}
+
+/// Builds a JSON response with an explicit HTTP status code.
+pub fn json_status(status: u16, move body: str) -> http.Response {
+    http.Response.text(status, move body).with_content_type("application/json")
+}
+
+/// Named fields for an RFC 9457 `application/problem+json` response (prevents transposed args).
+pub struct ProblemArgs {
+    pub problem_type: str
+    pub title: str
+    pub detail: str
+    pub instance: str
+}
+
+/// Builds an RFC 9457 `application/problem+json` response.
+pub fn problem(status: u16, args: ProblemArgs) -> http.Response {
+    let pt = esc_json(args.problem_type)
+    let ti = esc_json(args.title)
+    let de = esc_json(args.detail)
+    let ins = esc_json(args.instance)
+    let payload = "{\"type\":\"${pt}\",\"title\":\"${ti}\",\"status\":${status},\"detail\":\"${de}\",\"instance\":\"${ins}\"}"
+    http.Response.text(status, move payload).with_content_type("application/problem+json")
+}
+
+/// Builds a `422 Unprocessable Entity` RFC 9457 response carrying all `validate.Report` issues.
+pub fn validation_problem(report: Report, instance: str) -> http.Response {
+    let ins = esc_json(instance)
+    let issues_json = report.to_json()
+    let payload = "{\"type\":\"https://heme.dev/errors/validation\",\"title\":\"Validation Failed\",\"status\":422,\"detail\":\"One or more fields failed validation\",\"instance\":\"${ins}\",\"errors\":${issues_json}}"
+    http.Response.text(422u16, move payload).with_content_type("application/problem+json")
+}
+
+/// Extracts a required Bearer token, returning a `401` RFC 9457 response when absent.
+pub fn require_bearer(req: http.Request, instance: str) -> Result<str, http.Response> {
+    match req.bearer() {
+        .Some(tok) => {
+            if tok.len() == 0u64 {
+                .Err(problem(401u16, ProblemArgs { problem_type: "https://heme.dev/errors/unauthorized", title: "Unauthorized", detail: "Empty bearer token", instance: instance.clone() }))
+            } else {
+                .Ok(tok)
+            }
+        }
+        .None => .Err(problem(401u16, ProblemArgs { problem_type: "https://heme.dev/errors/unauthorized", title: "Unauthorized", detail: "Missing Authorization: Bearer token", instance: instance.clone() })),
+    }
+}
+
+/// Enforces a `heme/session` RBAC permission check, returning `Some(403 ProblemDetails)` if denied.
+pub fn require_permission(policy: RbacPolicy, roles: [str], perm: str, instance: str) -> Option<http.Response> {
+    if policy.is_allowed(roles, perm) {
+        .None
+    } else {
+        .Some(problem(403u16, ProblemArgs { problem_type: "https://heme.dev/errors/forbidden", title: "Forbidden", detail: "Missing required permission: ${perm}", instance: instance.clone() }))
+    }
+}
+
+/// Parses route parameter `idx` as `u64`, returning a `400` RFC 9457 response if missing or non-numeric.
+pub fn param_u64(req: http.Request, idx: u64, name: str, instance: str) -> Result<u64, http.Response> {
+    let raw = match req.param(idx) {
+        .Some(v) => v
+        .None => {
+            return .Err(problem(400u16, ProblemArgs { problem_type: "https://heme.dev/errors/bad-param", title: "Invalid Parameter", detail: "Missing path parameter: ${name}", instance: instance.clone() }))
+        }
+    }
+    let bytes: [u8] = raw
+    if bytes.len() == 0u64 {
+        return .Err(problem(400u16, ProblemArgs { problem_type: "https://heme.dev/errors/bad-param", title: "Invalid Parameter", detail: "Empty path parameter: ${name}", instance: instance.clone() }))
+    }
+    let acc: u64 = 0u64
+    for b in bytes {
+        if b < '0' || b > '9' {
+            return .Err(problem(400u16, ProblemArgs { problem_type: "https://heme.dev/errors/bad-param", title: "Invalid Parameter", detail: "Expected unsigned integer for ${name}", instance: instance.clone() }))
+        }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            return .Err(problem(400u16, ProblemArgs { problem_type: "https://heme.dev/errors/bad-param", title: "Invalid Parameter", detail: "Overflow parsing ${name}", instance: instance.clone() }))
+        }
+        acc = acc * 10u64 + d
+    }
+    .Ok(acc)
+}
+
+/// Attaches `heme/middleware` security headers (and configured CORS origin) to `resp`.
+pub fn HemeApp.with_security_headers(app: HemeApp, move resp: http.Response) -> http.Response {
+    let r = move resp
+    r = r.with_header("X-Content-Type-Options", "nosniff")
+    r = r.with_header("X-Frame-Options", app.security.frame_options)
+    r = r.with_header("Referrer-Policy", app.security.referrer_policy)
+    r = r.with_header("Permissions-Policy", app.security.permissions_policy)
+    if app.security.csp.len() > 0u64 {
+        r = r.with_header("Content-Security-Policy", app.security.csp)
+    }
+    if app.config.cors_origin.len() > 0u64 {
+        r = r.with_header("Access-Control-Allow-Origin", app.config.cors_origin)
+        r = r.with_header("Vary", "Origin")
+    }
+    r
+}
+
+/// Runs rate limiting (via Blood `ratelimit.AtomicLimiter`), unmatched 404/405 handling,
+/// and built-in system routes (`/healthz`, `/readyz`, `/metrics`, `/openapi.json`, `/docs`).
+/// Returns `Some(Response)` when the request is already handled; `None` proceeds to user handlers.
+pub fn HemeApp.handle_prelude(app: HemeApp, req: http.Request, now_ns: u64) -> Option<http.Response> {
+    let decision = app.limiter.check(now_ns)
+    match decision {
+        .Allowed => {}
+        .Denied { retry_after_ns } => {
+            app.rl_counter.inc()
+            let secs = if retry_after_ns == 0u64 {
+                0u64
+            } else {
+                (retry_after_ns - 1u64) / ratelimit.NS_PER_SEC + 1u64
+            }
+            let resp = problem(429u16, ProblemArgs { problem_type: "https://heme.dev/errors/rate-limited", title: "Too Many Requests", detail: "Rate limit exceeded", instance: req.pattern.clone() })
+            return .Some(resp.with_header("Retry-After", "${secs}"))
+        }
+        .ExceedsBurst => {
+            app.rl_counter.inc()
+            return .Some(problem(429u16, ProblemArgs { problem_type: "https://heme.dev/errors/rate-limited", title: "Too Many Requests", detail: "Request exceeds burst limit", instance: req.pattern.clone() }))
+        }
+    }
+
+    match http.unmatched_response(req) {
+        .Some(unmatched) => {
+            let st = unmatched.status
+            let title = if st == 405u16 { "Method Not Allowed" } else { "Not Found" }
+            let resp = problem(st, ProblemArgs { problem_type: "https://heme.dev/errors/http-${st}", title: title.clone(), detail: title, instance: "" })
+            return .Some(resp)
+        }
+        .None => {}
+    }
+
+    match req.route_id {
+        SYS_HEALTHZ => {
+            let svc = esc_json(app.config.service_name)
+            let ver = esc_json(app.config.version)
+            .Some(json_ok("{\"status\":\"ok\",\"service\":\"${svc}\",\"version\":\"${ver}\"}"))
+        }
+        SYS_READYZ => {
+            if app.config.ready {
+                .Some(json_ok("{\"ready\":true}"))
+            } else {
+                .Some(json_status(503u16, "{\"ready\":false}"))
+            }
+        }
+        SYS_METRICS => {
+            let body = app.metrics_reg.export_prometheus()
+            .Some(http.Response.text(200u16, move body).with_content_type("text/plain; version=0.0.4; charset=utf-8"))
+        }
+        SYS_OPENAPI => .Some(json_ok(app.openapi.to_json())),
+        SYS_DOCS => {
+            let html_doc = render_docs_html(app.config.service_name, "/openapi.json")
+            .Some(http.Response.text(200u16, move html_doc).with_content_type("text/html; charset=utf-8"))
+        }
+        _ => .None,
+    }
+}
+
+/// Records Prometheus request metrics & latency, then attaches security headers.
+pub fn HemeApp.finalize_response(app: HemeApp, start_ns: u64, move resp: http.Response) -> http.Response {
+    app.req_counter.inc()
+    if resp.status >= 400u16 {
+        app.err_counter.inc()
+    }
+    let elapsed_ns = std.perf.now_ns() - start_ns
+    let elapsed_ms = elapsed_ns.to_f64() / 1_000_000.0
+    app.latency_ms.observe(elapsed_ms)
+    app.with_security_headers(move resp)
+}

@@ -1,0 +1,165 @@
+// Integration tests for heme v2.0 `heme_core` spine using Blood's zero-socket `http.call`.
+namespace heme_core
+
+const ROUTE_ITEM_GET: u32 = 10u32
+const ROUTE_ADMIN_ONLY: u32 = 11u32
+const ROUTE_VALIDATE: u32 = 12u32
+
+service AuthCtx {
+    fn check_perm(roles: [str], perm: str, instance: str) -> Option<http.Response>
+}
+
+layer AuthCtxImpl(move rbac: RbacPolicy): AuthCtx {
+    fn check_perm(roles: [str], perm: str, instance: str) -> Option<http.Response> {
+        require_permission(rbac, roles, perm, instance)
+    }
+}
+
+fn resp_body_str(r: http.Response) -> str fails { std.Malformed } {
+    let raw = r.body.as_bytes()
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        b.push_byte(raw[i])
+    }
+    b.to_str()?
+}
+
+layer DemoApp: http.App needs { HemeRuntime, AuthCtx } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        HemeRuntime.register_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let start = std.perf.now_ns()
+        match HemeRuntime.prelude(req, 1_000_000_000u64) {
+            .Some(r) => return HemeRuntime.finalize(start, move r)
+            .None => {}
+        }
+        let r = match req.route_id {
+            ROUTE_ITEM_GET => {
+                match param_u64(req, 0u64, "id", "/api/v1/items/{id}") {
+                    .Ok(id) => json_ok("{\"id\":${id}}")
+                    .Err(e) => e
+                }
+            }
+            ROUTE_ADMIN_ONLY => {
+                match require_bearer(req, "/admin/item") {
+                    .Err(e) => e
+                    .Ok(_tok) => {
+                        let roles: [str; 1] = ["viewer"]
+                        match AuthCtx.check_perm(roles, "items:delete", "/admin/item") {
+                            .Some(e) => e
+                            .None => json_ok("{\"deleted\":true}")
+                        }
+                    }
+                }
+            }
+            ROUTE_VALIDATE => {
+                let rep = Report.new()
+                rep.push("email", "invalid_email", "Must be a valid email address")
+                validation_problem(rep, "/validate")
+            }
+            _ => problem(404u16, ProblemArgs { problem_type: "https://heme.dev/errors/not-found", title: "Not Found", detail: "Route missing", instance: "" })
+        }
+        HemeRuntime.finalize(start, move r)
+    }
+}
+
+test "heme_core built-in routes: healthz, readyz, metrics, openapi.json, docs, security headers" {
+    let cfg = HemeConfig.default("Demo API", "2.0.0")
+    cfg.cors_origin = "https://app.heme.dev"
+    let app = HemeApp.new(move cfg)?
+    app.route(http.Method.Get, "/api/v1/items/{id}", ROUTE_ITEM_GET, "item.get", "Get item by ID", "items", false)
+    app.route(http.Method.Delete, "/admin/item", ROUTE_ADMIN_ONLY, "item.delete", "Delete item", "admin", true)
+    app.route(http.Method.Post, "/validate", ROUTE_VALIDATE, "item.validate", "Validate payload", "items", false)
+
+    let ok_reg = true
+    app.di.register("db", .Singleton, Vec.new()) catch {
+        DiError.DuplicateService | DiError.UnknownService | DiError.CircularDependency => { ok_reg = false }
+    }
+    let svc_deps: Vec<str> = Vec.new()
+    svc_deps.push("db")
+    app.di.register("users", .RequestScoped, move svc_deps) catch {
+        DiError.DuplicateService | DiError.UnknownService | DiError.CircularDependency => { ok_reg = false }
+    }
+    let order = app.boot_check() catch {
+        CoreError.MetricsInitFailed | CoreError.DiValidationFailed | CoreError.UnsafeProdConfig => {
+            ok_reg = false
+            Vec<str>.new()
+        }
+    }
+    if !ok_reg {
+        close_heme_app(move app)
+        assert(false)
+        return
+    }
+    assert(order.len() == 2)
+    assert(order[0] == "db")
+    assert(order[1] == "users")
+
+    let rbac = RbacPolicy.new()
+    rbac.grant("admin", "items:delete")
+
+    provide { LiveHemeRuntime(move app), AuthCtxImpl(move rbac), DemoApp } {
+        let h = http.call(http.Method.Get, "/healthz")
+        assert(h.status == 200u16)
+        assert(resp_body_str(h)?.contains("\"service\":\"Demo API\""))
+        assert(h.header("X-Content-Type-Options") is .Some("nosniff"))
+        assert(h.header("Access-Control-Allow-Origin") is .Some("https://app.heme.dev"))
+
+        let rdy = http.call(http.Method.Get, "/readyz")
+        assert(rdy.status == 200u16)
+
+        let item = http.call(http.Method.Get, "/api/v1/items/42")
+        assert(item.status == 200u16)
+        assert(resp_body_str(item)? == "{\"id\":42}")
+
+        let bad_id = http.call(http.Method.Get, "/api/v1/items/abc")
+        assert(bad_id.status == 400u16)
+        assert(resp_body_str(bad_id)?.contains("Invalid Parameter"))
+
+        let spec = http.call(http.Method.Get, "/openapi.json")
+        assert(spec.status == 200u16)
+        assert(resp_body_str(spec)?.contains("\"openapi\":\"3.1.0\""))
+
+        let docs = http.call(http.Method.Get, "/docs")
+        assert(docs.status == 200u16)
+        assert(resp_body_str(docs)?.contains("Demo API"))
+
+        let met = http.call(http.Method.Get, "/metrics")
+        assert(met.status == 200u16)
+        assert(resp_body_str(met)?.contains("heme_http_requests_total"))
+        assert(resp_body_str(met)?.contains("heme_http_request_duration_ms"))
+
+        let nf = http.call(http.Method.Get, "/nope")
+        assert(nf.status == 404u16)
+        assert(resp_body_str(nf)?.contains("Not Found"))
+
+        let unauth = http.call(http.Method.Delete, "/admin/item")
+        assert(unauth.status == 401u16)
+
+        let forb = http.call(http.Method.Delete, "/admin/item", "Authorization: Bearer valid-tok\r\n")
+        assert(forb.status == 403u16)
+        assert(resp_body_str(forb)?.contains("items:delete"))
+
+        let val = http.call(http.Method.Post, "/validate")
+        assert(val.status == 422u16)
+        assert(resp_body_str(val)?.contains("invalid_email"))
+    }
+}
+
+test "heme_core rate limit enforces 429 + Retry-After via Blood ratelimit.AtomicLimiter" {
+    let cfg = HemeConfig.default("RL API", "2.0.0")
+    cfg.rate_per_sec = 1u64
+    cfg.rate_burst = 1u64
+    let app = HemeApp.new(move cfg)?
+    let rbac = RbacPolicy.new()
+
+    provide { LiveHemeRuntime(move app), AuthCtxImpl(move rbac), DemoApp } {
+        let r1 = http.call(http.Method.Get, "/healthz")
+        assert(r1.status == 200u16)
+        let r2 = http.call(http.Method.Get, "/healthz")
+        assert(r2.status == 429u16)
+        assert(r2.header("Retry-After") is .Some(_))
+    }
+}

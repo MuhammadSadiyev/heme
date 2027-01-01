@@ -11,10 +11,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Blood 0.0.29
+      - name: Install Blood 0.0.30
         run: |
           mkdir -p "$HOME/.local/blood"
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.29/blood-0.0.29-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
           tar -xzf /tmp/blood.tar.gz -C "$HOME/.local/blood"
           BLOOD_BIN="$(find "$HOME/.local/blood" -maxdepth 4 -type f -name blood | head -n 1)"
           if [ -z "$BLOOD_BIN" ]; then
@@ -27,7 +27,7 @@ jobs:
           "$BLOOD_BIN" --version
       - name: Workspace check
         run: blood check
-      - name: Lint core HTTP & Wasm showcase
-        run: blood lint packages/adapter_http packages/http_core packages/middleware packages/router examples/uptime_kuma examples/uptime_kuma_wasm
+      - name: Lint core HTTP, Wasm showcase, and v2/core
+        run: blood lint packages/adapter_http packages/http_core packages/middleware packages/router examples/uptime_kuma examples/uptime_kuma_wasm v2/core
       - name: Workspace tests
         run: blood test
