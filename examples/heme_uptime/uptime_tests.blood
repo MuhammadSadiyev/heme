@@ -1,0 +1,99 @@
+// End-to-end integration test for `heme_uptime` (SQLite monitors, atomic CAS probes,
+// same-second state_seq alert deduplication, HTTPS IP SSRF guard, ctrl/bidi + RFC 8259 JSON,
+// TOTP 2FA enroll/enable/verify/recovery, signed webhooks, Blood schedule cron, live SSE hub).
+namespace heme_uptime
+
+test "heme_uptime full lifecycle: TOTP 2FA, SSRF IP block, atomic CAS + same-sec alerts, RFC 8259 JSON, cron, SSE" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let migs = uptime_migrations()?
+        assert(heme_data.migrate_up(migs)? == 6)
+        let now: i64 = 1750000000
+        let wh_sec: [u8] = "uptime-webhook-secret-key-32byt!"
+        let totp_key: [u8] = "uptime-totp-aes256gcm-key-32byt!"
+        let csp_nonce = hex_random_token(16u64)?
+
+        let org_id = heme_auth.create_org("uptime-org", "Uptime Org", now)?
+        provide { heme_data.FixedTenant(org_id) } {
+            // 1. TOTP 2FA enroll + enable + step verify + recovery code consume
+            let u = heme_auth.register_user(heme_auth.RegisterArgs {
+                email: "oncall@uptime.test",
+                password: "River-Granite-Watch-77!",
+                role: "admin",
+                policy: PasswordPolicy.nist(),
+                kdf_cfg: Argon2idConfig.insecure_test_only(),
+                now_secs: now,
+            })?
+            let enr = heme_auth.enroll_totp(u.id, totp_key, "heme-uptime", "oncall@uptime.test", now)?
+            assert(enr.otpauth_uri.contains("otpauth://totp/") && enr.recovery_codes.len() == 8u64)
+            let sec_bytes = decode_secret_base32(enr.secret_base32)?
+            let code_t0 = totp_str(sec_bytes, now.to_u64(), 30u64, .Sha1, 6u8)?
+            heme_auth.enable_totp(u.id, totp_key, code_t0, now.to_u64())?
+            let code_t1 = totp_str(sec_bytes, (now + 30).to_u64(), 30u64, .Sha1, 6u8)?
+            heme_auth.verify_totp_step(u.id, totp_key, code_t1, (now + 30).to_u64())?
+            heme_auth.consume_recovery_code(u.id, enr.recovery_codes[0], now + 35)?
+
+            // 2. HTTPS IP-literal SSRF target rejected & ctrl/bidi name rejected
+            let ssrf_blocked = false
+            let _ = create_monitor("IMDS", "https://169.254.169.254/latest/meta-data", 2, now) catch {
+                UptimeError.UnsafeTargetUrl => { ssrf_blocked = true; 0i64 }
+                e => { fail e }
+            }
+            assert(ssrf_blocked)
+            let bad_name = false
+            let bn = std.bytes.Bytes.new()
+            bn.push_byte('A'); bn.push_byte(0x08u8); bn.push_byte('B')
+            let _ = create_monitor(bn.to_str()?, "https://api.example.com/", 2, now) catch {
+                UptimeError.InvalidName => { bad_name = true; 0i64 }
+                e => { fail e }
+            }
+            assert(bad_name)
+
+            // 3. Atomic rollback on invalid webhook URL (status MUST stay 'up', no alert job committed)
+            let mid = create_monitor("Checkout API", "https://checkout.example.com/healthz", 1, now)?
+            let bad_wh = false
+            let _ = record_probe(mid, false, 0, now + 1, .Some("https://169.254.169.254/hook"), wh_sec) catch {
+                UptimeError.UnsafeTargetUrl => { bad_wh = true; "" }
+                e => { fail e }
+            }
+            assert(bad_wh)
+            assert(list_monitors()?[0].status == "up")
+            assert(heme_ops.queue_stats("alerts")?.pending == 0)
+
+            // 4. Same-second down -> recovered -> down MUST emit 3 distinct alerts + valid signatures on ALL
+            let same_ts = now + 10
+            assert(record_probe(mid, false, 0, same_ts, .Some("https://hooks.example.com/u"), wh_sec)? == "down")
+            assert(record_probe(mid, true, 24, same_ts, .Some("https://hooks.example.com/u"), wh_sec)? == "up")
+            assert(record_probe(mid, false, 0, same_ts, .Some("https://hooks.example.com/u"), wh_sec)? == "down")
+
+            let qst = heme_ops.queue_stats("alerts")?
+            assert(qst.pending == 3)
+            let dels = heme_ops.list_webhook_deliveries(10u64)?
+            assert(dels.len() == 3u64)
+            assert(dels[0].event_type == "monitor.down")
+            assert(dels[1].event_type == "monitor.recovered")
+            assert(dels[2].event_type == "monitor.down")
+            for d in dels {
+                verify_generic(wh_sec, d.timestamp_secs.to_u64(), d.payload, d.signature_header, same_ts.to_u64(), Tolerance.default())?
+            }
+
+            // 5. RFC 8259 control-byte escaping in esc_uptime_json
+            let ctrl = std.bytes.Bytes.new()
+            ctrl.push_byte('a'); ctrl.push_byte(0x08u8); ctrl.push_byte(0x0Cu8); ctrl.push_byte(0x01u8)
+            let escaped = esc_uptime_json(ctrl.to_str()?)
+            assert(escaped == "a\\b\\f\\u0001")
+
+            // 6. Blood `schedule` 5-field cron next probe run
+            assert(heme_ops.next_cron_run_utc("*/5 * * * *", now)? is .Some(t) && t > now)
+
+            // 7. Dashboard HTML + JSON + SSE patch hub
+            let mons = list_monitors()?
+            let dash = render_dashboard_html(mons, qst.pending, csp_nonce)?
+            assert(dash.contains("Checkout API") && dash.contains("nonce=\"${csp_nonce}\""))
+            let _ = std.json.decode<std.json.Value>(render_monitors_json(mons))?
+            let hub = heme_live.RealtimeHub.new(8u64)?
+            let _ = hub.publish("org.${org_id}", heme_live.render_live_status_badge("mon-${mid}", "down", false)?)?
+            let evs = hub.events_for_authorized(org_id.to_u64(), u.id.to_u64(), false, "org.${org_id}", 0u64)?
+            assert(evs.len() == 1u64 && evs[0].sse_frame.contains("heme-err"))
+        }
+    }
+}

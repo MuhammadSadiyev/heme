@@ -94,7 +94,7 @@ pub struct ProblemDetails {
 /// Safe production security headers defaults.
 pub fn SecurityHeaders.default(csp_nonce: str) -> SecurityHeaders {
     let csp = if csp_nonce.len() > 0 {
-        "default-src 'self'; script-src 'self' 'nonce-${csp_nonce}'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+        "default-src 'self'; script-src 'self' 'nonce-${csp_nonce}'; style-src 'self' 'nonce-${csp_nonce}'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
     } else {
         "default-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
     }

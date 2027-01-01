@@ -2,6 +2,22 @@
 
 All notable changes to `heme` are documented here.
 
+## `v1.9.0` — 2027-01-01
+
+Release candidate for **`v2.0.0`**: adds flagship single-binary showcase apps **`examples/heme_saas`** and **`examples/heme_uptime`**, fixes dual-directive CSP3 nonce headers in **`packages/middleware`**, updates `ROADMAP.md` & `README.md`, and publishes live measured Windows loopback binary/RAM numbers.
+
+### Added
+- **`examples/heme_saas` (`5.69 MiB` `--release`, `9.60 MiB` WS / `7.19 MiB` priv RAM):** Wires all 6 `v2` modules (`heme_core`, `heme_data`, `heme_auth`, `heme_admin`, `heme_live`, `heme_ops`) over Blood `http` + `sql.sqlite`. Serves boot-time snapshots rendered from real in-memory SQLite 3 across `/`, `/events`, `/admin/items`, `/admin/items.xlsx`, `/admin/items/export.xlsx`, `/admin/items/export.csv`, `/admin/queues`, `/__heme/mail`, `/healthz`, `/readyz`, `/metrics`, `/openapi.json`, `/docs`, and honest `501` JSON on `POST /admin/items/bulk`. Integration test exercises the full stack end-to-end including RBAC, CSV, DEFLATE `.xlsx` round-trip, queue, mail outbox, outbound webhook signature verification, and org-scoped `RealtimeHub`.
+- **`examples/heme_uptime` (`5.46 MiB` `--release`, `9.62 MiB` WS / `7.43 MiB` priv RAM):** Self-hosted Uptime Monitor showcase with atomic `sql.tx_write` CAS probes, monotonic `state_seq` idempotency keys (preventing same-second `down -> recovered -> down` alert drops), upfront SSRF/timestamp validation, RFC 8259 control-byte JSON escaping, control/bidi name checks, CSPRNG CSP nonces & webhook secrets, and full TOTP 2FA (`enroll` + `enable` + `verify_totp_step` + `consume_recovery_code`) integration test coverage.
+
+### Fixed
+- **`packages/middleware/middleware.blood`:** `SecurityHeaders.default(csp_nonce)` now emits both `script-src 'self' 'nonce-...'` and `style-src 'self' 'nonce-...'` so inline CSP3-nonced `<style>` tags in `heme_live`, `heme_admin`, and `heme_ops` render without being blocked by `default-src 'self'`.
+- Removed duplicate `b.add(...)` calls in `SaasHttp.routes` and `UptimeHttp.routes` caught during live binary boot (`http.RouteConflict`).
+
+### Verification
+- **2 independent Devil's Advocate rounds**, final verdict: **`yaxshi`** (0 genuine bugs remaining).
+- Local (`blood 0.0.30`, LLVM 23): `blood pkg lock` (`20 verified dependencies`), `blood check` / `blood lint` (`0 lint findings`) / `blood test` (`7/7 passed` across `middleware`, `heme_saas`, `heme_uptime`), plus live Windows `curl.exe` verification on ports `18100` & `18101`.
+
 ## `v1.8.0` — 2027-01-01
 
 Eighth milestone on the flagship full-stack path (`v1.1` → `v2.0`): integrates Blood `0.0.30`'s **`cache` (`[pure]`)**, **`config` (`[Env, Fs]`)**, and **`otel` (`[Clock, Env, Random]`)** bricks into **`v2/core` (`heme_core`)**, and adds **`heme dev`** pure-Blood polling file watcher + `blood pkg lock` scaffold README fix to **`v2/cli` (`heme_cli`)**.

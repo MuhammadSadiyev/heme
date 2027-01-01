@@ -1,0 +1,246 @@
+// heme v1.9.0 Flagship Showcase 1: `heme_saas` — multi-tenant SaaS starter
+// wiring ALL 6 v2 modules (`heme_core`, `heme_data`, `heme_auth`, `heme_admin`,
+// `heme_live`, `heme_ops`) on Blood `http` + `sql.sqlite` into a single native binary.
+// Note: This demo HTTP server renders startup snapshots from real in-memory SQLite 3
+// (no active background worker or live auth POST endpoints are wired in `main()`).
+namespace heme_saas
+
+const ROUTE_HOME: u32 = 10u32
+const ROUTE_EVENTS: u32 = 11u32
+const ROUTE_ADMIN_ITEMS: u32 = 12u32
+const ROUTE_ADMIN_XLSX: u32 = 13u32
+const ROUTE_ADMIN_EXPORT_XLSX: u32 = 14u32
+const ROUTE_ADMIN_EXPORT_CSV: u32 = 15u32
+const ROUTE_ADMIN_BULK: u32 = 16u32
+const ROUTE_ADMIN_QUEUES: u32 = 17u32
+const ROUTE_DEV_MAIL: u32 = 18u32
+
+fn hex_random_token(byte_count: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(byte_count)?
+    let hex: [u8] = "0123456789abcdef"
+    let out = ""
+    for b in raw {
+        let hi = hex[(b >> 4u8).to_u64()]
+        let lo = hex[(b & 0x0Fu8).to_u64()]
+        out.push_byte(hi & 127u8)
+        out.push_byte(lo & 127u8)
+    }
+    out
+}
+
+fn demo_items_resource() -> heme_admin.AdminResource {
+    let m = ModelAdmin.new("subscriptions", "Subscriptions", 25u64)
+    m.add_field("id", "ID", FieldFlags { in_list: true, editable: false, searchable: false })
+    m.add_field("customer", "Customer", FieldFlags { in_list: true, editable: true, searchable: true })
+    m.add_field("plan", "Plan", FieldFlags { in_list: true, editable: true, searchable: true })
+    m.add_field("status", "Status", FieldFlags { in_list: true, editable: true, searchable: false })
+    let bulk: Vec<str> = Vec.new()
+    bulk.push("pause")
+    bulk.push("resume")
+    heme_admin.AdminResource {
+        model: m,
+        base_path: "/admin/items",
+        list_permission: "admin:items:read",
+        write_permission: "admin:items:write",
+        export_permission: "admin:items:export",
+        bulk_actions: bulk,
+    }
+}
+
+fn demo_item_rows() -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = Vec.new()
+    rows.push(["1", "Acme Corp", "Pro", "active"])
+    rows.push(["2", "Globex Inc", "Enterprise", "active"])
+    rows.push(["3", "Toshkent Cloud", "Starter", "trial"])
+    rows
+}
+
+fn all_saas_migrations() -> Vec<heme_data.ReversibleMigration> fails { heme_auth.AuthError, heme_ops.OpsError } {
+    let out: Vec<heme_data.ReversibleMigration> = Vec.new()
+    for m in heme_auth.auth_migrations(.Sqlite)? { out.push(m.clone()) }
+    for m in heme_ops.ops_migrations(.Sqlite)? { out.push(m.clone()) }
+    out
+}
+
+fn render_home_html(org_count: i64, job_pending: i64, mail_count: u64, csp_nonce: str) -> str fails { heme_live.LiveError } {
+    let b = html.Buffer.new()
+    b.element("h1", [], "heme SaaS Starter Snapshot (v1.9.0)")
+    b.element("p", [], "Single native Blood binary wiring heme_core, heme_data, heme_auth, heme_admin, heme_live, and heme_ops. Boot-time snapshot rendered from real in-memory SQLite 3.")
+    b.open("ul", [])
+    b.element("li", [], "Organizations seeded: ${org_count}")
+    b.element("li", [], "Pending SQL jobs: ${job_pending}")
+    b.element("li", [], "Outbox messages: ${mail_count}")
+    b.close("ul")
+    b.element("div", [("id", "saas-status")], "Snapshot ready")
+    b.open("nav", [])
+    b.element("a", [("href", "/admin/items")], "Admin Studio")
+    b.text(" | ")
+    b.element("a", [("href", "/admin/items/export.xlsx")], "Export XLSX")
+    b.text(" | ")
+    b.element("a", [("href", "/admin/items/export.csv")], "Export CSV")
+    b.text(" | ")
+    b.element("a", [("href", "/admin/queues")], "Queue Monitor")
+    b.text(" | ")
+    b.element("a", [("href", "/__heme/mail")], "Dev Mailbox")
+    b.text(" | ")
+    b.element("a", [("href", "/docs")], "OpenAPI Docs")
+    b.text(" | ")
+    b.element("a", [("href", "/metrics")], "Metrics")
+    b.close("nav")
+    let inner = b.finish_strict() catch { e => { fail .Html(e) } }
+    heme_live.render_live_shell("heme SaaS Starter", "/events", inner, csp_nonce)?
+}
+
+service SaasSnapshots {
+    fn home_html() -> str
+    fn sse_snapshot() -> str
+    fn admin_html() -> str
+    fn admin_xlsx() -> Vec<u8>
+    fn admin_csv() -> str
+    fn queues_html() -> str
+    fn mail_html() -> str
+}
+
+layer DemoSaasSnapshots(
+    home: str,
+    sse: str,
+    admin_page: str,
+    xlsx_bytes: Vec<u8>,
+    csv_text: str,
+    queues_page: str,
+    mail_page: str,
+): SaasSnapshots {
+    fn home_html() -> str { home.clone() }
+    fn sse_snapshot() -> str { sse.clone() }
+    fn admin_html() -> str { admin_page.clone() }
+    fn admin_xlsx() -> Vec<u8> { xlsx_bytes.clone() }
+    fn admin_csv() -> str { csv_text.clone() }
+    fn queues_html() -> str { queues_page.clone() }
+    fn mail_html() -> str { mail_page.clone() }
+}
+
+layer SaasHttp: http.App needs { heme_core.HemeRuntime, SaasSnapshots } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        heme_core.HemeRuntime.register_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let start = std.perf.now_ns()
+        match heme_core.HemeRuntime.prelude(req, start) {
+            .Some(r) => return heme_core.HemeRuntime.finalize(start, move r)
+            .None => {}
+        }
+        let r = match req.route_id {
+            ROUTE_HOME => http.Response.text(200u16, SaasSnapshots.home_html()).with_content_type("text/html; charset=utf-8")
+            ROUTE_EVENTS => http.Response.text(200u16, SaasSnapshots.sse_snapshot()).with_content_type("text/event-stream; charset=utf-8").with_header("Cache-Control", "no-cache")
+            ROUTE_ADMIN_ITEMS => http.Response.text(200u16, SaasSnapshots.admin_html()).with_content_type("text/html; charset=utf-8")
+            ROUTE_ADMIN_XLSX | ROUTE_ADMIN_EXPORT_XLSX => http.Response.bytes(200u16, SaasSnapshots.admin_xlsx()).with_content_type("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            ROUTE_ADMIN_EXPORT_CSV => http.Response.text(200u16, SaasSnapshots.admin_csv()).with_content_type("text/csv; charset=utf-8")
+            ROUTE_ADMIN_BULK => heme_core.json_status(501u16, "{\"error\":\"read_only_demo_snapshot\",\"detail\":\"Bulk mutations require a live DB-backed handler\"}")
+            ROUTE_ADMIN_QUEUES => http.Response.text(200u16, SaasSnapshots.queues_html()).with_content_type("text/html; charset=utf-8")
+            ROUTE_DEV_MAIL => http.Response.text(200u16, SaasSnapshots.mail_html()).with_content_type("text/html; charset=utf-8")
+            _ => heme_core.problem(404u16, heme_core.ProblemArgs {
+                problem_type: "https://heme.dev/errors/not-found",
+                title: "Not Found",
+                detail: "Route missing",
+                instance: "",
+            })
+        }
+        heme_core.HemeRuntime.finalize(start, move r)
+    }
+}
+
+pub fn main() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError, http.RouteConflict, sql.Error, heme_core.CoreError, heme_data.DataError, heme_auth.AuthError, heme_admin.AdminStudioError, heme_live.LiveError, heme_ops.OpsError } {
+    let csp_nonce = hex_random_token(16u64)?
+    let csrf_tok = hex_random_token(16u64)?
+    let home = ""
+    let sse = "retry: 30000\n"
+    let admin_page = ""
+    let xlsx_bytes: Vec<u8> = Vec.new()
+    let csv_text = ""
+    let queues_page = ""
+    let mail_page = ""
+    let now: i64 = 1750000000
+    provide { sql.sqlite.Memory } {
+        let migs = all_saas_migrations()?
+        let _ = heme_data.migrate_up(migs)?
+        let org_id = heme_auth.create_org("acme", "Acme Corp", now)?
+        provide { heme_data.FixedTenant(org_id) } {
+            let _ = heme_ops.enqueue_job(heme_ops.EnqueueArgs {
+                queue_name: "emails",
+                payload: "{\"event\":\"welcome\"}",
+                priority: 10,
+                max_attempts: 3,
+                idempotency_key: .Some("welcome-1"),
+                run_at: now,
+                now_secs: now,
+            })?
+            let ctx = Context.new()
+            ctx.set_str("name", "Alice")
+            let _ = heme_ops.enqueue_mail(heme_ops.MailArgs {
+                to_addr: "alice@acme.test",
+                subject: "Welcome to Acme",
+                html_tpl: "<p>Hello {{ name }}</p>",
+                text_tpl: "Hello {{ name }}",
+                now_secs: now,
+            }, ctx)?
+            let st = heme_ops.queue_stats("emails")?
+            let jobs = heme_ops.list_jobs("emails", .None, 20u64)?
+            let dels = heme_ops.list_webhook_deliveries(20u64)?
+            let mail_entries = heme_ops.list_outbox(20u64)?
+            queues_page = heme_ops.render_queues_html(st, jobs, dels, csp_nonce)?
+            mail_page = heme_ops.render_mailbox_html(mail_entries)?
+            home = render_home_html(1, st.pending, mail_entries.len(), csp_nonce)?
+            let hub = heme_live.RealtimeHub.new(8u64)?
+            let _ = hub.publish("public.saas", heme_live.render_live_status_badge("saas-status", "SNAPSHOT OK", true)?)?
+            for ev in hub.events_for_authorized(0u64, 0u64, true, "public.saas", 0u64)? {
+                sse.push(ev.sse_frame)
+            }
+        }
+    }
+    let res = demo_items_resource()
+    let rows = demo_item_rows()
+    admin_page = heme_admin.render_admin_page(res, rows, heme_admin.AdminPageArgs {
+        csrf_token: csrf_tok,
+        search_query: "",
+        sort_col: "id",
+        page: 1u64,
+        has_next: false,
+        dark_mode: true,
+        csp_nonce: csp_nonce.clone(),
+    })?
+    xlsx_bytes = heme_admin.export_resource_xlsx(res, rows)?
+    csv_text = heme_admin.export_csv(res, rows)?
+
+    let cfg = heme_core.HemeConfig.default("heme SaaS Starter", "1.9.0")
+    cfg.port = 18100u16
+    cfg.server_url = "http://127.0.0.1:18100"
+    cfg.csp_nonce = csp_nonce
+    cfg.rate_per_sec = 50000u64
+    cfg.rate_burst = 50000u64
+    let app = heme_core.HemeApp.new(move cfg)?
+    app.route(http.Method.Get, "/", ROUTE_HOME, "saas.home", "SaaS Starter Snapshot Overview", "ui", false)
+    app.route(http.Method.Get, "/events", ROUTE_EVENTS, "saas.events", "SSE Snapshot Stream", "realtime", false)
+    app.route(http.Method.Get, "/admin/items", ROUTE_ADMIN_ITEMS, "admin.items", "Admin Studio Subscriptions", "admin", false)
+    app.route(http.Method.Get, "/admin/items.xlsx", ROUTE_ADMIN_XLSX, "admin.items.xlsx", "Export Subscriptions XLSX", "admin", false)
+    app.route(http.Method.Get, "/admin/items/export.xlsx", ROUTE_ADMIN_EXPORT_XLSX, "admin.items.export.xlsx", "Export Subscriptions XLSX", "admin", false)
+    app.route(http.Method.Get, "/admin/items/export.csv", ROUTE_ADMIN_EXPORT_CSV, "admin.items.export.csv", "Export Subscriptions CSV", "admin", false)
+    app.route(http.Method.Post, "/admin/items/bulk", ROUTE_ADMIN_BULK, "admin.items.bulk", "Bulk Action (Read-Only Demo)", "admin", false)
+    app.route(http.Method.Get, "/admin/queues", ROUTE_ADMIN_QUEUES, "ops.queues", "Queue & Webhook Monitor Snapshot", "ops", false)
+    app.route(http.Method.Get, "/__heme/mail", ROUTE_DEV_MAIL, "ops.mail", "Dev Mailbox Snapshot", "ops", false)
+    let _ = app.boot_check() catch {
+        err => {
+            heme_core.close_heme_app(move app)
+            fail err
+        }
+    }
+
+    std.sys.Stdio.eprintln("heme_saas listening on http://127.0.0.1:18100")
+    provide {
+        heme_core.LiveHemeRuntime(move app),
+        DemoSaasSnapshots(home, sse, admin_page, xlsx_bytes, csv_text, queues_page, mail_page),
+        SaasHttp,
+    } {
+        http.serve(18100u16)?
+    }
+}

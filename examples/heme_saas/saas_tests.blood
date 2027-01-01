@@ -1,0 +1,129 @@
+// End-to-end integration test wiring ALL 6 heme v2 modules (`heme_core`, `heme_data`,
+// `heme_auth`, `heme_admin`, `heme_live`, `heme_ops`) on real SQLite 3.
+namespace heme_saas
+
+test "heme_saas end-to-end stack: core cache/config, auth/session/RBAC, admin HTML/CSV/XLSX, live hub, ops queue/mail/webhooks" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Test, sql.sqlite.Memory } {
+        // 1. heme_core config + cache + CSP header includes BOTH script-src and style-src nonces
+        std.sys.Env.Test.set("APP_ENV", "dev")
+        let cfg = heme_core.load_heme_env_settings("SERVICE_NAME=heme-saas\nPORT=18100\n")?
+        assert(cfg.service_name == "heme-saas" && cfg.port == 18100u16)
+        let rc = heme_core.ResponseCache.new(4u64, 4096u64, 60_000u64)?
+        rc.put_text("/", "ok", 0u64, 1u64)?
+        assert(rc.get_text("/", 2u64)? == .Some("ok"))
+
+        let nonce = hex_random_token(16u64)?
+        let csrf = hex_random_token(16u64)?
+        let hcfg = heme_core.HemeConfig.default("heme-saas", "1.9.0")
+        hcfg.csp_nonce = nonce.clone()
+        let happ = heme_core.HemeApp.new(move hcfg)?
+        let hdr_resp = happ.with_security_headers(heme_core.json_ok("{\"ok\":true}"))
+        assert(hdr_resp.headers.contains("script-src 'self' 'nonce-${nonce}'"))
+        assert(hdr_resp.headers.contains("style-src 'self' 'nonce-${nonce}'"))
+        heme_core.close_heme_app(move happ)
+
+        // 2. heme_data migrations (auth + ops)
+        let migs = all_saas_migrations()?
+        assert(heme_data.migrate_up(migs)? == 5)
+        let now: i64 = 1750000000
+        let org_id = heme_auth.create_org("acme-saas", "Acme SaaS", now)?
+        let cookie_sec: [u8] = "saas-cookie-secret-key-32-bytes!"
+        let wh_sec: [u8] = "saas-webhook-secret-key-32-byte!"
+
+        provide { heme_data.FixedTenant(org_id) } {
+            // 3. heme_auth register + login + session + RBAC
+            let user = heme_auth.register_user(heme_auth.RegisterArgs {
+                email: "owner@acme.test",
+                password: "Cedar-Harbor-Beacon-92!",
+                role: "admin",
+                policy: PasswordPolicy.nist(),
+                kdf_cfg: Argon2idConfig.insecure_test_only(),
+                now_secs: now,
+            })?
+            let login = heme_auth.authenticate_password(
+                "owner@acme.test",
+                "Cedar-Harbor-Beacon-92!",
+                Argon2idConfig.insecure_test_only(),
+                now,
+            )?
+            assert(login.user.id == user.id)
+            let sess = heme_auth.create_session(user.id, cookie_sec, 3600, "heme-test", now)?
+            let verified = heme_auth.verify_session(sess.cookie_value, cookie_sec, 900, now + 10)?
+            assert(verified.user_id == user.id)
+            let rbac = RbacPolicy.new()
+            rbac.grant("admin", "admin:*")
+            heme_auth.require_member_permission(rbac, user.id, "admin:items:export")?
+
+            // 4. heme_admin HTML studio + CSV + real DEFLATE .xlsx round-trip
+            let res = demo_items_resource()
+            let rows = demo_item_rows()
+            heme_admin.guard_action(rbac, ["admin"], res, .Export)?
+            let page_html = heme_admin.render_admin_page(res, rows, heme_admin.AdminPageArgs {
+                csrf_token: csrf,
+                search_query: "",
+                sort_col: "id",
+                page: 1u64,
+                has_next: false,
+                dark_mode: true,
+                csp_nonce: nonce.clone(),
+            })?
+            assert(page_html.contains("/admin/items/export.xlsx") && page_html.contains("/admin/items/export.csv"))
+            let csv = heme_admin.export_csv(res, rows)?
+            assert(csv.contains("Acme Corp"))
+            let xlsx = heme_admin.export_resource_xlsx(res, rows)?
+            let archive = zip.Archive.from_bytes(xlsx.view_of())?
+            assert(archive.find("[Content_Types].xml") is .Some(_))
+            assert(archive.find("xl/workbook.xml") is .Some(_))
+
+            // 5. heme_ops queue + mail outbox + signed outbound webhook verification
+            let jid = heme_ops.enqueue_job(heme_ops.EnqueueArgs {
+                queue_name: "emails",
+                payload: "{\"uid\":1}",
+                priority: 5,
+                max_attempts: 3,
+                idempotency_key: .Some("saas-1"),
+                run_at: now,
+                now_secs: now,
+            })?
+            let claimed = heme_ops.claim_next_job("emails", 30, now)?
+            assert(claimed is .Some(j) && j.id == jid)
+            heme_ops.ack_job(jid, now + 1)?
+            let st = heme_ops.queue_stats("emails")?
+            assert(st.done == 1)
+
+            let ctx = Context.new()
+            ctx.set_str("name", "Owner")
+            let _ = heme_ops.enqueue_mail(heme_ops.MailArgs {
+                to_addr: "owner@acme.test",
+                subject: "Invoice ready",
+                html_tpl: "<p>Hi {{ name }}</p>",
+                text_tpl: "Hi {{ name }}",
+                now_secs: now,
+            }, ctx)?
+            let outbox = heme_ops.list_outbox(10u64)?
+            let mail_html = heme_ops.render_mailbox_html(outbox)?
+            assert(mail_html.contains("Invoice ready") && mail_html.contains("default-src"))
+
+            let _ = heme_ops.enqueue_outbound_webhook(wh_sec, heme_ops.WebhookEnqueueArgs {
+                endpoint_url: "https://hooks.example.com/saas",
+                event_type: "invoice.paid",
+                payload: "{\"invoice_id\":42}",
+                idempotency_key: "saas-wh-42",
+                max_attempts: 3,
+                allow_loopback_http: false,
+                now_secs: now,
+            })?
+            let dels = heme_ops.list_webhook_deliveries(10u64)?
+            assert(dels.len() == 1u64 && dels[0].event_type == "invoice.paid")
+            verify_generic(wh_sec, dels[0].timestamp_secs.to_u64(), dels[0].payload, dels[0].signature_header, now.to_u64(), Tolerance.default())?
+
+            // 6. heme_live authenticated channel hub + home shell
+            let hub = heme_live.RealtimeHub.new(8u64)?
+            let _ = hub.publish("org.${org_id}", heme_live.render_live_status_badge("saas-status", "ONLINE", true)?)?
+            let evs = hub.events_for_authorized(org_id.to_u64(), user.id.to_u64(), false, "org.${org_id}", 0u64)?
+            assert(evs.len() == 1u64 && evs[0].sse_frame.contains("ONLINE"))
+            let home_html = render_home_html(1, st.pending, outbox.len(), nonce)?
+            assert(home_html.contains("heme SaaS Starter Snapshot") && home_html.contains("nonce=\"${nonce}\""))
+        }
+    }
+}

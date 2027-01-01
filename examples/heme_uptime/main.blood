@@ -1,0 +1,395 @@
+// heme v1.9.0 Flagship Showcase 2: `heme_uptime` — self-hosted Uptime Monitor
+// single native Blood binary wiring `heme_core`, `heme_data`, `heme_auth` (TOTP 2FA library API),
+// `heme_live` (`public.status` snapshot + `org.{id}` authorized channel API), and `heme_ops`
+// (SQL alert queue, cron schedule, SSRF-safe signed webhooks, queue monitor UI).
+// Note: This demo HTTP server serves boot-time snapshots rendered from real in-memory SQLite 3
+// (no active background probing or interactive login endpoints are wired in `main()`).
+namespace heme_uptime
+
+const ROUTE_DASHBOARD: u32 = 20u32
+const ROUTE_EVENTS: u32 = 21u32
+const ROUTE_MONITORS_JSON: u32 = 22u32
+const ROUTE_QUEUES_UI: u32 = 23u32
+
+/// Monitor record persisted in SQLite/PostgreSQL.
+@derive(sql.Row, Eq, Show)
+pub struct MonitorRow {
+    pub id: i64
+    pub name: str
+    pub target_url: str
+    pub status: str
+    pub consecutive_fails: i64
+    pub max_retries: i64
+    pub state_seq: i64
+    pub last_latency_ms: i64
+    pub last_checked_at: i64
+}
+
+/// Errors returned by `heme_uptime`.
+@derive(Eq, Show)
+pub enum UptimeError {
+    Sql(sql.Error)
+    Data(heme_data.DataError)
+    Auth(heme_auth.AuthError)
+    Ops(heme_ops.OpsError)
+    Live(heme_live.LiveError)
+    UnsafeTargetUrl
+    InvalidName
+    InvalidRetries
+    InvalidTimestamp
+    ConcurrentUpdate
+    Overflow
+    MonitorNotFound
+}
+
+fn hex_random_token(byte_count: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(byte_count)?
+    let hex: [u8] = "0123456789abcdef"
+    let out = ""
+    for b in raw {
+        let hi = hex[(b >> 4u8).to_u64()]
+        let lo = hex[(b & 0x0Fu8).to_u64()]
+        out.push_byte(hi & 127u8)
+        out.push_byte(lo & 127u8)
+    }
+    out
+}
+
+fn has_ctrl_or_bidi_u(s: str) -> bool {
+    let raw: [u8] = s
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if b < 0x20u8 || b == 0x7Fu8 { return true }
+        if b == 0xC2u8 && i + 1u64 < n && raw[i + 1u64] >= 0x80u8 && raw[i + 1u64] <= 0x9Fu8 {
+            return true
+        }
+        if b == 0xD8u8 && i + 1u64 < n && raw[i + 1u64] == 0x9Cu8 { return true }
+        if b == 0xE2u8 && i + 2u64 < n {
+            let b1 = raw[i + 1u64]
+            let b2 = raw[i + 2u64]
+            if b1 == 0x80u8 && (b2 == 0x8Eu8 || b2 == 0x8Fu8 || b2 == 0xA8u8 || b2 == 0xA9u8 || (b2 >= 0xAAu8 && b2 <= 0xAEu8)) {
+                return true
+            }
+            if b1 == 0x81u8 && b2 >= 0xA6u8 && b2 <= 0xA9u8 { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns reversible migrations for `heme_uptime` (`3001`) combined with `heme_auth` + `heme_ops`.
+pub fn uptime_migrations() -> Vec<heme_data.ReversibleMigration> fails { UptimeError } {
+    let out: Vec<heme_data.ReversibleMigration> = Vec.new()
+    for m in heme_auth.auth_migrations(.Sqlite) catch { e => { fail .Auth(e) } } {
+        out.push(m.clone())
+    }
+    for m in heme_ops.ops_migrations(.Sqlite) catch { e => { fail .Ops(e) } } {
+        out.push(m.clone())
+    }
+    out.push(heme_data.ReversibleMigration {
+        version: 3001,
+        name: "heme_uptime_monitors",
+        up: "CREATE TABLE uptime_monitors (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER NOT NULL CHECK (tenant_id > 0), name TEXT NOT NULL, target_url TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('up','pending','down')), consecutive_fails INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_fails >= 0), max_retries INTEGER NOT NULL DEFAULT 2 CHECK (max_retries > 0), state_seq INTEGER NOT NULL DEFAULT 0 CHECK (state_seq >= 0), last_latency_ms INTEGER NOT NULL DEFAULT 0, last_checked_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL); CREATE INDEX idx_uptime_monitors_tenant ON uptime_monitors(tenant_id, id ASC);",
+        down: "DROP TABLE uptime_monitors;",
+    })
+    out
+}
+
+/// Creates a monitor after enforcing control/bidi checks on `name` and SSRF protection on `target_url`.
+pub fn create_monitor(
+    name: str,
+    target_url: str,
+    max_retries: i64,
+    now_secs: i64,
+) -> i64 needs { sql.Db, heme_data.TenantScope } fails { UptimeError } {
+    let tid = heme_data.TenantScope.tenant_id()
+    if tid <= 0 { fail .Data(.InvalidTenantId) }
+    if name.trim().len() == 0u64 || name.len() > 80u64 || has_ctrl_or_bidi_u(name) { fail .InvalidName }
+    if max_retries <= 0 || max_retries > 10 { fail .InvalidRetries }
+    if now_secs < 0 { fail .InvalidTimestamp }
+    if !heme_ops.is_safe_webhook_url(target_url, false) { fail .UnsafeTargetUrl }
+    sql"INSERT INTO uptime_monitors (tenant_id, name, target_url, status, consecutive_fails, max_retries, state_seq, last_latency_ms, last_checked_at, created_at) VALUES ($tid, $name, $target_url, 'up', 0, $max_retries, 0, 0, $now_secs, $now_secs) RETURNING id".scalar<i64>() catch {
+        e => { fail .Sql(e) }
+    }
+}
+
+/// Lists monitors scoped to the active tenant.
+pub fn list_monitors() -> Vec<MonitorRow> needs { sql.Db, heme_data.TenantScope } fails { UptimeError } {
+    let tid = heme_data.TenantScope.tenant_id()
+    if tid <= 0 { fail .Data(.InvalidTenantId) }
+    sql"SELECT id, name, target_url, status, consecutive_fails, max_retries, state_seq, last_latency_ms, last_checked_at FROM uptime_monitors WHERE tenant_id = $tid ORDER BY id ASC".query_as<MonitorRow>() catch {
+        e => { fail .Sql(e) }
+    }
+}
+
+/// Atomically records a probe result with CAS optimistic locking (`status`, `consecutive_fails`,
+/// `state_seq`), validates `now_secs` & `webhook_url` upfront before touching the DB, and keys alert
+/// jobs/webhooks by monotonic `state_seq` so same-second `down -> recovered -> down` flips never drop alerts.
+pub fn record_probe(
+    monitor_id: i64,
+    ok: bool,
+    latency_ms: i64,
+    now_secs: i64,
+    webhook_url: Option<str>,
+    webhook_secret: [u8],
+) -> str needs { sql.Db, heme_data.TenantScope } fails { UptimeError } {
+    let tid = heme_data.TenantScope.tenant_id()
+    if tid <= 0 { fail .Data(.InvalidTenantId) }
+    if now_secs < 0 { fail .InvalidTimestamp }
+    match webhook_url {
+        .Some(ep) => {
+            if !heme_ops.is_safe_webhook_url(ep, false) { fail .UnsafeTargetUrl }
+        }
+        .None => {}
+    }
+    let lat = if latency_ms < 0 { 0 } else { latency_ms }
+    let biz_err: Option<UptimeError> = .None
+    sql.tx_write(|mut tx: sql.Tx| -> str {
+        let row = match tx.query_opt<MonitorRow>(sql"SELECT id, name, target_url, status, consecutive_fails, max_retries, state_seq, last_latency_ms, last_checked_at FROM uptime_monitors WHERE id = $monitor_id AND tenant_id = $tid")? {
+            .Some(r) => r
+            .None => { biz_err = .Some(.MonitorNotFound); fail sql.Error.Transaction }
+        }
+        if row.state_seq >= std.i64.MAX {
+            biz_err = .Some(.Overflow)
+            fail sql.Error.Transaction
+        }
+        let old_status = row.status.clone()
+        let old_fails = row.consecutive_fails
+        let old_seq = row.state_seq
+        let next_seq = old_seq + 1
+        let next_status = old_status.clone()
+        let next_fails = old_fails
+        let alert_event = ""
+        if ok {
+            next_fails = 0
+            if old_status == "down" {
+                alert_event = "monitor.recovered"
+            }
+            next_status = "up"
+        } else {
+            next_fails = if old_fails >= std.i64.MAX { std.i64.MAX } else { old_fails + 1 }
+            if next_fails >= row.max_retries {
+                if old_status != "down" {
+                    alert_event = "monitor.down"
+                }
+                next_status = "down"
+            } else {
+                next_status = "pending"
+            }
+        }
+        let updated = tx.exec(sql"UPDATE uptime_monitors SET status = $next_status, consecutive_fails = $next_fails, state_seq = $next_seq, last_latency_ms = $lat, last_checked_at = $now_secs WHERE id = $monitor_id AND tenant_id = $tid AND status = $old_status AND consecutive_fails = $old_fails AND state_seq = $old_seq")?
+        if updated != 1 {
+            biz_err = .Some(.ConcurrentUpdate)
+            fail sql.Error.Transaction
+        }
+        if alert_event.len() > 0u64 {
+            let payload = "{\"monitor_id\":${monitor_id},\"event\":\"${alert_event}\",\"status\":\"${next_status}\",\"seq\":${next_seq}}"
+            let idem = "alert-${monitor_id}-${alert_event}-${next_seq}"
+            let idem_opt: Option<str> = .Some(idem.clone())
+            let _ = tx.exec(sql"INSERT INTO heme_jobs (tenant_id, queue_name, payload, status, priority, attempts, max_attempts, idempotency_key, run_at, created_at, updated_at) VALUES ($tid, 'alerts', $payload, 'pending', 100, 0, 5, $idem_opt, $now_secs, $now_secs, $now_secs)")?
+            match webhook_url {
+                .Some(ep) => {
+                    let sig = build_outbound_signature(webhook_secret, now_secs.to_u64(), payload, idem) catch {
+                        we => { biz_err = .Some(.Ops(.Webhook(we))); fail sql.Error.Transaction }
+                    }
+                    let sig_hex = sig.signature
+                    let ep_s = ep.clone()
+                    let _ = tx.exec(sql"INSERT INTO heme_webhook_deliveries (tenant_id, endpoint_url, event_type, payload, idempotency_key, signature_header, timestamp_secs, status, attempts, max_attempts, next_attempt_at, created_at) VALUES ($tid, $ep_s, $alert_event, $payload, $idem, $sig_hex, $now_secs, 'pending', 0, 5, $now_secs, $now_secs)")?
+                }
+                .None => {}
+            }
+        }
+        next_status
+    }) catch {
+        err => {
+            match biz_err {
+                .Some(ue) => { fail ue }
+                .None => { fail .Sql(err) }
+            }
+        }
+    }
+}
+
+fn render_dashboard_html(monitors: [MonitorRow], alert_pending: i64, csp_nonce: str) -> str fails { UptimeError } {
+    let b = html.Buffer.new()
+    b.element("h1", [], "heme Uptime Monitor Snapshot (v1.9.0)")
+    b.element("p", [], "Boot-time snapshot rendered from real in-memory SQLite 3 (SSRF-guarded webhooks and alert queue; no active background probing in this demo binary).")
+    b.element("p", [], "Queued alert jobs: ${alert_pending}")
+    b.open("table", [])
+    b.open("thead", [])
+    b.open("tr", [])
+    b.element("th", [], "Service")
+    b.element("th", [], "Endpoint")
+    b.element("th", [], "Status")
+    b.element("th", [], "Latency")
+    b.close("tr")
+    b.close("thead")
+    b.open("tbody", [("id", "monitors-body")])
+    for m in monitors {
+        let cls = if m.status == "up" { "heme-badge heme-ok" } else { "heme-badge heme-err" }
+        b.open("tr", [])
+        b.element("td", [], m.name)
+        b.element("td", [], m.target_url)
+        b.open("td", [])
+        b.element("span", [("id", "mon-${m.id}"), ("class", cls)], m.status)
+        b.close("td")
+        b.element("td", [], "${m.last_latency_ms} ms")
+        b.close("tr")
+    }
+    b.close("tbody")
+    b.close("table")
+    let inner = b.finish_strict() catch { e => { fail .Live(.Html(e)) } }
+    heme_live.render_live_shell("heme Uptime Monitor", "/events", inner, csp_nonce) catch {
+        e => { fail .Live(e) }
+    }
+}
+
+fn esc_uptime_json(s: str) -> str {
+    let raw: [u8] = s
+    let hex: [u8] = "0123456789abcdef"
+    let buf = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
+    for b in raw {
+        if b == '"' { buf.push_byte('\\'); buf.push_byte('"') }
+        else if b == '\\' { buf.push_byte('\\'); buf.push_byte('\\') }
+        else if b == '\n' { buf.push_byte('\\'); buf.push_byte('n') }
+        else if b == '\r' { buf.push_byte('\\'); buf.push_byte('r') }
+        else if b == '\t' { buf.push_byte('\\'); buf.push_byte('t') }
+        else if b == 0x08u8 { buf.push_byte('\\'); buf.push_byte('b') }
+        else if b == 0x0Cu8 { buf.push_byte('\\'); buf.push_byte('f') }
+        else if b < 0x20u8 {
+            buf.push_byte('\\'); buf.push_byte('u'); buf.push_byte('0'); buf.push_byte('0')
+            buf.push_byte(hex[(b >> 4u8).to_u64()])
+            buf.push_byte(hex[(b & 0x0Fu8).to_u64()])
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+fn render_monitors_json(monitors: [MonitorRow]) -> str {
+    let out = "{\"monitors\":["
+    for i in 0u64..monitors.len() {
+        if i > 0u64 { out.push(",") }
+        let m = monitors[i]
+        out.push("{\"id\":${m.id},\"name\":\"${esc_uptime_json(m.name)}\",\"url\":\"${esc_uptime_json(m.target_url)}\",\"status\":\"${esc_uptime_json(m.status)}\",\"latency_ms\":${m.last_latency_ms}}")
+    }
+    out.push("]}")
+    out
+}
+
+service UptimeSnapshots {
+    fn dashboard_html() -> str
+    fn sse_snapshot() -> str
+    fn monitors_json() -> str
+    fn queues_html() -> str
+}
+
+layer DemoUptimeSnapshots(
+    dash: str,
+    sse: str,
+    mjson: str,
+    qhtml: str,
+): UptimeSnapshots {
+    fn dashboard_html() -> str { dash.clone() }
+    fn sse_snapshot() -> str { sse.clone() }
+    fn monitors_json() -> str { mjson.clone() }
+    fn queues_html() -> str { qhtml.clone() }
+}
+
+layer UptimeHttp: http.App needs { heme_core.HemeRuntime, UptimeSnapshots } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        heme_core.HemeRuntime.register_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let start = std.perf.now_ns()
+        match heme_core.HemeRuntime.prelude(req, start) {
+            .Some(r) => return heme_core.HemeRuntime.finalize(start, move r)
+            .None => {}
+        }
+        let r = match req.route_id {
+            ROUTE_DASHBOARD => http.Response.text(200u16, UptimeSnapshots.dashboard_html()).with_content_type("text/html; charset=utf-8")
+            ROUTE_EVENTS => http.Response.text(200u16, UptimeSnapshots.sse_snapshot()).with_content_type("text/event-stream; charset=utf-8").with_header("Cache-Control", "no-cache")
+            ROUTE_MONITORS_JSON => heme_core.json_ok(UptimeSnapshots.monitors_json())
+            ROUTE_QUEUES_UI => http.Response.text(200u16, UptimeSnapshots.queues_html()).with_content_type("text/html; charset=utf-8")
+            _ => heme_core.problem(404u16, heme_core.ProblemArgs {
+                problem_type: "https://heme.dev/errors/not-found",
+                title: "Not Found",
+                detail: "Route missing",
+                instance: "",
+            })
+        }
+        heme_core.HemeRuntime.finalize(start, move r)
+    }
+}
+
+pub fn main() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError, http.RouteConflict, sql.Error, heme_core.CoreError, heme_data.DataError, heme_auth.AuthError, heme_ops.OpsError, heme_live.LiveError, UptimeError } {
+    let csp_nonce = hex_random_token(16u64)?
+    let wh_sec = std.sys.Random.bytes(32u64)?
+    let dash = ""
+    let sse = "retry: 30000\n"
+    let mjson = ""
+    let qhtml = ""
+    let now: i64 = 1750000000
+    provide { sql.sqlite.Memory } {
+        let migs = uptime_migrations()?
+        let _ = heme_data.migrate_up(migs)?
+        let org_id = heme_auth.create_org("ops-demo", "Ops Demo", now)?
+        provide { heme_data.FixedTenant(org_id) } {
+            let m1 = create_monitor("Primary API", "https://api.example.com/healthz", 2, now)?
+            let m2 = create_monitor("Docs Site", "https://docs.example.com/", 2, now)?
+            let _ = record_probe(m1, true, 18, now + 10, .None, wh_sec)?
+            let _ = record_probe(m2, false, 0, now + 20, .Some("https://hooks.example.com/alerts"), wh_sec)?
+            let _ = record_probe(m2, false, 0, now + 30, .Some("https://hooks.example.com/alerts"), wh_sec)?
+            let mons = list_monitors()?
+            let qst = heme_ops.queue_stats("alerts")?
+            let jobs = heme_ops.list_jobs("alerts", .None, 20u64)?
+            let dels = heme_ops.list_webhook_deliveries(20u64)?
+            dash = render_dashboard_html(mons, qst.pending, csp_nonce)?
+            mjson = render_monitors_json(mons)
+            qhtml = heme_ops.render_queues_html(qst, jobs, dels, csp_nonce)?
+            let hub = heme_live.RealtimeHub.new(16u64)?
+            for m in mons {
+                let _ = hub.publish("public.status", heme_live.render_live_status_badge("mon-${m.id}", m.status, m.status == "up")?)?
+            }
+            for ev in hub.events_for_authorized(0u64, 0u64, true, "public.status", 0u64)? {
+                sse.push(ev.sse_frame)
+            }
+        }
+    }
+
+    let cfg = heme_core.HemeConfig.default("heme Uptime Monitor", "1.9.0")
+    cfg.port = 18101u16
+    cfg.server_url = "http://127.0.0.1:18101"
+    cfg.csp_nonce = csp_nonce
+    cfg.rate_per_sec = 50000u64
+    cfg.rate_burst = 50000u64
+    let app = heme_core.HemeApp.new(move cfg)?
+    app.route(http.Method.Get, "/", ROUTE_DASHBOARD, "uptime.dashboard", "Uptime Monitor Snapshot Dashboard", "ui", false)
+    app.route(http.Method.Get, "/events", ROUTE_EVENTS, "uptime.events", "SSE Patch Snapshot", "realtime", false)
+    app.route(http.Method.Get, "/api/v1/monitors", ROUTE_MONITORS_JSON, "uptime.monitors", "List Monitors JSON Snapshot", "monitors", false)
+    app.route(http.Method.Get, "/admin/queues", ROUTE_QUEUES_UI, "ops.queues", "Alert Queue Monitor Snapshot", "ops", false)
+    let _ = app.boot_check() catch {
+        err => {
+            heme_core.close_heme_app(move app)
+            fail err
+        }
+    }
+
+    std.sys.Stdio.eprintln("heme_uptime listening on http://127.0.0.1:18101")
+    provide {
+        heme_core.LiveHemeRuntime(move app),
+        DemoUptimeSnapshots(dash, sse, mjson, qhtml),
+        UptimeHttp,
+    } {
+        http.serve(18101u16)?
+    }
+}

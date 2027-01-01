@@ -10,15 +10,14 @@
 
 <br><br>
 
-<p><strong>Sandboxed web primitives for <a href="https://github.com/anomalyco/blood">Blood</a>.</strong></p>
+<p><strong>Full-stack web framework &amp; sandboxed web primitives for <a href="https://github.com/anomalyco/blood">Blood</a>.</strong></p>
 
-<p>Zero FFI. <code>caps: []</code> (no network, disk, or runtime permissions) &mdash; runs on native LLVM 23 &amp; WebAssembly.</p>
+<p>Zero FFI. Built on Blood <code>v0.0.30</code> first-party bricks &mdash; 30 <code>caps: []</code> Wasm-ready packages + 7 full-stack <code>v2</code> pillars + single-binary showcases.</p>
 
 <p>
-  <a href="https://github.com/MuhammadSadiyev/heme/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/release-v1.0.0-e11d48?style=flat-square" alt="Release v1.0.0"></a>
+  <a href="https://github.com/MuhammadSadiyev/heme/releases/tag/v1.9.0"><img src="https://img.shields.io/badge/release-v1.9.0-e11d48?style=flat-square" alt="Release v1.9.0"></a>
   <a href="https://github.com/MuhammadSadiyev/heme/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/MuhammadSadiyev/heme/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
-  <img src="https://img.shields.io/badge/Blood-0.0.29-18181b?style=flat-square" alt="Blood 0.0.29">
-  <img src="https://img.shields.io/badge/tests-145%2F145-16a34a?style=flat-square" alt="145/145 Tests">
+  <img src="https://img.shields.io/badge/Blood-0.0.30-18181b?style=flat-square" alt="Blood 0.0.30">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-475569?style=flat-square" alt="MIT"></a>
 </p>
 
@@ -71,7 +70,32 @@ test "heme quick start" {
 }
 ```
 
-<sub>In production, use <code>Argon2idConfig.owasp_19m()</code>. Blood <code>v0.0.29</code> ships its own live <code>http</code> runtime package; <code>heme</code> stays strictly <code>caps: []</code> so every package runs anywhere, including Wasm.</sub>
+<sub>In production, use <code>Argon2idConfig.owasp_19m()</code>. All 30 core <code>packages/*</code> stay strictly <code>caps: []</code> and Wasm-ready; full-stack <code>v2/*</code> modules compose directly on top of Blood <code>v0.0.30</code> bricks (<code>http</code>, <code>sql</code>, <code>jwt</code>, <code>ratelimit</code>, <code>metrics</code>, <code>cache</code>, <code>config</code>, <code>otel</code>, <code>schedule</code>, <code>html</code>, <code>zip</code>, <code>image</code>) with zero C/C++/Rust FFI.</sub>
+
+---
+
+## Full-Stack `v2` Pillars (Blood `0.0.30`)
+
+| Pillar | Path | Caps | Summary |
+|---|---|---|---|
+| **Core Spine** | [`v2/core`](v2/core) | `Clock, Env, Fs, Net, Process, Random, Scheduler` | `HemeApp`, `/healthz`, `/readyz`, `/metrics`, `/openapi.json`, `/docs`, Blood `cache`/`config`/`otel`, dual-nonce CSP3, RFC 9457 |
+| **Data Layer** | [`v2/data`](v2/data) | `Clock` | Reversible migrations (`migrate_up`, `migration_status`, `rollback_last`), atomic seeds, `TenantScope`, soft delete, CAS, bound keyset pagination |
+| **Auth Kit** | [`v2/auth`](v2/auth) | `Clock, Random` | Orgs/users/memberships, Argon2id, signed DB sessions, email verify & reset, invites, AES-256-GCM TOTP 2FA, RBAC, PATs, pure HS256 JWT, OAuth 2.1 PKCE, audit log |
+| **Admin Studio** | [`v2/admin`](v2/admin) | `[]` (Wasm) | Explicit `ModelAdmin` studio, RBAC/CSRF, mass-assign guard, formula-safe CSV, real binary DEFLATE `.xlsx`, CSP3 nonces |
+| **Live Engine** | [`v2/live`](v2/live) | `[]` (Wasm) | Typed `html.Html` SSE DOM patches, zero-CDN shell, authenticated `user.{id}`/`org.{tid}`/`public.{slug}` channels & O(1)-ring `RealtimeHub` |
+| **Ops & Media** | [`v2/ops`](v2/ops) | `Clock` | Persistent SQL job queue + DLQ, Blood `schedule` cron, `/admin/queues` UI, safe storage keys, CSP dev mailbox, SSRF-guarded webhooks, pure-Blood `image` PNG thumbnails |
+| **CLI & DX** | [`v2/cli`](v2/cli) | `Clock, Env, Fs, Process, Random, Stdio` | Runnable `heme.exe` (`5.26 MiB` w/ SQLite 3): `new`, `generate`/`g`, live SQLite `migrate`, streaming `dev`, `doctor`, `routes`, `openapi export` |
+
+### Measured Single-Binary Footprint (Windows x64, `--release`, LLVM 23)
+
+| Binary | Size | Working Set (RAM) | Private RAM | Notes |
+|---|---:|---:|---:|---|
+| [`v2/core_live`](v2/core_live) | `604.5 KiB` | `5.21 MiB` | `6.38 MiB` | Live HTTP/1.1 API spine |
+| [`v2/cli`](v2/cli) (`heme.exe`) | `5.26 MiB` | — | — | CLI + embedded SQLite 3 (`bsqlite`) |
+| [`examples/heme_uptime`](examples/heme_uptime) | `5.46 MiB` | `9.62 MiB` | `7.43 MiB` | Boot-time SQLite snapshot + SSE + monitor UI |
+| [`examples/heme_saas`](examples/heme_saas) | `5.69 MiB` | `9.60 MiB` | `7.19 MiB` | Boot-time SQLite snapshot + Admin + XLSX/CSV + Queues + Mail |
+
+<sub><strong>Honest status (`OCHIQ / WIP`):</strong> Linux cross-framework <code>oha</code>/<code>wrk</code> shootout (vs FastAPI/Django/Laravel/Fastify/Axum), live PostgreSQL/Redis/S3 integration tests, Playwright browser visual smoke tests, and interactive write/auth HTTP endpoints in the two showcase binaries are not yet wired. <code>heme_saas</code> and <code>heme_uptime</code> binaries serve boot-time snapshots from real in-memory SQLite 3; full DB/auth/TOTP/webhook mutations are verified in their test suites.</sub>
 
 ---
 
@@ -157,6 +181,8 @@ flowchart BT
 
 ## Examples
 
+- **[`examples/heme_saas`](examples/heme_saas)** — **Multi-tenant SaaS starter** wiring all 6 `v2` modules (`5.69 MiB` single binary, boot-time SQLite snapshot + Admin Studio + CSV + real DEFLATE `.xlsx` + Queue Monitor + Dev Mailbox)
+- **[`examples/heme_uptime`](examples/heme_uptime)** — **Self-hosted Uptime Monitor showcase** (`5.46 MiB` single binary, atomic CAS SQLite probes + monotonic `state_seq` alerts + TOTP 2FA suite + SSRF-safe signed webhooks + SSE snapshot)
 - **[`examples/uptime_kuma`](examples/uptime_kuma)** — **Uptime Kuma clone** wiring 12 `heme` packages (`363.1 ns` dispatch · `3.81 ns` O(1) ring buffer · `4.3 MiB` RSS)
 - **[`examples/uptime_kuma_wasm`](examples/uptime_kuma_wasm)** — **Real `wasm32` cdylib** (`48.3 KiB`, `0 imports` — **[Try live in browser →](https://muhammadsadiyev.github.io/heme/kuma.html)**)
 - **[`demos/uptime_kuma_server`](demos/uptime_kuma_server)** — **Live HTTP daemon** using Blood's first-party `http.serve` (`461.5 KiB` binary · `23,986 req/s` at `5.64 MiB` WS / `6.43 MiB` priv vs Rust `10.20 MiB` WS / `0.92 MiB` priv vs Node.js `56.27 MiB` WS / `30.63 MiB` priv)
