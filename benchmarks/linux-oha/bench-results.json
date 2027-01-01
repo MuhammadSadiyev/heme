@@ -1,0 +1,94 @@
+{
+  "env": {
+    "cpus": 4,
+    "uname": "Linux 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64"
+  },
+  "concurrency": 64,
+  "duration_s": 10,
+  "results": [
+    {
+      "name": "heme (v2/core_live, Blood 0.0.30)",
+      "model": "native, security headers + metrics middleware",
+      "rps": 144569.7,
+      "p50_ms": 0.41,
+      "p95_ms": 0.68,
+      "p99_ms": 0.77,
+      "success_pct": 100.0,
+      "rss_mib": 2.67,
+      "threads": 1,
+      "bin_mib": 0.66
+    },
+    {
+      "name": "Axum (Rust, current_thread)",
+      "model": "native, 1 tokio thread, no extra middleware",
+      "rps": 119779.5,
+      "p50_ms": 0.47,
+      "p95_ms": 0.87,
+      "p99_ms": 1.07,
+      "success_pct": 100.0,
+      "rss_mib": 4.33,
+      "threads": 1,
+      "bin_mib": 1.82
+    },
+    {
+      "name": "Axum (Rust, multi_thread)",
+      "model": "native, all cores tokio, no extra middleware",
+      "rps": 153556.1,
+      "p50_ms": 0.39,
+      "p95_ms": 0.66,
+      "p99_ms": 0.9,
+      "success_pct": 100.0,
+      "rss_mib": 4.94,
+      "threads": 5,
+      "bin_mib": 1.82
+    },
+    {
+      "name": "Fastify (Node.js 22)",
+      "model": "1 event loop, default headers",
+      "rps": 44868.2,
+      "p50_ms": 1.5,
+      "p95_ms": 1.85,
+      "p99_ms": 2.06,
+      "success_pct": 100.0,
+      "rss_mib": 94.25,
+      "threads": 7,
+      "bin_mib": null
+    },
+    {
+      "name": "FastAPI (Uvicorn, 1 worker)",
+      "model": "1 async worker, Python 3.12",
+      "rps": 2627.9,
+      "p50_ms": 23.65,
+      "p95_ms": 30.28,
+      "p99_ms": 40.14,
+      "success_pct": 100.0,
+      "rss_mib": 50.69,
+      "threads": 41,
+      "bin_mib": null
+    },
+    {
+      "name": "Django (Gunicorn sync, 4 workers)",
+      "model": "4 sync WSGI workers, MIDDLEWARE=[]",
+      "rps": 6843.3,
+      "p50_ms": 9.21,
+      "p95_ms": 10.2,
+      "p99_ms": 13.16,
+      "success_pct": 100.0,
+      "rss_mib": 181.97,
+      "threads": 2,
+      "bin_mib": null
+    },
+    {
+      "name": "PHP built-in CLI (NOT Laravel/FPM)",
+      "model": "single-process php -S dev server",
+      "rps": 15016.6,
+      "p50_ms": 3.85,
+      "p95_ms": 5.54,
+      "p99_ms": 5.67,
+      "success_pct": 100.0,
+      "rss_mib": 64.48,
+      "threads": 1,
+      "bin_mib": null
+    }
+  ]
+}

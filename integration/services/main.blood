@@ -156,14 +156,14 @@ fn run_redis_checks() needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Pol
     let url = env_or("REDIS_URL", "redis://127.0.0.1:6379/0")
     println_ci("[redis] connecting to Redis 7...")
     let client = redis.Client.connect_url(url)?
-    let pong = client.ping()?
+    let pong = client.ping() catch { e => { client.close(); fail e } }
     assert(pong == "PONG")
-    client.set_ex("heme:ci:key", "heme-redis-ok", 60u64)?
-    let got = client.get_str("heme:ci:key")?
+    client.set_ex("heme:ci:key", "heme-redis-ok", 60u64) catch { e => { client.close(); fail e } }
+    let got = client.get_str("heme:ci:key") catch { e => { client.close(); fail e } }
     assert(got is .Some("heme-redis-ok"))
-    let removed = client.del("heme:ci:key")?
+    let removed = client.del("heme:ci:key") catch { e => { client.close(); fail e } }
     assert(removed == 1)
-    let after = client.get_str("heme:ci:key")?
+    let after = client.get_str("heme:ci:key") catch { e => { client.close(); fail e } }
     assert(after is .None)
     client.close()
     println_ci("[redis] PASS")
@@ -186,7 +186,7 @@ fn run_s3_presign(ts: std.time.Timestamp) needs { std.sys.Env, crypto.Crypto, st
     let obj_path = "/${bucket}/ci/probe.txt"
     let put_url = s3.sigv4.presign_url(creds, scope, endpoint, s3.sigv4.SignInput {
         method: "PUT",
-        path: obj_path,
+        path: obj_path.clone(),
         query: [],
         headers: [],
         payload: .Unsigned,
