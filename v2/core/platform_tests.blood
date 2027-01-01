@@ -1,0 +1,94 @@
+// Tests for heme v1.8.0 `heme_core` Blood `cache`, `config`, and `otel` integrations.
+namespace heme_core
+
+test "heme_core ResponseCache enforces bounds, TTL expiry, weight caps, and invalidation" {
+    let rc = ResponseCache.new(2u64, 100u64, 1000u64)?
+    rc.put_text("/home", "<h1>hi</h1>", 0u64, 100u64)?
+    assert(rc.get_text("/home", 500u64)? == .Some("<h1>hi</h1>"))
+    // Expired at t=1100 (100 + 1000)
+    assert(rc.get_text("/home", 1200u64)? is .None)
+
+    rc.put_text("/a", "aaa", 500u64, 2000u64)?
+    rc.put_text("/b", "bbb", 500u64, 2000u64)?
+    rc.put_text("/c", "ccc", 500u64, 2000u64)?
+    let snap = rc.snapshot()
+    assert(snap.entries == 2u64 && snap.evictions >= 1u64)
+
+    rc.invalidate("/c", 2000u64)?
+    assert(rc.get_text("/c", 2000u64)? is .None)
+
+    // Invalid key (space/control) and oversized entry rejected
+    let bad_k = false
+    rc.put_text("bad key", "x", 100u64, 1u64) catch {
+        CoreError.InvalidCacheKey => { bad_k = true }
+        e => { fail e }
+    }
+    assert(bad_k)
+    let big = ""
+    for _ in 0u64..150u64 { big.push("z") }
+    let bad_v = false
+    rc.put_text("/big", big, 100u64, 1u64) catch {
+        CoreError.InvalidCacheEntry => { bad_v = true }
+        e => { fail e }
+    }
+    assert(bad_v)
+}
+
+test "heme_core config dotenv + env overlay and otel W3C traceparent extraction" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PORT", "9090")
+        let dotenv = "SERVICE_NAME=acme\nAPP_ENV=dev\nSTRICT_TLS=true\nPORT=8080\nRATE_PER_SEC=50\nRATE_BURST=100\n"
+        let cfg = load_heme_env_settings(dotenv)?
+        assert(cfg.service_name == "acme" && cfg.port == 9090u16 && !cfg.prod && cfg.strict_tls)
+        assert(cfg.rate_per_sec == 50u64 && cfg.rate_burst == 100u64)
+
+        // Prod rejects weak, whitespace-only, placeholder secrets, and STRICT_TLS=false
+        let bad_prods: Vec<str> = Vec.new()
+        bad_prods.push("APP_ENV=prod\nSECRET_KEY=too-short\n")
+        bad_prods.push("APP_ENV=prod\nSECRET_KEY=                                \n")
+        bad_prods.push("APP_ENV=prod\nSECRET_KEY=REPLACE_WITH_CSPRNG_32_PLUS_BYTES\n")
+        bad_prods.push("APP_ENV=prod\nSTRICT_TLS=false\nSECRET_KEY=0123456789abcdef0123456789abcdef\n")
+        for bp in bad_prods {
+            let rejected = false
+            let _ = load_heme_env_settings(bp) catch {
+                CoreError.UnsafeProdConfig => { rejected = true; cfg }
+                e => { fail e }
+            }
+            assert(rejected)
+        }
+        // Reject blank SERVICE_NAME, delimiter HOST, and bidi control chars
+        let bad_vals: Vec<str> = Vec.new()
+        bad_vals.push("SERVICE_NAME=   \n")
+        bad_vals.push("HOST=127.0.0.1 evil.com/path#frag\n")
+        let bidi = std.bytes.Bytes.new()
+        let pfx: [u8] = "SERVICE_NAME=app"
+        for b in pfx { bidi.push_byte(b) }
+        bidi.push_byte(0xE2u8); bidi.push_byte(0x80u8); bidi.push_byte(0xAEu8)
+        bidi.push_byte('\n')
+        bad_vals.push(bidi.to_str()?)
+        for bv in bad_vals {
+            let rejected = false
+            let _ = load_heme_env_settings(bv) catch {
+                CoreError.InvalidEnvConfig => { rejected = true; cfg }
+                e => { fail e }
+            }
+            assert(rejected)
+        }
+    }
+
+    // Valid W3C traceparent extracted and linked to server span
+    let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let ctx = extract_incoming_trace(tp, "vendor=heme")?
+    assert(ctx is .Some(_))
+    assert(extract_incoming_trace("not-a-traceparent", "")? is .None)
+
+    let tracer = otel.Tracer.seeded(otel.TracerConfig {
+        scope: otel.Scope.new("heme_core", "1.8.0"),
+        sampler: otel.Sampler.parent_based(.always_on()),
+        limits: otel.SpanLimits.default(),
+    }, 42u64)
+    let span = start_server_span(mut tracer, "GET /healthz", ctx, 1000u64)
+    assert(span.is_recording())
+    let finished = span.finish(2500u64)
+    assert(finished is .Some(sd) && sd.duration_ns() == 1500u64)
+}

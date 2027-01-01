@@ -1,0 +1,321 @@
+// heme v1.8.0 `heme_core` platform integrations — built directly ON TOP of Blood 0.0.30's
+// `cache` ([pure]), `config` ([Env, Fs]), and `otel` ([Clock, Env, Random]) bricks.
+// Zero C/C++/Rust FFI.
+namespace heme_core
+
+const MAX_CACHE_KEY_BYTES: u64 = 256u64
+const MAX_CACHE_VALUE_BYTES: u64 = 262_144u64
+const MAX_TRACE_HEADER_BYTES: u64 = 512u64
+
+/// Bounded TTL fragment/response cache backed by Blood `cache.Cache<str, str>` ([pure]).
+pub struct ResponseCache {
+    priv inner: cache.Cache<str, str>
+    priv max_weight_bytes: u64
+    priv default_ttl_ns: u64
+}
+
+/// Snapshot of cache hit/miss/eviction metrics.
+@derive(Copy, Eq, Show)
+pub struct CacheSnapshot {
+    pub entries: u64
+    pub weight_bytes: u64
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+}
+
+fn is_valid_cache_key(k: str) -> bool {
+    let raw: [u8] = k
+    let n = raw.len()
+    if n == 0u64 || n > MAX_CACHE_KEY_BYTES { return false }
+    for b in raw {
+        if b <= 0x20u8 || b >= 0x7Fu8 { return false }
+    }
+    true
+}
+
+/// Creates a bounded LRU response cache (`max_entries > 0`, `max_weight_bytes > 0`, `default_ttl_ns > 0`).
+pub fn ResponseCache.new(
+    max_entries: u64,
+    max_weight_bytes: u64,
+    default_ttl_ns: u64,
+) -> ResponseCache fails { CoreError } {
+    if max_entries == 0u64 || max_weight_bytes == 0u64 || default_ttl_ns == 0u64 {
+        fail .InvalidCacheEntry
+    }
+    let cfg = cache.Config {
+        max_entries,
+        max_weight: max_weight_bytes,
+        ttl_ns: default_ttl_ns,
+        tti_ns: 0u64,
+        policy: .Lru,
+    }
+    let inner = cache.Cache.new<str, str>(cfg) catch { e => { fail .Cache(e) } }
+    ResponseCache {
+        inner,
+        max_weight_bytes,
+        default_ttl_ns,
+    }
+}
+
+/// Stores a bounded UTF-8 response/fragment under `key` with explicit `ttl_ns` (or default when `0`).
+pub fn ResponseCache.put_text(
+    mut rc: ResponseCache,
+    key: str,
+    body: str,
+    ttl_ns: u64,
+    now_ns: u64,
+) fails { CoreError } {
+    if !is_valid_cache_key(key) { fail .InvalidCacheKey }
+    let w = body.len()
+    if w > MAX_CACHE_VALUE_BYTES || w > rc.max_weight_bytes { fail .InvalidCacheEntry }
+    let effective_ttl = if ttl_ns == 0u64 { rc.default_ttl_ns } else { ttl_ns }
+    let weight = if w == 0u64 { 1u64 } else { w }
+    let _ = rc.inner.put_weighted_with_ttl(key.clone(), body.clone(), weight, effective_ttl, now_ns)
+}
+
+/// Looks up a cached value at `now_ns` (returning `.None` on miss or expired TTL).
+pub fn ResponseCache.get_text(
+    mut rc: ResponseCache,
+    key: str,
+    now_ns: u64,
+) -> Option<str> fails { CoreError } {
+    if !is_valid_cache_key(key) { fail .InvalidCacheKey }
+    rc.inner.get_at(key, now_ns)
+}
+
+/// Removes `key` from the cache immediately.
+pub fn ResponseCache.invalidate(mut rc: ResponseCache, key: str, now_ns: u64) fails { CoreError } {
+    if !is_valid_cache_key(key) { fail .InvalidCacheKey }
+    let _ = rc.inner.remove_at(key, now_ns)
+}
+
+/// Returns current cache size, byte weight, and hit/miss/eviction counters.
+pub fn ResponseCache.snapshot(rc: ResponseCache) -> CacheSnapshot {
+    let st = rc.inner.stats()
+    CacheSnapshot {
+        entries: rc.inner.len(),
+        weight_bytes: rc.inner.weight(),
+        hits: st.hits,
+        misses: st.misses,
+        evictions: st.evicted_capacity + st.evicted_expired,
+    }
+}
+
+/// Typed application settings decoded via Blood `config` (`.env` + OS `Env` overlay).
+/// `secret_key` stays wrapped in `std.Redacted<str>` so secrets never leak into logs or `Show`.
+pub struct HemeEnvSettings {
+    pub service_name: str
+    pub version: str
+    pub host: str
+    pub port: u16
+    pub prod: bool
+    pub strict_tls: bool
+    pub rate_per_sec: u64
+    pub rate_burst: u64
+    pub secret_key: std.Redacted<str>
+}
+
+fn parse_bool_strict(raw: str) -> bool fails { CoreError } {
+    if raw == "true" || raw == "1" { return true }
+    if raw == "false" || raw == "0" { return false }
+    fail .InvalidEnvConfig
+}
+
+fn parse_u64_strict_cfg(raw: str) -> u64 fails { CoreError } {
+    let b: [u8] = raw
+    if b.len() == 0u64 || b.len() > 20u64 { fail .InvalidEnvConfig }
+    let acc: u64 = 0u64
+    for ch in b {
+        if ch < '0' || ch > '9' { fail .InvalidEnvConfig }
+        let d = (ch - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { fail .InvalidEnvConfig }
+        acc = acc * 10u64 + d
+    }
+    acc
+}
+
+fn has_ctrl_cfg(s: str) -> bool {
+    let raw: [u8] = s
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if b < 0x20u8 || b == 0x7Fu8 { return true }
+        if b == 0xC2u8 && i + 1u64 < n && raw[i + 1u64] >= 0x80u8 && raw[i + 1u64] <= 0x9Fu8 {
+            return true
+        }
+        if b == 0xD8u8 && i + 1u64 < n && raw[i + 1u64] == 0x9Cu8 { return true }
+        if b == 0xE2u8 && i + 2u64 < n {
+            let b1 = raw[i + 1u64]
+            let b2 = raw[i + 2u64]
+            if b1 == 0x80u8 && (b2 == 0x8Eu8 || b2 == 0x8Fu8 || b2 == 0xA8u8 || b2 == 0xA9u8 || (b2 >= 0xAAu8 && b2 <= 0xAEu8)) {
+                return true
+            }
+            if b1 == 0x81u8 && b2 >= 0xA6u8 && b2 <= 0xA9u8 { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn is_valid_host_cfg(h: str) -> bool {
+    let trimmed = h.trim()
+    if trimmed.len() == 0u64 || trimmed.len() > 255u64 || has_ctrl_cfg(h) { return false }
+    let raw: [u8] = h
+    for b in raw {
+        if b <= 0x20u8 || b == '/' || b == '?' || b == '#' || b == '@' || b == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+fn contains_ci_ascii(hay: str, needle: str) -> bool {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    if nb.len() == 0u64 || nb.len() > hb.len() { return false }
+    let limit = hb.len() - nb.len() + 1u64
+    for start in 0u64..limit {
+        let ok = for j in 0u64..nb.len() {
+            let a = hb[start + j]
+            let b = nb[j]
+            let al = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+            let bl = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+            if al != bl { break false }
+        } else {
+            true
+        }
+        if ok { return true }
+    }
+    false
+}
+
+fn is_safe_prod_secret(s: str) -> bool {
+    let trimmed = s.trim()
+    if trimmed.len() < 32u64 || has_ctrl_cfg(s) { return false }
+    if contains_ci_ascii(trimmed, "replace_with") || contains_ci_ascii(trimmed, "change_me") || contains_ci_ascii(trimmed, "changeme") {
+        return false
+    }
+    true
+}
+
+/// Decodes `HemeEnvSettings` from a Blood `config.Snapshot` (typically `.env` merged with OS env).
+/// Enforces fail-fast production rules: `PORT` in `1..=65535`, `RATE_BURST > 0` when `RATE_PER_SEC > 0`,
+/// `STRICT_TLS=true` in prod, and non-placeholder `SECRET_KEY >= 32` bytes in prod (without ever
+/// leaking the secret value).
+pub fn decode_env_settings(snap: config.Snapshot) -> HemeEnvSettings fails { CoreError } {
+    let svc = match snap.get_str("SERVICE_NAME") {
+        .Some(v) => v.to_owned()
+        .None => "heme-app"
+    }
+    let ver = match snap.get_str("APP_VERSION") {
+        .Some(v) => v.to_owned()
+        .None => "0.1.0"
+    }
+    let host = match snap.get_str("HOST") {
+        .Some(v) => v.to_owned()
+        .None => "127.0.0.1"
+    }
+    if svc.trim().len() == 0u64 || svc.len() > 120u64 || has_ctrl_cfg(svc) { fail .InvalidEnvConfig }
+    if ver.trim().len() == 0u64 || ver.len() > 40u64 || has_ctrl_cfg(ver) { fail .InvalidEnvConfig }
+    if !is_valid_host_cfg(host) { fail .InvalidEnvConfig }
+
+    let env_name = match snap.get_str("APP_ENV") {
+        .Some(v) => v.to_owned()
+        .None => "dev"
+    }
+    let prod = if env_name == "prod" || env_name == "production" {
+        true
+    } else if env_name == "dev" || env_name == "test" || env_name == "staging" {
+        false
+    } else {
+        fail .InvalidEnvConfig
+    }
+    let strict_tls = match snap.get_str("STRICT_TLS") {
+        .Some(v) => parse_bool_strict(v.to_owned())?
+        .None => prod
+    }
+    if prod && !strict_tls {
+        fail .UnsafeProdConfig
+    }
+
+    let port_u64 = match snap.get_str("PORT") {
+        .Some(v) => parse_u64_strict_cfg(v.to_owned())?
+        .None => 8080u64
+    }
+    if port_u64 == 0u64 || port_u64 > 65535u64 { fail .InvalidPort }
+
+    let rps = match snap.get_str("RATE_PER_SEC") {
+        .Some(v) => parse_u64_strict_cfg(v.to_owned())?
+        .None => 0u64
+    }
+    let burst = match snap.get_str("RATE_BURST") {
+        .Some(v) => parse_u64_strict_cfg(v.to_owned())?
+        .None => 0u64
+    }
+    if rps > 0u64 && burst == 0u64 { fail .InvalidRateLimit }
+
+    let raw_secret = match snap.get_str("SECRET_KEY") {
+        .Some(v) => v.to_owned()
+        .None => ""
+    }
+    if prod && !is_safe_prod_secret(raw_secret) {
+        fail .UnsafeProdConfig
+    }
+    HemeEnvSettings {
+        service_name: svc,
+        version: ver,
+        host,
+        port: port_u64.to_u16(),
+        prod,
+        strict_tls,
+        rate_per_sec: rps,
+        rate_burst: burst,
+        secret_key: std.Redacted.new(move raw_secret),
+    }
+}
+
+/// Parses `.env` text via Blood `config.parse_dotenv_config`, overlays matching OS `std.sys.Env`
+/// keys (so process env overrides `.env`), and validates `HemeEnvSettings`.
+pub fn load_heme_env_settings(dotenv_text: str) -> HemeEnvSettings needs { std.sys.Env } fails { CoreError } {
+    let base = config.parse_dotenv_config(dotenv_text, ".env") catch {
+        _ => { fail .ConfigError }
+    }
+    let keys: Vec<str> = Vec.new()
+    keys.push("SERVICE_NAME")
+    keys.push("APP_VERSION")
+    keys.push("HOST")
+    keys.push("PORT")
+    keys.push("APP_ENV")
+    keys.push("STRICT_TLS")
+    keys.push("RATE_PER_SEC")
+    keys.push("RATE_BURST")
+    keys.push("SECRET_KEY")
+    let env_over = config.load_env_keys(keys)
+    let merged = config.Snapshot.merge(move base, move env_over)
+    decode_env_settings(merged)?
+}
+
+/// Extracts an incoming W3C `traceparent` / `tracestate` pair via Blood `otel`.
+/// Rejects oversized headers (`> 512` B) and returns `.None` when missing or malformed.
+pub fn extract_incoming_trace(
+    traceparent: str,
+    tracestate: str,
+) -> Option<otel.TraceContext> fails { CoreError } {
+    if traceparent.len() > MAX_TRACE_HEADER_BYTES || tracestate.len() > MAX_TRACE_HEADER_BYTES {
+        fail .InvalidTraceContext
+    }
+    if traceparent.len() == 0u64 { return .None }
+    otel.extract_trace_context_from_str(traceparent, tracestate)
+}
+
+/// Starts a server span via Blood `otel.Tracer` honoring an optional extracted W3C parent context.
+pub fn start_server_span(
+    mut tracer: otel.Tracer,
+    route_name: str,
+    parent: Option<otel.TraceContext>,
+    start_ns: u64,
+) -> otel.Span {
+    tracer.start_span(route_name, .Server, parent, start_ns)
+}

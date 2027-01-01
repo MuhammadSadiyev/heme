@@ -86,7 +86,7 @@ test "heme_cli parses commands strictly and rejects traversal, reserved names, S
     }
 }
 
-fn run_cli_workspace_checks(root: str) needs { std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } fails { CliError, std.sys.IoError, std.Malformed } {
+fn run_cli_workspace_checks(root: str) needs { std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliError, std.sys.IoError, std.Malformed } {
     // 1. Scaffold new SaaS app + verify upfront conflict protection (no partial overwrite)
     let created = run_new(NewArgs { name: "demo_app", template: .Saas, parent_dir: root.clone(), force: false })?
     assert(created.len() == 8u64)
@@ -170,7 +170,7 @@ fn run_cli_workspace_checks(root: str) needs { std.sys.Clock, std.sys.Random, st
 }
 
 test "heme_cli scaffolds, generates sequential migrations, checks doctor, exports OpenAPI, and runs real SQLite migrations" {
-    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
         let tmp = std.r#test.TempDir.with_prefix("heme_cli_")?
         let root = tmp.path().clone()
         let run_err: Option<str> = .None

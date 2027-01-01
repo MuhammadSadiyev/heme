@@ -1,0 +1,183 @@
+// heme v1.8.0 `heme dev` — pure-Blood polling file watcher (zero FFI).
+// Watches `.blood`, `package.blood`, and `workspace.blood` without following symlinks,
+// and triggers `blood check` directly (no shell string evaluation) on changes.
+namespace heme_cli
+
+const MAX_WATCH_FILES: u64 = 2048u64
+const MAX_WATCH_DEPTH: u64 = 12u64
+
+/// Metadata stamp for a single watched project file.
+@derive(Eq, Show)
+pub struct FileStamp {
+    pub rel_path: str
+    pub len: u64
+    pub modified_ns: i64
+    pub inode: u64
+}
+
+fn parse_u64_cli(s: str, flag: str) -> u64 fails { CliError } {
+    let raw: [u8] = s
+    if raw.len() == 0u64 || raw.len() > 20u64 {
+        fail .Usage { msg: "invalid integer value '${s}' for ${flag}" }
+    }
+    let acc: u64 = 0u64
+    for b in raw {
+        if b < '0' || b > '9' {
+            fail .Usage { msg: "invalid integer value '${s}' for ${flag}" }
+        }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            fail .Usage { msg: "integer overflow for ${flag}" }
+        }
+        acc = acc * 10u64 + d
+    }
+    acc
+}
+
+fn is_skipped_dir(name: str) -> bool {
+    name == "target" || name == ".git" || name == "node_modules" || name == ".blood"
+}
+
+fn is_watched_filename(name: str) -> bool {
+    let raw: [u8] = name
+    let n = raw.len()
+    if n <= 6u64 { return false }
+    if name == "package.blood" || name == "workspace.blood" { return true }
+    // Ends with ".blood" (6 bytes, non-empty stem)
+    raw[n - 6u64] == '.' && raw[n - 5u64] == 'b' && raw[n - 4u64] == 'l'
+        && raw[n - 3u64] == 'o' && raw[n - 2u64] == 'o' && raw[n - 1u64] == 'd'
+}
+
+fn collect_stamps_rec(
+    root_dir: str,
+    rel_dir: str,
+    depth: u64,
+    mut out: Vec<FileStamp>,
+) needs { std.sys.Fs } fails { CliError } {
+    if depth > MAX_WATCH_DEPTH || out.len() >= MAX_WATCH_FILES { return }
+    let full_dir = if rel_dir.len() == 0u64 { root_dir.clone() } else { join_path(root_dir, rel_dir) }
+    let entries = std.sys.Fs.list(full_dir) catch {
+        e => {
+            if rel_dir.len() > 0u64 && e.kind == .NotFound { return }
+            fail .Io(e)
+        }
+    }
+    for entry in entries {
+        if out.len() >= MAX_WATCH_FILES { break }
+        let name = entry.name
+        let rel = if rel_dir.len() == 0u64 { name.clone() } else { join_path(rel_dir, name) }
+        let full = join_path(root_dir, rel)
+        let st = std.sys.Fs.lstat(full) catch {
+            e => {
+                if e.kind == .NotFound { continue }
+                fail .Io(e)
+            }
+        }
+        // Never follow symlinks to prevent directory cycles or outside-tree escape.
+        if st.kind == .Symlink { continue }
+        if st.kind == .Dir {
+            if !is_skipped_dir(name) {
+                collect_stamps_rec(root_dir, rel, depth + 1u64, mut out)?
+            }
+        } else if st.kind == .File && is_watched_filename(name) {
+            out.push(FileStamp {
+                rel_path: rel,
+                len: st.len,
+                modified_ns: st.modified.ns,
+                inode: st.inode,
+            })
+        }
+    }
+}
+
+/// Captures a bounded, symlink-safe snapshot of `.blood` source files under `root_dir`.
+/// Fails explicitly if `root_dir` does not exist or is not a directory.
+pub fn snapshot_project_files(root_dir: str) -> Vec<FileStamp> needs { std.sys.Fs } fails { CliError } {
+    validate_fs_path(root_dir)?
+    let st = std.sys.Fs.stat(root_dir) catch { e => { fail .Io(e) } }
+    if st.kind != .Dir { fail .InvalidPath { path: root_dir.clone() } }
+    let out: Vec<FileStamp> = Vec.new()
+    collect_stamps_rec(root_dir, "", 0u64, mut out)?
+    out
+}
+
+fn find_stamp(stamps: [FileStamp], rel_path: str) -> Option<u64> {
+    for i in 0u64..stamps.len() {
+        if stamps[i].rel_path == rel_path { return .Some(i) }
+    }
+    .None
+}
+
+/// Computes added, modified, and removed relative paths between two snapshots.
+pub fn diff_snapshots(prev: [FileStamp], next: [FileStamp]) -> Vec<str> {
+    let changed: Vec<str> = Vec.new()
+    for n in next {
+        match find_stamp(prev, n.rel_path) {
+            .None => changed.push("added:${n.rel_path}")
+            .Some(idx) => {
+                let p = prev[idx]
+                if p.len != n.len || p.modified_ns != n.modified_ns || p.inode != n.inode {
+                    changed.push("modified:${n.rel_path}")
+                }
+            }
+        }
+    }
+    for p in prev {
+        if find_stamp(next, p.rel_path) is .None {
+            changed.push("removed:${p.rel_path}")
+        }
+    }
+    changed
+}
+
+fn run_blood_check_once(blood_bin: str, root_dir: str) -> str needs { std.sys.Process } fails { CliError } {
+    let cmd = std.sys.command(blood_bin)
+    std.sys.arg(mut cmd, "check")
+    std.sys.in_dir(mut cmd, root_dir)
+    let out = std.sys.Process.run_status(cmd) catch { e => { fail .Io(e) } }
+    if out.status == (std.sys.Exit.Code { code: 0u8 }) {
+        return "[ok] blood check passed\n"
+    }
+    "[fail] blood check exited non-zero\n${out.stderr}"
+}
+
+/// Runs the pure-Blood polling file watcher for `heme dev`, streaming banners and `blood check`
+/// results directly to `std.sys.Stdio` without unbounded buffering.
+/// When `max_cycles > 0`, stops cleanly after `max_cycles` poll intervals (useful for CI/tests).
+pub fn run_dev_watch(
+    root_dir: str,
+    interval_ms: u64,
+    max_cycles: u64,
+) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { CliError } {
+    validate_fs_path(root_dir)?
+    if interval_ms < 100u64 || interval_ms > 60000u64 {
+        fail .Usage { msg: "--interval-ms must be between 100 and 60000" }
+    }
+    let blood_bin = match std.sys.which("blood", .BinaryOnly) {
+        .Some(p) => p
+        .None => { fail .DoctorFailed }
+    }
+    let prev = snapshot_project_files(root_dir)?
+    std.sys.Stdio.write_out("watching ${prev.len()} .blood file(s) in ${root_dir} (poll=${interval_ms}ms)\n") catch {
+        e => { fail .Io(e) }
+    }
+    let cycles: u64 = 0u64
+    let changes_seen: u64 = 0u64
+    let step = std.time.millis(interval_ms.to_i64())
+    loop {
+        if max_cycles > 0u64 && cycles >= max_cycles { break }
+        std.sys.Clock.sleep(step)
+        cycles += 1u64
+        let next = snapshot_project_files(root_dir)?
+        let diffs = diff_snapshots(prev, next)
+        if diffs.len() > 0u64 {
+            changes_seen += 1u64
+            let msg = "change detected (${diffs.len()} file(s)): ${diffs[0]}\n"
+            std.sys.Stdio.write_out(msg) catch { e => { fail .Io(e) } }
+            let check_out = run_blood_check_once(blood_bin, root_dir)?
+            std.sys.Stdio.write_out(check_out) catch { e => { fail .Io(e) } }
+            prev = next
+        }
+    }
+    changes_seen
+}

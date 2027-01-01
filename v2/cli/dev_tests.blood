@@ -1,0 +1,60 @@
+// Tests for heme v1.8.0 `heme dev` polling watcher and `blood pkg lock` scaffold README fix.
+namespace heme_cli
+
+test "heme_cli dev parses bounds, diffs snapshots, skips target, and emits pkg lock in README" {
+    match parse_args(["dev", "--dir", "app", "--interval-ms", "250", "--max-cycles", "2"])? {
+        .Dev { root_dir, interval_ms, max_cycles } => {
+            assert(root_dir == "app" && interval_ms == 250u64 && max_cycles == 2u64)
+        }
+        _ => { assert(false) }
+    }
+    let bad_dev: Vec<Vec<str>> = Vec.new()
+    bad_dev.push(["dev", "--interval-ms", "10"])
+    bad_dev.push(["dev", "--interval-ms", "99999"])
+    bad_dev.push(["dev", "--max-cycles", "5000"])
+    bad_dev.push(["dev", "--dir", "../escape"])
+    for bc in bad_dev {
+        let rej = false
+        let _ = parse_args(bc) catch {
+            CliError.Usage { .. } => { rej = true; .Help }
+            CliError.InvalidPath { .. } => { rej = true; .Help }
+            e => { fail e }
+        }
+        assert(rej)
+    }
+
+    // Snapshot diffing: added / modified / removed
+    let prev: Vec<FileStamp> = Vec.new()
+    prev.push(FileStamp { rel_path: "main.blood", len: 10u64, modified_ns: 100, inode: 1u64 })
+    prev.push(FileStamp { rel_path: "old.blood", len: 5u64, modified_ns: 100, inode: 2u64 })
+    let next: Vec<FileStamp> = Vec.new()
+    next.push(FileStamp { rel_path: "main.blood", len: 12u64, modified_ns: 200, inode: 1u64 })
+    next.push(FileStamp { rel_path: "new.blood", len: 8u64, modified_ns: 200, inode: 3u64 })
+    let diffs = diff_snapshots(prev, next)
+    assert(diffs.len() == 3u64)
+    assert(diffs[0] == "modified:main.blood")
+    assert(diffs[1] == "added:new.blood")
+    assert(diffs[2] == "removed:old.blood")
+
+    // Generated README.md includes `blood pkg lock` before `blood check`
+    let files = build_new_files("starter_app", .Saas)
+    let found_lock = false
+    for f in files {
+        if f.rel_path == "README.md" && f.content.contains("blood pkg lock") && f.content.contains("blood check") {
+            found_lock = true
+        }
+    }
+    assert(found_lock)
+    assert(is_watched_filename("main.blood") && is_watched_filename("package.blood"))
+    assert(!is_watched_filename(".blood") && !is_watched_filename("notes.txt") && is_skipped_dir("target"))
+
+    // Missing root_dir must fail explicitly instead of reporting 0 files
+    provide { std.sys.SystemFs } {
+        let missing_failed = false
+        let _ = snapshot_project_files("definitely_missing_heme_dir_xyz") catch {
+            CliError.Io(_) => { missing_failed = true; Vec.new<FileStamp>() }
+            e => { fail e }
+        }
+        assert(missing_failed)
+    }
+}

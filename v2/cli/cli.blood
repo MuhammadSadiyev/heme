@@ -4,7 +4,7 @@
 // 100% pure Blood (zero C/C++/Rust FFI).
 namespace heme_cli
 
-const HEME_VERSION: str = "1.6.0"
+const HEME_VERSION: str = "1.8.0"
 const BLOOD_VERSION: str = "0.0.30"
 const MAX_PATH_BYTES: u64 = 512u64
 const MAX_IDENT_BYTES: u64 = 63u64
@@ -98,6 +98,7 @@ pub enum Command {
     Doctor { root_dir: str }
     Routes { format: RoutesFormat }
     OpenApiExport(OpenApiExportArgs)
+    Dev { root_dir: str, interval_ms: u64, max_cycles: u64 }
 }
 
 /// Single diagnostic check produced by `heme doctor`.
@@ -129,6 +130,7 @@ pub fn usage_text() -> str {
     s.push("  heme new <name> [--template api|saas|admin] [--dir <parent>] [--force]\n")
     s.push("  heme generate <model|migration|resource|job> <name> [--dir <root>] [--force]\n")
     s.push("  heme migrate <status|up|down|seed> [--db <path>]\n")
+    s.push("  heme dev [--dir <root>] [--interval-ms <ms>] [--max-cycles <n>]\n")
     s.push("  heme doctor [--dir <root>]\n")
     s.push("  heme routes [--format table|json]\n")
     s.push("  heme openapi export [--out <file>] [--title <name>] [--api-version <ver>] [--server <url>] [--force]\n")
@@ -655,6 +657,49 @@ pub fn parse_args(args: [str]) -> Command fails { CliError } {
         }
         return .Migrate { action, db_path: move db_path }
     }
+    if cmd == "dev" {
+        let root_dir = "."
+        let seen_dir = false
+        let interval_ms: u64 = 500u64
+        let seen_int = false
+        let max_cycles: u64 = 0u64
+        let seen_max = false
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--dir" {
+                if seen_dir { fail .Usage { msg: "duplicate --dir flag" } }
+                let d = next_flag_value(args, i, "--dir")?
+                validate_fs_path(d)?
+                root_dir = move d
+                seen_dir = true
+                i += 2u64
+            } else if a == "--interval-ms" {
+                if seen_int { fail .Usage { msg: "duplicate --interval-ms flag" } }
+                let v = next_flag_value(args, i, "--interval-ms")?
+                let ms = parse_u64_cli(v, "--interval-ms")?
+                if ms < 100u64 || ms > 60000u64 {
+                    fail .Usage { msg: "--interval-ms must be between 100 and 60000" }
+                }
+                interval_ms = ms
+                seen_int = true
+                i += 2u64
+            } else if a == "--max-cycles" {
+                if seen_max { fail .Usage { msg: "duplicate --max-cycles flag" } }
+                let v = next_flag_value(args, i, "--max-cycles")?
+                let mc = parse_u64_cli(v, "--max-cycles")?
+                if mc > 1000u64 {
+                    fail .Usage { msg: "--max-cycles must be <= 1000" }
+                }
+                max_cycles = mc
+                seen_max = true
+                i += 2u64
+            } else {
+                fail .Usage { msg: "unexpected argument '${a}' for 'heme dev'" }
+            }
+        }
+        return .Dev { root_dir: move root_dir, interval_ms, max_cycles }
+    }
     if cmd == "doctor" {
         let root_dir = "."
         let seen_dir = false
@@ -1028,7 +1073,7 @@ pub fn build_new_files(name: str, tmpl: ProjectTemplate) -> Vec<GeneratedFile> {
 
     let readme = "# ${name}\n\n${desc}.\n\n## Next steps\n\n"
     readme.push("1. Check your toolchain:\n   `heme doctor`\n")
-    readme.push("2. Run checks and start the HTTP server:\n   `blood check`\n   `blood run`\n")
+    readme.push("2. Lock dependencies, check, and start the HTTP server:\n   `blood pkg lock`\n   `blood check`\n   `blood run`\n")
     readme.push("3. Optional: add local `heme` packages to `workspace.blood` and run:\n   `heme migrate up --db ./heme.db`\n")
     files.push(GeneratedFile { rel_path: "README.md", content: readme })
     files
@@ -1454,7 +1499,7 @@ pub fn build_openapi_json(title: str, api_version: str, server_url: str) -> str 
 }
 
 /// Dispatches a parsed `Command` using Blood `std.sys` services.
-pub fn dispatch(cmd: Command, now_secs: i64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CliError } {
+pub fn dispatch(cmd: Command, now_secs: i64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } fails { CliError } {
     match cmd {
         .Help => usage_text()
         .Version => version_text()
@@ -1471,6 +1516,10 @@ pub fn dispatch(cmd: Command, now_secs: i64) -> str needs { std.sys.Env, std.sys
             out
         }
         .Migrate { action, db_path } => run_migrate_sqlite_file(db_path, action, now_secs)?
+        .Dev { root_dir, interval_ms, max_cycles } => {
+            let _ = run_dev_watch(root_dir, interval_ms, max_cycles)?
+            ""
+        }
         .Doctor { root_dir } => {
             let rep = run_doctor(root_dir)?
             let text = format_doctor_report(rep)

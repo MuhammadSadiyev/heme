@@ -83,7 +83,7 @@ test "heme_core built-in routes: healthz, readyz, metrics, openapi.json, docs, s
         DiError.DuplicateService | DiError.UnknownService | DiError.CircularDependency => { ok_reg = false }
     }
     let order = app.boot_check() catch {
-        CoreError.MetricsInitFailed | CoreError.DiDuplicateService | CoreError.DiUnknownService | CoreError.DiCircularDependency | CoreError.UnsafeProdConfig | CoreError.InvalidRateLimit | CoreError.InvalidCorsConfig | CoreError.InvalidCspNonce => {
+        CoreError.MetricsInitFailed | CoreError.DiDuplicateService | CoreError.DiUnknownService | CoreError.DiCircularDependency | CoreError.UnsafeProdConfig | CoreError.InvalidRateLimit | CoreError.InvalidCorsConfig | CoreError.InvalidCspNonce | CoreError.Cache(_) | CoreError.ConfigError | CoreError.InvalidCacheKey | CoreError.InvalidCacheEntry | CoreError.InvalidPort | CoreError.InvalidEnvConfig | CoreError.InvalidTraceContext => {
             ok_reg = false
             Vec<str>.new()
         }
@@ -191,7 +191,7 @@ test "heme_core rejects unsafe prod CORS, ctrl byte, invalid CSP nonce, burst=0,
             cors_rejected = true
             HemeApp.new(HemeConfig.default("fallback", "1.0.0"))?
         }
-        CoreError.MetricsInitFailed | CoreError.DiDuplicateService | CoreError.DiUnknownService | CoreError.DiCircularDependency | CoreError.InvalidRateLimit | CoreError.InvalidCorsConfig | CoreError.InvalidCspNonce => {
+        CoreError.MetricsInitFailed | CoreError.DiDuplicateService | CoreError.DiUnknownService | CoreError.DiCircularDependency | CoreError.InvalidRateLimit | CoreError.InvalidCorsConfig | CoreError.InvalidCspNonce | CoreError.Cache(_) | CoreError.ConfigError | CoreError.InvalidCacheKey | CoreError.InvalidCacheEntry | CoreError.InvalidPort | CoreError.InvalidEnvConfig | CoreError.InvalidTraceContext => {
             assert(false)
             HemeApp.new(HemeConfig.default("fallback", "1.0.0"))?
         }
@@ -209,7 +209,7 @@ test "heme_core rejects unsafe prod CORS, ctrl byte, invalid CSP nonce, burst=0,
             rl_rejected = true
             HemeApp.new(HemeConfig.default("fallback2", "1.0.0"))?
         }
-        CoreError.MetricsInitFailed | CoreError.DiDuplicateService | CoreError.DiUnknownService | CoreError.DiCircularDependency | CoreError.UnsafeProdConfig | CoreError.InvalidCorsConfig | CoreError.InvalidCspNonce => {
+        CoreError.MetricsInitFailed | CoreError.DiDuplicateService | CoreError.DiUnknownService | CoreError.DiCircularDependency | CoreError.UnsafeProdConfig | CoreError.InvalidCorsConfig | CoreError.InvalidCspNonce | CoreError.Cache(_) | CoreError.ConfigError | CoreError.InvalidCacheKey | CoreError.InvalidCacheEntry | CoreError.InvalidPort | CoreError.InvalidEnvConfig | CoreError.InvalidTraceContext => {
             assert(false)
             HemeApp.new(HemeConfig.default("fallback2", "1.0.0"))?
         }
@@ -226,7 +226,7 @@ test "heme_core rejects unsafe prod CORS, ctrl byte, invalid CSP nonce, burst=0,
             csp_rejected = true
             HemeApp.new(HemeConfig.default("fallback3", "1.0.0"))?
         }
-        CoreError.MetricsInitFailed | CoreError.DiDuplicateService | CoreError.DiUnknownService | CoreError.DiCircularDependency | CoreError.UnsafeProdConfig | CoreError.InvalidRateLimit | CoreError.InvalidCorsConfig => {
+        CoreError.MetricsInitFailed | CoreError.DiDuplicateService | CoreError.DiUnknownService | CoreError.DiCircularDependency | CoreError.UnsafeProdConfig | CoreError.InvalidRateLimit | CoreError.InvalidCorsConfig | CoreError.Cache(_) | CoreError.ConfigError | CoreError.InvalidCacheKey | CoreError.InvalidCacheEntry | CoreError.InvalidPort | CoreError.InvalidEnvConfig | CoreError.InvalidTraceContext => {
             assert(false)
             HemeApp.new(HemeConfig.default("fallback3", "1.0.0"))?
         }
@@ -253,7 +253,7 @@ test "heme_core rejects unsafe prod CORS, ctrl byte, invalid CSP nonce, burst=0,
             cycle_rejected = true
             Vec<str>.new()
         }
-        CoreError.MetricsInitFailed | CoreError.DiDuplicateService | CoreError.DiUnknownService | CoreError.UnsafeProdConfig | CoreError.InvalidRateLimit | CoreError.InvalidCorsConfig | CoreError.InvalidCspNonce => {
+        CoreError.MetricsInitFailed | CoreError.DiDuplicateService | CoreError.DiUnknownService | CoreError.UnsafeProdConfig | CoreError.InvalidRateLimit | CoreError.InvalidCorsConfig | CoreError.InvalidCspNonce | CoreError.Cache(_) | CoreError.ConfigError | CoreError.InvalidCacheKey | CoreError.InvalidCacheEntry | CoreError.InvalidPort | CoreError.InvalidEnvConfig | CoreError.InvalidTraceContext => {
             assert(false)
             Vec<str>.new()
         }
@@ -363,7 +363,7 @@ test "heme_core rejects unsafe prod CORS, ctrl byte, invalid CSP nonce, burst=0,
             ctrl_rejected = true
             HemeApp.new(HemeConfig.default("fallback4", "1.0.0"))?
         }
-        CoreError.MetricsInitFailed | CoreError.DiDuplicateService | CoreError.DiUnknownService | CoreError.DiCircularDependency | CoreError.UnsafeProdConfig | CoreError.InvalidRateLimit | CoreError.InvalidCspNonce => {
+        CoreError.MetricsInitFailed | CoreError.DiDuplicateService | CoreError.DiUnknownService | CoreError.DiCircularDependency | CoreError.UnsafeProdConfig | CoreError.InvalidRateLimit | CoreError.InvalidCspNonce | CoreError.Cache(_) | CoreError.ConfigError | CoreError.InvalidCacheKey | CoreError.InvalidCacheEntry | CoreError.InvalidPort | CoreError.InvalidEnvConfig | CoreError.InvalidTraceContext => {
             assert(false)
             HemeApp.new(HemeConfig.default("fallback4", "1.0.0"))?
         }

@@ -2,6 +2,23 @@
 
 All notable changes to `heme` are documented here.
 
+## `v1.8.0` — 2027-01-01
+
+Eighth milestone on the flagship full-stack path (`v1.1` → `v2.0`): integrates Blood `0.0.30`'s **`cache` (`[pure]`)**, **`config` (`[Env, Fs]`)**, and **`otel` (`[Clock, Env, Random]`)** bricks into **`v2/core` (`heme_core`)**, and adds **`heme dev`** pure-Blood polling file watcher + `blood pkg lock` scaffold README fix to **`v2/cli` (`heme_cli`)**.
+
+### Added
+- **`v2/core` (`heme_core` `1.8.0`):**
+  - **`ResponseCache` (over Blood `cache` `[pure]`):** bounded TTL/max-entries/max-weight LRU fragment cache with `priv` fields, strict key validation (`0x21..=0x7E`, `<= 256` B), value byte cap (`<= 256 KiB`), invalidation, and `CacheSnapshot` stats (`evicted_capacity + evicted_expired`).
+  - **Typed env settings (`decode_env_settings`, `load_heme_env_settings` over Blood `config`):** parses `.env` + overlays OS `std.sys.Env`, wraps `SECRET_KEY` in `std.Redacted<str>`, exposes `strict_tls: bool` (enforcing `STRICT_TLS=true` in prod), blocks whitespace-only/placeholder (`REPLACE_WITH`/`CHANGE_ME`/`CHANGEME`) secrets in prod, validates `HOST`/`SERVICE_NAME`/`APP_VERSION` against blank values, delimiters, C1 controls, and bidi/invisible UTF-8 marks.
+  - **W3C tracing (`extract_incoming_trace`, `start_server_span` over Blood `otel`):** extracts `traceparent`/`tracestate` (capped at 512 B) and starts server spans linked to the parent trace context.
+- **`v2/cli` (`heme_cli` `1.8.0`):**
+  - **`heme dev [--dir <root>] [--interval-ms <ms>] [--max-cycles <n>]`:** pure-Blood symlink-safe polling watcher (zero FFI, skips `target`/`.git`/`node_modules`/`.blood` and bare `.blood`, verifies `root_dir` is an existing directory, bounds `<= 2048` files / depth `12`), streams banners, change notices, and direct `blood check` output (`std.sys.command`, zero shell eval) to `std.sys.Stdio`.
+  - Generated `heme new` `README.md` now lists `blood pkg lock` before `blood check` / `blood run`.
+
+### Verification
+- **2 independent Devil's Advocate rounds**, final verdict: **`yaxshi`** (0 genuine bugs or regressions remaining).
+- Local (`blood 0.0.30`, LLVM 23): `blood pkg lock` (`20 verified dependencies`), `blood check v2/core v2/core_live v2/cli` (`ok: check`), `blood lint` (`0 lint findings`), `blood test v2/core v2/cli` (`8/8 passed`).
+
 ## `v1.7.0` — 2027-01-01
 
 Seventh milestone on the flagship full-stack path (`v1.1` → `v2.0`): adds queue/webhook monitoring UI & pure-Blood image thumbnailing to **`v2/ops` (`heme_ops`)**, and authenticated realtime SSE channels & bounded O(1)-ring fan-out hub to **`v2/live` (`heme_live`, `caps: []` Wasm-ready)**.

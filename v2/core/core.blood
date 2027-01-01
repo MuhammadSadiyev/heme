@@ -20,6 +20,13 @@ pub enum CoreError {
     InvalidRateLimit
     InvalidCorsConfig
     InvalidCspNonce
+    Cache(cache.Error)
+    ConfigError
+    InvalidCacheKey
+    InvalidCacheEntry
+    InvalidPort
+    InvalidEnvConfig
+    InvalidTraceContext
 }
 
 /// Framework runtime configuration with safe defaults.

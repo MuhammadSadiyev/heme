@@ -1,10 +1,10 @@
 Package {
     name: "heme_core_live"
-    version: "1.1.0"
+    version: "1.8.0"
     entry: "heme_core_live.main"
-    caps: [Clock, Fs, Net, Process, Random, Scheduler]
+    caps: [Clock, Env, Fs, Net, Process, Random, Scheduler]
     deps: [
-        Dep { name: "heme_core", caps: [Clock, Fs, Net, Process, Random, Scheduler] },
+        Dep { name: "heme_core", caps: [Clock, Env, Fs, Net, Process, Random, Scheduler] },
         Dep { name: "http", source: .Blood, caps: [Clock, Fs, Net, Process, Random, Scheduler] },
     ]
 }
