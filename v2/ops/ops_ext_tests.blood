@@ -1,0 +1,94 @@
+// Integration & security tests for heme v1.7.0 `heme_ops` monitoring UI and pure-Blood image pipeline.
+namespace heme_ops
+
+test "heme_ops list_jobs, list_webhook_deliveries, CSP3 queues HTML, and pure-Blood PNG thumbnail pipeline" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let migs = ops_migrations(.Sqlite)?
+        assert(heme_data.migrate_up(migs)? == 2)
+        let now: i64 = 1750000000
+        let wh_sec: [u8] = "0123456789abcdef0123456789abcdef"
+
+        provide { heme_data.FixedTenant(1) } {
+            let _ = enqueue_job(EnqueueArgs {
+                queue_name: "alerts", payload: "<script>alert(1)</script>", priority: 10,
+                max_attempts: 2, idempotency_key: .Some("a-1"), run_at: now, now_secs: now,
+            })?
+            let _ = enqueue_outbound_webhook(wh_sec, WebhookEnqueueArgs {
+                endpoint_url: "https://hooks.example.com/events",
+                event_type: "monitor.down",
+                payload: "{\"id\":1}",
+                idempotency_key: "wh-1",
+                max_attempts: 3,
+                allow_loopback_http: false,
+                now_secs: now,
+            })?
+
+            let jobs = list_jobs("alerts", .Some("pending"), 20u64)?
+            assert(jobs.len() == 1u64)
+            assert(list_jobs("alerts", .Some("dlq"), 20u64)?.len() == 0u64)
+            let dels = list_webhook_deliveries(20u64)?
+            assert(dels.len() == 1u64)
+            let st = queue_stats("alerts")?
+            let html_doc = render_queues_html(st, jobs, dels, "AbCdEfGhIjKlMnOp")?
+            assert(html_doc.contains("default-src") && html_doc.contains("nonce-AbCdEfGhIjKlMnOp"))
+            assert(!html_doc.contains("<script>") && html_doc.contains("&lt;script&gt;"))
+
+            // Invalid status filter and invalid CSP nonce rejected
+            let bad_st = false
+            let _ = list_jobs("alerts", .Some("bogus"), 10u64) catch {
+                OpsError.InvalidStatus => { bad_st = true; Vec.new<JobRecord>() }
+                e => { fail e }
+            }
+            assert(bad_st)
+            let bad_nonce = false
+            let _ = render_queues_html(st, jobs, dels, "short") catch {
+                OpsError.InvalidNonce => { bad_nonce = true; "" }
+                e => { fail e }
+            }
+            assert(bad_nonce)
+        }
+
+        // Cross-tenant isolation check
+        provide { heme_data.FixedTenant(2) } {
+            assert(list_jobs("alerts", .None, 10u64)?.len() == 0u64)
+            assert(list_webhook_deliveries(10u64)?.len() == 0u64)
+        }
+    }
+
+    // Pure-Blood image thumbnail round-trip: 16x8 RGBA -> 8x4 PNG
+    let pixels: Vec<u8> = Vec.with_capacity(16u64 * 8u64 * 4u64)
+    for _ in 0u64..(16u64 * 8u64) {
+        pixels.push(225u8)
+        pixels.push(29u8)
+        pixels.push(72u8)
+        pixels.push(255u8)
+    }
+    let src_img = image.Image { w: 16u32, h: 8u32, pixels }
+    let src_png = image.png_encode(src_img)?
+    let thumb = create_thumbnail_png(src_png, ThumbnailArgs { out_key: "org-1/thumbs/avatar.png", max_dim: 8u32 })?
+    assert(thumb.key == "org-1/thumbs/avatar.png")
+    assert(thumb.width == 8u32 && thumb.height == 4u32 && thumb.mime == "image/png")
+    let decoded_thumb = image.decode(thumb.bytes, image.Caps { max_pixels: 1024u64, max_chunks: 64u64 })?
+    assert(decoded_thumb.w == 8u32 && decoded_thumb.h == 4u32)
+
+    // Traversal key, bad dimensions, and corrupt bytes rejected
+    let bad_key = false
+    let _ = create_thumbnail_png(src_png, ThumbnailArgs { out_key: "../escape.png", max_dim: 8u32 }) catch {
+        OpsError.InvalidKey => { bad_key = true; ThumbnailOutput { key: "", width: 0u32, height: 0u32, mime: "", bytes: Vec.new<u8>() } }
+        e => { fail e }
+    }
+    assert(bad_key)
+    let bad_dim = false
+    let _ = create_thumbnail_png(src_png, ThumbnailArgs { out_key: "ok.png", max_dim: 4096u32 }) catch {
+        OpsError.InvalidDimension => { bad_dim = true; ThumbnailOutput { key: "", width: 0u32, height: 0u32, mime: "", bytes: Vec.new<u8>() } }
+        e => { fail e }
+    }
+    assert(bad_dim)
+    let bad_img = false
+    let corrupt: [u8] = "not-a-png"
+    let _ = create_thumbnail_png(corrupt, ThumbnailArgs { out_key: "ok.png", max_dim: 8u32 }) catch {
+        OpsError.Image(_) => { bad_img = true; ThumbnailOutput { key: "", width: 0u32, height: 0u32, mime: "", bytes: Vec.new<u8>() } }
+        e => { fail e }
+    }
+    assert(bad_img)
+}

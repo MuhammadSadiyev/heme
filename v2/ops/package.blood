@@ -1,12 +1,13 @@
 Package {
     name: "heme_ops"
-    version: "1.5.0"
+    version: "1.7.0"
     caps: [Clock]
     test_caps: [Fs, Random, Stdio]
     deps: [
         Dep { name: "sql", source: .Blood, caps: [Clock] },
         Dep { name: "schedule", source: .Blood, caps: [Clock] },
         Dep { name: "html", source: .Blood, caps: [] },
+        Dep { name: "image", source: .Blood, caps: [] },
         Dep { name: "heme_data", caps: [Clock] },
         Dep { name: "queue" },
         Dep { name: "webhook" },

@@ -1,0 +1,275 @@
+// heme v1.7.0 `heme_live` — authenticated realtime SSE channels & bounded fan-out hub.
+// Strictly `caps: []`, zero Node.js, zero FFI, Wasm-ready.
+namespace heme_live
+
+/// Channel visibility/authorization scope.
+@derive(Copy, Eq, Show)
+pub enum ChannelKind {
+    User
+    Org
+    Public
+}
+
+/// Validated canonical channel identifier (`user.{id}`, `org.{tenant_id}`, `public.{slug}`).
+@derive(Eq, Show)
+pub struct ParsedChannel {
+    pub kind: ChannelKind
+    pub raw: str
+    pub owner_id: u64
+    pub slug: str
+}
+
+/// Single sequenced SSE event buffered inside `RealtimeHub`.
+@derive(Eq, Show)
+pub struct ChannelEvent {
+    pub seq_id: u64
+    pub channel: str
+    pub sse_frame: str
+}
+
+const MAX_HUB_EVENTS: u64 = 4096u64
+const MAX_SSE_EVENT_BYTES: u64 = 65_536u64
+const MAX_HUB_TOTAL_BYTES: u64 = 8_388_608u64
+
+/// Bounded O(1)-ring in-memory SSE fan-out hub scoped by exact channel name.
+/// All internal fields are `priv` so callers cannot bypass authorization, sequence
+/// monotonicity, event-count bounds, or byte caps.
+pub struct RealtimeHub {
+    priv max_events: u64
+    priv max_total_bytes: u64
+    priv next_seq: u64
+    priv head: u64
+    priv count: u64
+    priv buffered_bytes: u64
+    priv events: Vec<ChannelEvent>
+}
+
+/// Returns the configured maximum number of buffered events.
+pub fn RealtimeHub.max_events(hub: RealtimeHub) -> u64 { hub.max_events }
+
+/// Returns the next monotonic sequence ID to be assigned on `publish`.
+pub fn RealtimeHub.next_seq(hub: RealtimeHub) -> u64 { hub.next_seq }
+
+/// Returns the current number of buffered events.
+pub fn RealtimeHub.len(hub: RealtimeHub) -> u64 { hub.count }
+
+/// Returns the total buffered SSE frame byte size.
+pub fn RealtimeHub.buffered_bytes(hub: RealtimeHub) -> u64 { hub.buffered_bytes }
+
+fn parse_pos_u64_strict(raw: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end || end - start > 20u64 { return .None }
+    if raw[start] == '0' { return .None }
+    let acc: u64 = 0u64
+    for i in start..end {
+        let b = raw[i]
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    if acc == 0u64 { return .None }
+    .Some(acc)
+}
+
+fn is_valid_channel_slug(raw: [u8], start: u64, end: u64) -> bool {
+    let len = end - start
+    if len == 0u64 || len > 48u64 { return false }
+    let b0 = raw[start]
+    let ok0 = (b0 >= 'a' && b0 <= 'z') || (b0 >= '0' && b0 <= '9')
+    if !ok0 { return false }
+    let last = raw[end - 1u64]
+    let okl = (last >= 'a' && last <= 'z') || (last >= '0' && last <= '9')
+    if !okl { return false }
+    for i in start..end {
+        let b = raw[i]
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Parses and validates a canonical channel name (`user.{id}`, `org.{tenant_id}`, or `public.{slug}`).
+pub fn parse_channel(name: str) -> ParsedChannel fails { LiveError } {
+    let raw: [u8] = name
+    let n = raw.len()
+    if n < 5u64 || n > 64u64 { fail .InvalidChannel }
+    let dot = for i in 0u64..n {
+        if raw[i] == '.' { break i }
+    } else {
+        fail .InvalidChannel
+    }
+    // Reject additional dots (`user.1.extra`)
+    for i in (dot + 1u64)..n {
+        if raw[i] == '.' { fail .InvalidChannel }
+    }
+    let prefix = if dot == 4u64 && raw[0] == 'u' && raw[1] == 's' && raw[2] == 'e' && raw[3] == 'r' {
+        ChannelKind.User
+    } else if dot == 3u64 && raw[0] == 'o' && raw[1] == 'r' && raw[2] == 'g' {
+        ChannelKind.Org
+    } else if dot == 6u64 && raw[0] == 'p' && raw[1] == 'u' && raw[2] == 'b' && raw[3] == 'l' && raw[4] == 'i' && raw[5] == 'c' {
+        ChannelKind.Public
+    } else {
+        fail .InvalidChannel
+    }
+    match prefix {
+        .User => {
+            match parse_pos_u64_strict(raw, dot + 1u64, n) {
+                .Some(id) => ParsedChannel { kind: .User, raw: name.clone(), owner_id: id, slug: "" }
+                .None => { fail .InvalidChannel }
+            }
+        }
+        .Org => {
+            match parse_pos_u64_strict(raw, dot + 1u64, n) {
+                .Some(tid) => ParsedChannel { kind: .Org, raw: name.clone(), owner_id: tid, slug: "" }
+                .None => { fail .InvalidChannel }
+            }
+        }
+        .Public => {
+            if !is_valid_channel_slug(raw, dot + 1u64, n) { fail .InvalidChannel }
+            let slug = ""
+            for i in (dot + 1u64)..n {
+                let b = raw[i]
+                if b < 128u8 { slug.push_byte(b) }
+            }
+            ParsedChannel { kind: .Public, raw: name.clone(), owner_id: 0u64, slug }
+        }
+    }
+}
+
+/// Fail-closed authorization check for subscribing to a realtime channel.
+/// - `user.{id}`: requires `principal_user_id > 0 && principal_user_id == id`
+/// - `org.{tenant_id}`: requires `principal_tenant_id > 0 && principal_tenant_id == tenant_id`
+/// - `public.{slug}`: allowed if `allow_anonymous_public` OR authenticated (`tenant_id > 0 && user_id > 0`)
+pub fn authorize_channel(
+    principal_tenant_id: u64,
+    principal_user_id: u64,
+    channel: str,
+    allow_anonymous_public: bool,
+) -> bool {
+    let parsed = parse_channel(channel) catch {
+        LiveError.InvalidChannel => { return false }
+        LiveError.Sse(_) => { return false }
+        LiveError.Html(_) => { return false }
+        LiveError.InvalidTargetId => { return false }
+        LiveError.InvalidEndpoint => { return false }
+        LiveError.InvalidNonce => { return false }
+        LiveError.InvalidRowWidth => { return false }
+        LiveError.ReservedTarget => { return false }
+        LiveError.ChannelForbidden => { return false }
+        LiveError.InvalidCapacity => { return false }
+    }
+    match parsed.kind {
+        .User => principal_user_id > 0u64 && principal_user_id == parsed.owner_id,
+        .Org => principal_tenant_id > 0u64 && principal_tenant_id == parsed.owner_id,
+        .Public => allow_anonymous_public || (principal_tenant_id > 0u64 && principal_user_id > 0u64),
+    }
+}
+
+/// Requires valid channel grammar and principal access; fails `InvalidChannel` or `ChannelForbidden`.
+pub fn require_channel_access(
+    principal_tenant_id: u64,
+    principal_user_id: u64,
+    channel: str,
+    allow_anonymous_public: bool,
+) -> ParsedChannel fails { LiveError } {
+    let parsed = parse_channel(channel)?
+    let ok = match parsed.kind {
+        .User => principal_user_id > 0u64 && principal_user_id == parsed.owner_id,
+        .Org => principal_tenant_id > 0u64 && principal_tenant_id == parsed.owner_id,
+        .Public => allow_anonymous_public || (principal_tenant_id > 0u64 && principal_user_id > 0u64),
+    }
+    if !ok { fail .ChannelForbidden }
+    parsed
+}
+
+/// Creates a bounded `RealtimeHub` holding up to `max_events` (`1..=4096`) and up to 8 MiB total.
+pub fn RealtimeHub.new(max_events: u64) -> RealtimeHub fails { LiveError } {
+    if max_events == 0u64 || max_events > MAX_HUB_EVENTS { fail .InvalidCapacity }
+    RealtimeHub {
+        max_events,
+        max_total_bytes: MAX_HUB_TOTAL_BYTES,
+        next_seq: 1u64,
+        head: 0u64,
+        count: 0u64,
+        buffered_bytes: 0u64,
+        events: Vec.with_capacity(max_events),
+    }
+}
+
+/// Publishes a typed `LivePatch` to `channel`, returning its monotonic `seq_id`.
+/// Enforces per-event byte cap (`<= 64 KiB`) and evicts oldest entries in O(1) ring order
+/// until both `max_events` and `max_total_bytes` invariants hold.
+pub fn RealtimeHub.publish(
+    mut hub: RealtimeHub,
+    channel: str,
+    patch: LivePatch,
+) -> u64 fails { LiveError } {
+    let _parsed = parse_channel(channel)?
+    if hub.max_events == 0u64 || hub.next_seq == std.u64.MAX { fail .InvalidCapacity }
+    let seq = hub.next_seq
+    let frame = encode_patch_sse(seq, patch)?
+    let flen = frame.len()
+    if flen > MAX_SSE_EVENT_BYTES || flen > hub.max_total_bytes { fail .InvalidCapacity }
+    hub.next_seq = seq + 1u64
+    let ev = ChannelEvent {
+        seq_id: seq,
+        channel: channel.clone(),
+        sse_frame: frame,
+    }
+    let cap = hub.max_events
+    while hub.count > 0u64 && (hub.count >= cap || hub.buffered_bytes > hub.max_total_bytes - flen) {
+        let old_len = hub.events[hub.head].sse_frame.len()
+        hub.buffered_bytes = if hub.buffered_bytes >= old_len { hub.buffered_bytes - old_len } else { 0u64 }
+        // Clear old frame memory eagerly while keeping the ring slot reusable.
+        hub.events[hub.head] = ChannelEvent { seq_id: 0u64, channel: "", sse_frame: "" }
+        hub.head = (hub.head + 1u64) % cap
+        hub.count -= 1u64
+    }
+    if hub.events.len() < cap {
+        let tail = (hub.head + hub.count) % cap
+        if tail == hub.events.len() {
+            hub.events.push(ev)
+        } else {
+            hub.events[tail] = ev
+        }
+    } else {
+        let tail = (hub.head + hub.count) % cap
+        hub.events[tail] = ev
+    }
+    hub.count += 1u64
+    hub.buffered_bytes += flen
+    seq
+}
+
+/// Returns buffered events for `channel` strictly after `last_event_id` (preserving sequence order).
+pub fn RealtimeHub.events_since(
+    hub: RealtimeHub,
+    channel: str,
+    last_event_id: u64,
+) -> Vec<ChannelEvent> fails { LiveError } {
+    let _parsed = parse_channel(channel)?
+    let out: Vec<ChannelEvent> = Vec.new()
+    if hub.count == 0u64 || hub.events.len() == 0u64 { return out }
+    let cap = hub.max_events
+    for i in 0u64..hub.count {
+        let idx = (hub.head + i) % cap
+        let ev = hub.events[idx]
+        if ev.channel == channel && ev.seq_id > last_event_id {
+            out.push(ev.clone())
+        }
+    }
+    out
+}
+
+/// Enforces `require_channel_access` and returns events for `channel` strictly after `last_event_id`.
+pub fn RealtimeHub.events_for_authorized(
+    hub: RealtimeHub,
+    principal_tenant_id: u64,
+    principal_user_id: u64,
+    allow_anonymous_public: bool,
+    channel: str,
+    last_event_id: u64,
+) -> Vec<ChannelEvent> fails { LiveError } {
+    let _ = require_channel_access(principal_tenant_id, principal_user_id, channel, allow_anonymous_public)?
+    hub.events_since(channel, last_event_id)?
+}

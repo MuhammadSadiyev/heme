@@ -2,6 +2,22 @@
 
 All notable changes to `heme` are documented here.
 
+## `v1.7.0` — 2027-01-01
+
+Seventh milestone on the flagship full-stack path (`v1.1` → `v2.0`): adds queue/webhook monitoring UI & pure-Blood image thumbnailing to **`v2/ops` (`heme_ops`)**, and authenticated realtime SSE channels & bounded O(1)-ring fan-out hub to **`v2/live` (`heme_live`, `caps: []` Wasm-ready)**.
+
+### Added
+- **`v2/ops` (`heme_ops` `1.7.0`):**
+  - **Queue & webhook monitoring UI:** tenant-scoped `list_jobs(queue_name, status_filter, limit)` (strict status allowlist `pending`/`leased`/`done`/`dlq`, `limit` `1..=100`), `list_webhook_deliveries(limit)`, and XSS-safe `render_queues_html(stats, jobs, deliveries, csp_nonce)` built on Blood `html.Buffer` with CSP3 `default-src 'none'; style-src 'nonce-...'` and UTF-8-safe `std.text.floor_char_boundary` preview truncation.
+  - **Pure-Blood image thumbnail pipeline (`create_thumbnail_png`):** wraps Blood `0.0.30`'s `[pure]` **`image`** package (zero FFI) with `safe_storage_key`, `<= 8 MiB` input cap, `image.inspect` pre-decode header check (`<= 16,384` px side, `<= 16 MP` decode cap), aspect-ratio-preserving `image.resize_with_cap` (`max_dim` `1..=2048`), and PNG re-encoding (`image.png_encode`).
+- **`v2/live` (`heme_live` `1.7.0`, `caps: []`):**
+  - **Authenticated realtime channels:** strict `parse_channel` grammar (`user.{id}`, `org.{tenant_id}`, `public.{slug}`), fail-closed `authorize_channel` and `require_channel_access` enforcing cross-user and cross-tenant isolation.
+  - **Bounded O(1)-ring `RealtimeHub`:** all 7 internal fields `priv` with read-only getters, `64 KiB` per-event SSE frame cap, `8 MiB` total byte cap, `1..=4096` event-count cap, eager slot clearing on eviction, `events_since`, and auth-before-read `events_for_authorized`.
+
+### Verification
+- **2 independent Devil's Advocate rounds**, final verdict: **`yaxshi`** (0 genuine bugs remaining).
+- Local (`blood 0.0.30`, LLVM 23): `blood pkg lock` (`14 verified dependencies`), `blood check v2/ops v2/live` (`ok: check`), `blood lint v2/ops v2/live` (`0 lint findings`), `blood test v2/ops v2/live` (`4/4 passed`).
+
 ## `v1.6.0` — 2027-01-01
 
 Sixth milestone on the flagship full-stack path (`v1.1` → `v2.0`): adds **`v2/cli` (`heme_cli`)** — a real runnable pure-Blood CLI binary (`entry: "heme_cli.main"`, zero C/C++/Rust FFI) for project scaffolding, code generation, live file-backed SQLite migrations & seeds, toolchain diagnostics, canonical route listing, and OpenAPI `3.1.0` export.

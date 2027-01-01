@@ -1,0 +1,266 @@
+// heme v1.7.0 `heme_ops` extensions — queue/webhook monitoring UI (`/admin/queues`)
+// and pure-Blood image thumbnail pipeline (built on Blood `image` [pure], zero FFI).
+namespace heme_ops
+
+const MAX_IMAGE_INPUT_BYTES: u64 = 8_388_608u64
+const MAX_IMAGE_DECODE_PIXELS: u64 = 16_000_000u64
+const MAX_IMAGE_SIDE: u32 = 16_384u32
+const MAX_THUMB_DIM: u32 = 2048u32
+const MAX_PREVIEW_BYTES: u64 = 120u64
+
+/// Parameters for `create_thumbnail_png`.
+pub struct ThumbnailArgs {
+    pub out_key: str
+    pub max_dim: u32
+}
+
+/// Processed PNG thumbnail artifact paired with its validated storage key.
+@derive(Eq, Show)
+pub struct ThumbnailOutput {
+    pub key: str
+    pub width: u32
+    pub height: u32
+    pub mime: str
+    pub bytes: Vec<u8>
+}
+
+fn is_valid_job_status_filter(s: str) -> bool {
+    s == "pending" || s == "leased" || s == "done" || s == "dlq"
+}
+
+fn is_valid_ops_csp_nonce(s: str) -> bool {
+    let raw: [u8] = s
+    let n = raw.len()
+    if n < 16u64 || n > 128u64 { return false }
+    let eq_count: u64 = 0u64
+    let seen_eq = false
+    for b in raw {
+        if b == '=' {
+            seen_eq = true
+            eq_count += 1u64
+            if eq_count > 2u64 { return false }
+        } else {
+            if seen_eq { return false }
+            let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+                || b == '+' || b == '/' || b == '_' || b == '-'
+            if !ok { return false }
+        }
+    }
+    eq_count < n
+}
+
+fn truncate_utf8_preview(s: str, max_bytes: u64) -> str {
+    let raw: [u8] = s
+    if raw.len() <= max_bytes { return s.clone() }
+    let cut = std.text.floor_char_boundary(s, max_bytes)
+    let buf = std.bytes.Bytes.with_capacity(cut + 3u64)
+    for i in 0u64..cut {
+        buf.push_byte(raw[i])
+    }
+    let out = buf.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+    out.push("...")
+    out
+}
+
+/// Lists persistent SQL jobs under `TenantScope` (newest first, `limit` in `1..=100`).
+pub fn list_jobs(
+    queue_name: str,
+    status_filter: Option<str>,
+    limit: u64,
+) -> Vec<JobRecord> needs { sql.Db, heme_data.TenantScope } fails { OpsError } {
+    let tid = require_tenant_id()?
+    if !is_valid_ident_name(queue_name, 64u64) { fail .InvalidQueueName }
+    if limit == 0u64 || limit > 100u64 { fail .InvalidLimit }
+    let lim = limit.to_i64()
+    match status_filter {
+        .Some(st) => {
+            if !is_valid_job_status_filter(st) { fail .InvalidStatus }
+            sql"SELECT id, queue_name, payload, status, priority, attempts, max_attempts, run_at, lease_until, last_error FROM heme_jobs WHERE tenant_id = $tid AND queue_name = $queue_name AND status = $st ORDER BY id DESC LIMIT $lim".query_as<JobRecord>() catch {
+                e => { fail .Sql(e) }
+            }
+        }
+        .None => {
+            sql"SELECT id, queue_name, payload, status, priority, attempts, max_attempts, run_at, lease_until, last_error FROM heme_jobs WHERE tenant_id = $tid AND queue_name = $queue_name ORDER BY id DESC LIMIT $lim".query_as<JobRecord>() catch {
+                e => { fail .Sql(e) }
+            }
+        }
+    }
+}
+
+/// Lists outbound webhook deliveries under `TenantScope` (newest first, `limit` in `1..=100`).
+pub fn list_webhook_deliveries(limit: u64) -> Vec<WebhookDelivery> needs { sql.Db, heme_data.TenantScope } fails { OpsError } {
+    let tid = require_tenant_id()?
+    if limit == 0u64 || limit > 100u64 { fail .InvalidLimit }
+    let lim = limit.to_i64()
+    sql"SELECT id, endpoint_url, event_type, payload, idempotency_key, signature_header, timestamp_secs, status, attempts, max_attempts, next_attempt_at, last_status_code FROM heme_webhook_deliveries WHERE tenant_id = $tid ORDER BY id DESC LIMIT $lim".query_as<WebhookDelivery>() catch {
+        e => { fail .Sql(e) }
+    }
+}
+
+/// Renders an XSS-safe `/admin/queues` monitoring dashboard via Blood `html.Buffer`
+/// with a strict CSP3 policy (`default-src 'none'; style-src 'nonce-<csp_nonce>'`).
+pub fn render_queues_html(
+    stats: QueueStats,
+    jobs: [JobRecord],
+    deliveries: [WebhookDelivery],
+    csp_nonce: str,
+) -> str fails { OpsError } {
+    if !is_valid_ops_csp_nonce(csp_nonce) { fail .InvalidNonce }
+    let b = html.Buffer.new()
+    b.doctype()
+    b.open("html", [("lang", "en")])
+    b.open("head", [])
+    b.void_element("meta", [("charset", "utf-8")])
+    b.void_element("meta", [("http-equiv", "Content-Security-Policy"), ("content", "default-src 'none'; style-src 'nonce-${csp_nonce}'")])
+    b.void_element("meta", [("name", "viewport"), ("content", "width=device-width,initial-scale=1")])
+    b.element("title", [], "heme Queues & Webhooks")
+    let css = html.Css.raw_trusted("body{font-family:system-ui,-apple-system,sans-serif;margin:0;background:#0f172a;color:#e2e8f0}main{max-width:1100px;margin:24px auto;padding:0 16px}.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:16px 0}.card{background:#1e293b;border:1px solid #334155;border-radius:8px;padding:12px}.label{font-size:12px;color:#94a3b8;text-transform:uppercase}.val{font-size:24px;font-weight:700;margin-top:4px}table{width:100%;border-collapse:collapse;margin:12px 0;font-size:13px}th,td{border:1px solid #334155;padding:8px;text-align:left;vertical-align:top}th{background:#1e293b;color:#cbd5e1}.dlq{color:#fca5a5;font-weight:600}.ok{color:#86efac;font-weight:600}")
+    b.style(css, html.Attrs.new().set("nonce", csp_nonce))
+    b.close("head")
+    b.open("body", [])
+    b.open("main", [])
+    b.element("h1", [], "Queue & Webhook Monitor")
+    b.open("section", [("class", "cards")])
+    b.open("div", [("class", "card")])
+    b.element("div", [("class", "label")], "Pending")
+    b.element("div", [("class", "val")], "${stats.pending}")
+    b.close("div")
+    b.open("div", [("class", "card")])
+    b.element("div", [("class", "label")], "Leased")
+    b.element("div", [("class", "val")], "${stats.leased}")
+    b.close("div")
+    b.open("div", [("class", "card")])
+    b.element("div", [("class", "label")], "Done")
+    b.element("div", [("class", "val ok")], "${stats.done}")
+    b.close("div")
+    b.open("div", [("class", "card")])
+    b.element("div", [("class", "label")], "DLQ")
+    b.element("div", [("class", "val dlq")], "${stats.dlq}")
+    b.close("div")
+    b.close("section")
+
+    b.element("h2", [], "Jobs (${jobs.len()})")
+    b.open("table", [])
+    b.open("thead", [])
+    b.open("tr", [])
+    b.element("th", [], "ID")
+    b.element("th", [], "Queue")
+    b.element("th", [], "Status")
+    b.element("th", [], "Attempts")
+    b.element("th", [], "Payload")
+    b.element("th", [], "Last Error")
+    b.close("tr")
+    b.close("thead")
+    b.open("tbody", [])
+    for j in jobs {
+        let st_cls = if j.status == "dlq" { "dlq" } else if j.status == "done" { "ok" } else { "" }
+        let err_s = match j.last_error {
+            .Some(e) => truncate_utf8_preview(e, MAX_PREVIEW_BYTES)
+            .None => ""
+        }
+        b.open("tr", [])
+        b.element("td", [], "${j.id}")
+        b.element("td", [], j.queue_name)
+        b.element("td", [("class", st_cls)], j.status)
+        b.element("td", [], "${j.attempts}/${j.max_attempts}")
+        b.element("td", [], truncate_utf8_preview(j.payload, MAX_PREVIEW_BYTES))
+        b.element("td", [], err_s)
+        b.close("tr")
+    }
+    b.close("tbody")
+    b.close("table")
+
+    b.element("h2", [], "Webhook Deliveries (${deliveries.len()})")
+    b.open("table", [])
+    b.open("thead", [])
+    b.open("tr", [])
+    b.element("th", [], "ID")
+    b.element("th", [], "Event")
+    b.element("th", [], "Endpoint")
+    b.element("th", [], "Status")
+    b.element("th", [], "Attempts")
+    b.element("th", [], "HTTP")
+    b.close("tr")
+    b.close("thead")
+    b.open("tbody", [])
+    for d in deliveries {
+        let st_cls = if d.status == "dlq" { "dlq" } else if d.status == "delivered" { "ok" } else { "" }
+        let sc = match d.last_status_code {
+            .Some(code) => "${code}"
+            .None => "-"
+        }
+        b.open("tr", [])
+        b.element("td", [], "${d.id}")
+        b.element("td", [], d.event_type)
+        b.element("td", [], truncate_utf8_preview(d.endpoint_url, MAX_PREVIEW_BYTES))
+        b.element("td", [("class", st_cls)], d.status)
+        b.element("td", [], "${d.attempts}/${d.max_attempts}")
+        b.element("td", [], sc)
+        b.close("tr")
+    }
+    b.close("tbody")
+    b.close("table")
+    b.close("main")
+    b.close("body")
+    b.close("html")
+    let out = b.finish_strict() catch { e => { fail .Html(e) } }
+    out.into_str()
+}
+
+fn fit_within_box(src_w: u32, src_h: u32, max_dim: u32) -> (u32, u32) {
+    if src_w == 0u32 || src_h == 0u32 { return (1u32, 1u32) }
+    if src_w <= max_dim && src_h <= max_dim { return (src_w, src_h) }
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    let md = max_dim.to_u64()
+    if sw >= sh {
+        let nh = (sh * md + sw / 2u64) / sw
+        let h_clamped = if nh == 0u64 { 1u64 } else if nh > md { md } else { nh }
+        (max_dim, h_clamped.to_u32())
+    } else {
+        let nw = (sw * md + sh / 2u64) / sh
+        let w_clamped = if nw == 0u64 { 1u64 } else if nw > md { md } else { nw }
+        (w_clamped.to_u32(), max_dim)
+    }
+}
+
+/// Decodes, downscales (aspect-ratio preserved), and re-encodes an image to PNG via Blood's
+/// pure-Blood `image` package with strict anti-bomb caps (`<= 8 MiB` input, `<= 16 MP` decode,
+/// `max_dim` in `1..=2048`) and validates `args.out_key` via `safe_storage_key`.
+pub fn create_thumbnail_png(src_bytes: [u8], args: ThumbnailArgs) -> ThumbnailOutput fails { OpsError } {
+    let key = safe_storage_key(args.out_key)?
+    if src_bytes.len() == 0u64 || src_bytes.len() > MAX_IMAGE_INPUT_BYTES {
+        fail .InvalidPayload
+    }
+    if args.max_dim == 0u32 || args.max_dim > MAX_THUMB_DIM {
+        fail .InvalidDimension
+    }
+    let caps = image.Caps { max_pixels: MAX_IMAGE_DECODE_PIXELS, max_chunks: 1024u64 }
+    let hdr = image.inspect(src_bytes, caps) catch { e => { fail .Image(e) } }
+    if hdr.w == 0u32 || hdr.h == 0u32 || hdr.w > MAX_IMAGE_SIDE || hdr.h > MAX_IMAGE_SIDE {
+        fail .InvalidDimension
+    }
+    let decoded = image.decode(src_bytes, caps) catch { e => { fail .Image(e) } }
+    if decoded.w == 0u32 || decoded.h == 0u32 { fail .InvalidDimension }
+    let (tw, th) = fit_within_box(decoded.w, decoded.h, args.max_dim)
+    let out_img = if tw == decoded.w && th == decoded.h {
+        move decoded
+    } else {
+        image.resize_with_cap(decoded, tw, th, 4_194_304u64) catch { e => { fail .Image(e) } }
+    }
+    let out_w = out_img.w
+    let out_h = out_img.h
+    let png_bytes = image.png_encode(out_img) catch { e => { fail .Image(e) } }
+    ThumbnailOutput {
+        key,
+        width: out_w,
+        height: out_h,
+        mime: "image/png",
+        bytes: png_bytes,
+    }
+}

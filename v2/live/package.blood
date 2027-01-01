@@ -1,6 +1,6 @@
 Package {
     name: "heme_live"
-    version: "1.4.0"
+    version: "1.7.0"
     caps: []
     deps: [
         Dep { name: "html", source: .Blood, caps: [] },

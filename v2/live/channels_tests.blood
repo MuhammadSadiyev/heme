@@ -1,0 +1,92 @@
+// Tests for heme v1.7.0 `heme_live` authenticated realtime channels & bounded fan-out hub.
+namespace heme_live
+
+test "heme_live parses channels strictly, enforces tenant/user isolation, and bounds replay buffers" {
+    let u = parse_channel("user.42")?
+    assert(u.kind == .User && u.owner_id == 42u64)
+    let o = parse_channel("org.7")?
+    assert(o.kind == .Org && o.owner_id == 7u64)
+    let p = parse_channel("public.status_page-1")?
+    assert(p.kind == .Public && p.slug == "status_page-1")
+
+    let bad_channels: Vec<str> = Vec.new()
+    bad_channels.push("")
+    bad_channels.push("user.0")
+    bad_channels.push("user.01")
+    bad_channels.push("org.")
+    bad_channels.push("org.0")
+    bad_channels.push("org.abc")
+    bad_channels.push("user.1.extra")
+    bad_channels.push("public.-bad")
+    bad_channels.push("public.bad_")
+    bad_channels.push("public.Upper")
+    bad_channels.push("admin.1")
+    bad_channels.push("public.a.b")
+    for bc in bad_channels {
+        let rej = false
+        let _ = parse_channel(bc) catch {
+            LiveError.InvalidChannel => { rej = true; ParsedChannel { kind: .Public, raw: "", owner_id: 0u64, slug: "" } }
+            e => { fail e }
+        }
+        assert(rej)
+    }
+
+    // Fail-closed authorization
+    assert(authorize_channel(7u64, 42u64, "user.42", false))
+    assert(!authorize_channel(7u64, 43u64, "user.42", false))
+    assert(!authorize_channel(0u64, 0u64, "user.42", true))
+    assert(authorize_channel(7u64, 99u64, "org.7", false))
+    assert(!authorize_channel(8u64, 99u64, "org.7", false))
+    assert(!authorize_channel(0u64, 0u64, "public.status", false))
+    assert(authorize_channel(0u64, 0u64, "public.status", true))
+    assert(authorize_channel(7u64, 42u64, "public.status", false))
+    assert(!authorize_channel(7u64, 42u64, "bad.chan", true))
+
+    // Bounded hub + zero cross-channel/cross-tenant leak
+    let hub = RealtimeHub.new(3u64)?
+    let s1 = hub.publish("org.7", render_live_status_badge("svc-1", "UP", true)?)?
+    let s2 = hub.publish("org.8", render_live_status_badge("svc-2", "DOWN", false)?)?
+    let s3 = hub.publish("org.7", render_live_toast("recovered"))?
+    let s4 = hub.publish("user.42", render_live_toast("welcome"))?
+    assert(s1 == 1u64 && s2 == 2u64 && s3 == 3u64 && s4 == 4u64)
+
+    // s1 was evicted when s4 arrived (max_events == 3)
+    assert(hub.len() == 3u64 && hub.max_events() == 3u64 && hub.next_seq() == 5u64 && hub.buffered_bytes() > 0u64)
+    let org7 = hub.events_for_authorized(7u64, 1u64, false, "org.7", 0u64)?
+    assert(org7.len() == 1u64 && org7[0].seq_id == 3u64 && org7[0].sse_frame.contains("recovered"))
+    assert(hub.events_for_authorized(7u64, 1u64, false, "org.7", 3u64)?.len() == 0u64)
+
+    // Verify ring wrap-around order after multiple evictions
+    let s5 = hub.publish("org.7", render_live_toast("ev-5"))?
+    let s6 = hub.publish("org.7", render_live_toast("ev-6"))?
+    assert(s5 == 5u64 && s6 == 6u64 && hub.len() == 3u64)
+    let org7_wrap = hub.events_for_authorized(7u64, 1u64, false, "org.7", 0u64)?
+    assert(org7_wrap.len() == 2u64 && org7_wrap[0].seq_id == 5u64 && org7_wrap[1].seq_id == 6u64)
+
+    // Oversized SSE frame (> 64 KiB) rejected without mutating hub state
+    let big_msg = ""
+    for _ in 0u64..70000u64 { big_msg.push("x") }
+    let seq_before = hub.next_seq()
+    let big_rej = false
+    let _ = hub.publish("org.7", render_live_toast(big_msg)) catch {
+        LiveError.InvalidCapacity => { big_rej = true; 0u64 }
+        e => { fail e }
+    }
+    assert(big_rej && hub.next_seq() == seq_before && hub.len() == 3u64)
+
+    // Tenant 7 MUST NOT read org.8
+    let denied = false
+    let _ = hub.events_for_authorized(7u64, 42u64, false, "org.8", 0u64) catch {
+        LiveError.ChannelForbidden => { denied = true; Vec.new<ChannelEvent>() }
+        e => { fail e }
+    }
+    assert(denied)
+
+    // Invalid capacity rejected
+    let bad_cap = false
+    let _ = RealtimeHub.new(0u64) catch {
+        LiveError.InvalidCapacity => { bad_cap = true; RealtimeHub.new(1u64)? }
+        e => { fail e }
+    }
+    assert(bad_cap)
+}
