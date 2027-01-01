@@ -1,0 +1,6 @@
+benchmarks/** linguist-vendored
+demos/uptime_kuma_server/rust_baseline.rs linguist-vendored
+demos/uptime_kuma_server/node_baseline.mjs linguist-vendored
+demos/uptime_kuma_server/race.mjs linguist-vendored
+tests/** linguist-vendored
+docs/** linguist-documentation
