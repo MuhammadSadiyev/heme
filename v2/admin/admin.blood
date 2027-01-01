@@ -1,0 +1,462 @@
+// heme v1.4.0 `heme_admin` — Django-class Admin Studio built directly on Blood `html` + `zip`
+// (pure, real DEFLATE `.xlsx`!) and `heme` `admin`, `xlsx`, `session`.
+// Zero CDN, zero React/Node, `caps: []` Wasm-ready.
+namespace heme_admin
+
+/// Errors returned by `heme_admin` authorization, CSRF, rendering, or export helpers.
+@derive(Eq, Show)
+pub enum AdminStudioError {
+    Admin(AdminError)
+    Zip(zip.Error)
+    Html(html.Error)
+    Forbidden
+    InvalidCsrf
+    InvalidBasePath
+    InvalidNonce
+    InvalidPage
+    InvalidRowWidth
+    SheetNameInvalid
+}
+
+/// Admin Studio action categories checked against `session.RbacPolicy`.
+@derive(Copy, Eq, Show)
+pub enum AdminAction {
+    List
+    Write
+    Export
+}
+
+/// Admin resource wrapping `heme/admin`'s `ModelAdmin` with RBAC permissions, URL base path,
+/// and explicitly allowlisted bulk actions.
+pub struct AdminResource {
+    pub model: ModelAdmin
+    pub base_path: str
+    pub list_permission: str
+    pub write_permission: str
+    pub export_permission: str
+    pub bulk_actions: Vec<str>
+}
+
+/// Render options for `render_admin_page`.
+pub struct AdminPageArgs {
+    pub csrf_token: str
+    pub search_query: str
+    pub sort_col: str
+    pub page: u64
+    pub has_next: bool
+    pub dark_mode: bool
+    pub csp_nonce: str
+}
+
+fn is_valid_base_path(p: str) -> bool {
+    let raw: [u8] = p
+    let n = raw.len()
+    if n < 2u64 || n > 200u64 { return false }
+    if raw[0] != '/' || raw[1] == '/' || raw[n - 1u64] == '/' { return false }
+    for i in 0u64..n {
+        let b = raw[i]
+        if i > 0u64 && b == '/' && raw[i - 1u64] == '/' { return false }
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+            || b == '/' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validates CSP3 `nonce-value` grammar: `1*(ALPHA/DIGIT/"+"/"/"/"-"/"_") *2("=")` with total len `16..=128`.
+fn is_valid_nonce(s: str) -> bool {
+    let raw: [u8] = s
+    let n = raw.len()
+    if n < 16u64 || n > 128u64 { return false }
+    let eq_count: u64 = 0u64
+    let seen_eq = false
+    for b in raw {
+        if b == '=' {
+            seen_eq = true
+            eq_count += 1u64
+            if eq_count > 2u64 { return false }
+        } else {
+            if seen_eq { return false }
+            let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+                || b == '+' || b == '/' || b == '_' || b == '-'
+            if !ok { return false }
+        }
+    }
+    eq_count < n
+}
+
+fn is_valid_bulk_action(a: str) -> bool {
+    let raw: [u8] = a
+    let n = raw.len()
+    if n == 0u64 || n > 64u64 { return false }
+    for b in raw {
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Guards an Admin Studio action using `heme/session`'s `RbacPolicy`.
+pub fn guard_action(
+    policy: RbacPolicy,
+    roles: [str],
+    res: AdminResource,
+    action: AdminAction,
+) fails { AdminStudioError } {
+    let perm = match action {
+        .List => res.list_permission,
+        .Write => res.write_permission,
+        .Export => res.export_permission,
+    }
+    if perm.len() == 0u64 || !policy.is_allowed(roles, perm) {
+        fail .Forbidden
+    }
+}
+
+/// Constant-time CSRF token validation (requires `>= 16` byte token).
+pub fn guard_csrf(expected: str, submitted: str) fails { AdminStudioError } {
+    if expected.len() < 16u64 || submitted.len() < 16u64 { fail .InvalidCsrf }
+    if !std.crypto.ct_eq(expected, submitted) { fail .InvalidCsrf }
+}
+
+/// Verifies submitted field names are explicitly `editable` (delegates to `ModelAdmin`).
+pub fn assert_mass_assign_safe(res: AdminResource, submitted_fields: [str]) fails { AdminStudioError } {
+    res.model.assert_editable(submitted_fields) catch { e => { fail .Admin(e) } }
+}
+
+/// Verifies a requested bulk action name is explicitly allowlisted on `res`.
+pub fn assert_bulk_action_allowed(res: AdminResource, action_name: str) fails { AdminStudioError } {
+    if !is_valid_bulk_action(action_name) { fail .Forbidden }
+    for i in 0u64..res.bulk_actions.len() {
+        if res.bulk_actions[i] == action_name { return }
+    }
+    fail .Forbidden
+}
+
+fn count_list_cols(model: ModelAdmin) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..model.fields.len() {
+        if model.fields[i].in_list { n += 1u64 }
+    }
+    n
+}
+
+fn is_formula_trigger(raw: [u8]) -> bool {
+    if raw.len() == 0u64 { return false }
+    let b0 = raw[0]
+    if b0 == '=' || b0 == '+' || b0 == '-' || b0 == '@' || b0 == '\t' || b0 == '\r' || b0 == '\n' {
+        return true
+    }
+    for b in raw {
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            continue
+        }
+        return b == '=' || b == '+' || b == '-' || b == '@'
+    }
+    false
+}
+
+/// Neutralizes spreadsheet formula injection (leading `=`, `+`, `-`, `@`, `\t`, `\r`, `\n`,
+/// or whitespace followed by `=`, `+`, `-`, `@`) and RFC 4180-escapes a CSV cell value.
+pub fn csv_cell_safe(val: str) -> str {
+    let raw: [u8] = val
+    let neutralized = if is_formula_trigger(raw) {
+        "'${val}"
+    } else {
+        val.clone()
+    }
+    let nb: [u8] = neutralized
+    let needs_quote = for b in nb {
+        if b == ',' || b == '"' || b == '\n' || b == '\r' { break true }
+    } else {
+        false
+    }
+    if !needs_quote { return neutralized }
+    let bytes = std.bytes.Bytes.with_capacity(nb.len() + 4u64)
+    bytes.push_byte('"')
+    for b in nb {
+        if b == '"' { bytes.push_byte('"'); bytes.push_byte('"') }
+        else { bytes.push_byte(b) }
+    }
+    bytes.push_byte('"')
+    bytes.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+/// Exports `in_list` columns and `rows` as RFC 4180 CSV with formula-injection protection.
+pub fn export_csv(res: AdminResource, rows: [Vec<str>]) -> str fails { AdminStudioError } {
+    let cols = count_list_cols(res.model)
+    if cols == 0u64 { fail .InvalidRowWidth }
+    let out = ""
+    let col_idx: u64 = 0u64
+    for i in 0u64..res.model.fields.len() {
+        if res.model.fields[i].in_list {
+            if col_idx > 0u64 { out.push(",") }
+            out.push(csv_cell_safe(res.model.fields[i].label))
+            col_idx += 1u64
+        }
+    }
+    out.push("\r\n")
+    for r in 0u64..rows.len() {
+        if rows[r].len() != cols { fail .InvalidRowWidth }
+        for c in 0u64..cols {
+            if c > 0u64 { out.push(",") }
+            out.push(csv_cell_safe(rows[r][c]))
+        }
+        out.push("\r\n")
+    }
+    out
+}
+
+fn eq_ci_ascii(raw: [u8], lower: [u8]) -> bool {
+    if raw.len() != lower.len() { return false }
+    for i in 0u64..lower.len() {
+        let b = raw[i]
+        let lc = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lc != lower[i] { return false }
+    }
+    true
+}
+
+fn sanitize_sheet_name(name: str) -> str fails { AdminStudioError } {
+    let raw: [u8] = name
+    if raw.len() == 0u64 { fail .SheetNameInvalid }
+    if raw[0] == '\'' || raw[raw.len() - 1u64] == '\'' { fail .SheetNameInvalid }
+    if eq_ci_ascii(raw, "history") { fail .SheetNameInvalid }
+    let chars: u64 = 0u64
+    for b in raw {
+        if b == '\\' || b == '/' || b == '?' || b == '*' || b == '[' || b == ']' || b == ':' || b < 0x20u8 || b == 0x7Fu8 {
+            fail .SheetNameInvalid
+        }
+        // Count UTF-16 code units (Excel sheet-name limit is 31 UTF-16 code units;
+        // 4-byte astral UTF-8 sequences >= 0xF0 occupy a surrogate pair = 2 units).
+        if (b & 0xC0u8) != 0x80u8 {
+            chars += if b >= 0xF0u8 { 2u64 } else { 1u64 }
+            if chars > 31u64 { fail .SheetNameInvalid }
+        }
+    }
+    name.clone()
+}
+
+/// Strips XML 1.0 illegal control characters (`0x00..0x08`, `0x0B`, `0x0C`, `0x0E..0x1F`)
+/// so Excel/LibreOffice never reject the generated `.xlsx`, and prefixes formula triggers with `'`.
+fn safe_cell_text(val: str) -> str {
+    let raw: [u8] = val
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 1u64)
+    for b in raw {
+        let illegal = b <= 0x08u8 || b == 0x0Bu8 || b == 0x0Cu8 || (b >= 0x0Eu8 && b <= 0x1Fu8)
+        if !illegal {
+            out.push_byte(b)
+        }
+    }
+    let clean = out.view_of()
+    if is_formula_trigger(clean) {
+        let pref = std.bytes.Bytes.with_capacity(clean.len() + 1u64)
+        pref.push_byte('\'')
+        for b in clean { pref.push_byte(b) }
+        return pref.to_str() catch {
+            std.Malformed { .. } => {
+                assert(false)
+                ""
+            }
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+/// Packs a real binary ZIP/DEFLATE `.xlsx` workbook from `res`'s `in_list` columns and `rows`
+/// using `heme/xlsx` XML builders and Blood's pure `zip.Archive` (`Method.Deflated`).
+/// Strips XML 1.0 forbidden control chars and neutralizes formula triggers on string cells.
+pub fn export_resource_xlsx(res: AdminResource, rows: [Vec<str>]) -> Vec<u8> fails { AdminStudioError } {
+    let cols = count_list_cols(res.model)
+    if cols == 0u64 { fail .InvalidRowWidth }
+    let sname = sanitize_sheet_name(res.model.model_name)?
+    let sh = Sheet.new(sname.clone())
+    let col_idx: u64 = 0u64
+    for i in 0u64..res.model.fields.len() {
+        if res.model.fields[i].in_list {
+            sh.set_cell(0u64, col_idx, .Text(safe_cell_text(res.model.fields[i].label)))
+            col_idx += 1u64
+        }
+    }
+    for r in 0u64..rows.len() {
+        if rows[r].len() != cols { fail .InvalidRowWidth }
+        for c in 0u64..cols {
+            sh.set_cell(r + 1u64, c, .Text(safe_cell_text(rows[r][c])))
+        }
+    }
+    let sheet_xml = build_sheet_xml(sh)
+    let wb = Workbook.new()
+    wb.add_sheet(move sh)
+    let ct_xml = build_content_types_xml(wb)
+    let rels_xml = build_rels_xml()
+    let wb_rels_xml = build_workbook_rels_xml(wb)
+    let wb_xml = build_workbook_xml(wb)
+
+    let arc = zip.Archive.new()
+    arc.put("[Content_Types].xml", ct_xml, .Deflated) catch { e => { fail .Zip(e) } }
+    arc.put("_rels/.rels", rels_xml, .Deflated) catch { e => { fail .Zip(e) } }
+    arc.put("xl/_rels/workbook.xml.rels", wb_rels_xml, .Deflated) catch { e => { fail .Zip(e) } }
+    arc.put("xl/workbook.xml", wb_xml, .Deflated) catch { e => { fail .Zip(e) } }
+    arc.put("xl/worksheets/sheet1.xml", sheet_xml, .Deflated) catch { e => { fail .Zip(e) } }
+    arc.to_bytes()
+}
+
+fn pct_encode_query_val(s: str) -> str {
+    let raw: [u8] = s
+    let hex: [u8] = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        let safe = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex[(b >> 4u8).to_u64()])
+            out.push_byte(hex[(b & 0x0Fu8).to_u64()])
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+/// Renders a zero-CDN, flat-2D dark/light Admin Studio HTML page via Blood's `html.Buffer`
+/// with strict CSP3 nonce, CSRF hidden inputs, row-selection checkboxes for bulk actions,
+/// search bar, CSV/XLSX links, and pagination preserving `q` and `sort`.
+pub fn render_admin_page(
+    res: AdminResource,
+    rows: [Vec<str>],
+    args: AdminPageArgs,
+) -> str fails { AdminStudioError } {
+    if !is_valid_base_path(res.base_path) { fail .InvalidBasePath }
+    if !is_valid_nonce(args.csp_nonce) { fail .InvalidNonce }
+    if args.csrf_token.len() < 16u64 { fail .InvalidCsrf }
+    if args.page == 0u64 { fail .InvalidPage }
+    let cols = count_list_cols(res.model)
+    if cols == 0u64 { fail .InvalidRowWidth }
+    for r in 0u64..rows.len() {
+        if rows[r].len() != cols { fail .InvalidRowWidth }
+    }
+    for i in 0u64..res.bulk_actions.len() {
+        if !is_valid_bulk_action(res.bulk_actions[i]) { fail .Forbidden }
+    }
+    let has_bulk = res.bulk_actions.len() > 0u64
+    let bg = if args.dark_mode { "#0f172a" } else { "#f8fafc" }
+    let fg = if args.dark_mode { "#e2e8f0" } else { "#0f172a" }
+    let card = if args.dark_mode { "#1e293b" } else { "#ffffff" }
+    let line = if args.dark_mode { "#334155" } else { "#e2e8f0" }
+    let b = html.Buffer.new()
+    b.doctype()
+    b.open("html", [("lang", "en")])
+    b.open("head", [])
+    b.void_element("meta", [("charset", "utf-8")])
+    b.void_element("meta", [("name", "viewport"), ("content", "width=device-width,initial-scale=1")])
+    b.element("title", [], "${res.model.title} — heme Admin")
+    let css = html.Css.raw_trusted("body{font-family:system-ui,-apple-system,sans-serif;margin:0;background:${bg};color:${fg}}.wrap{max-width:1120px;margin:24px auto;padding:0 16px}.bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between;margin-bottom:16px}.card{background:${card};border:1px solid ${line};border-radius:8px;overflow:hidden}table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:10px 12px;border-bottom:1px solid ${line};font-size:14px}th{font-size:12px;text-transform:uppercase;letter-spacing:.04em;opacity:.75}input,select,button,.btn{font:inherit;padding:6px 10px;border-radius:6px;border:1px solid ${line};background:${card};color:${fg};text-decoration:none}button,.btn{cursor:pointer}.empty{padding:24px;text-align:center;opacity:.7}")
+    b.style(css, html.Attrs.new().set("nonce", args.csp_nonce))
+    b.close("head")
+    b.open("body", [])
+    b.open("main", [("class", "wrap")])
+    b.open("div", [("class", "bar")])
+    b.element("h1", [], res.model.title)
+    b.open("div", [("class", "bar")])
+    b.element("a", [("class", "btn"), ("href", "${res.base_path}/export.csv")], "Export CSV")
+    b.element("a", [("class", "btn"), ("href", "${res.base_path}/export.xlsx")], "Export XLSX")
+    b.close("div")
+    b.close("div")
+    // Search form
+    b.open("form", [("method", "get"), ("action", res.base_path.clone()), ("class", "bar")])
+    b.void_element("input", [("type", "search"), ("name", "q"), ("value", args.search_query.clone()), ("placeholder", "Search...")])
+    b.void_element("input", [("type", "hidden"), ("name", "sort"), ("value", args.sort_col.clone())])
+    b.element("button", [("type", "submit")], "Filter")
+    b.close("form")
+    // Bulk action + data table form (CSRF protected, row selection checkboxes via col 0 ID)
+    b.open("form", [("method", "post"), ("action", "${res.base_path}/bulk")])
+    b.void_element("input", [("type", "hidden"), ("name", "_csrf"), ("value", args.csrf_token.clone())])
+    if has_bulk {
+        b.open("div", [("class", "bar")])
+        b.element_with(
+            "select",
+            |mut t| { t.attr("name", "action") },
+            |mut sb| {
+                for i in 0u64..res.bulk_actions.len() {
+                    let act = res.bulk_actions[i]
+                    sb.element("option", [("value", act.clone())], act)
+                }
+            },
+        )
+        b.element("button", [("type", "submit")], "Apply")
+        b.close("div")
+    }
+    b.open("div", [("class", "card")])
+    if rows.len() == 0u64 {
+        b.element("div", [("class", "empty")], "No records found.")
+    } else {
+        b.open("table", [])
+        b.open("thead", [])
+        b.open("tr", [])
+        if has_bulk {
+            b.element("th", [], "Sel")
+        }
+        for i in 0u64..res.model.fields.len() {
+            if res.model.fields[i].in_list {
+                b.element("th", [], res.model.fields[i].label)
+            }
+        }
+        b.close("tr")
+        b.close("thead")
+        b.open("tbody", [])
+        for r in 0u64..rows.len() {
+            b.open("tr", [])
+            if has_bulk {
+                b.open("td", [])
+                b.void_element("input", [("type", "checkbox"), ("name", "ids"), ("value", rows[r][0].clone()), ("aria-label", "Select row ${rows[r][0]}")])
+                b.close("td")
+            }
+            for c in 0u64..cols {
+                b.element("td", [], rows[r][c])
+            }
+            b.close("tr")
+        }
+        b.close("tbody")
+        b.close("table")
+    }
+    b.close("div")
+    b.close("form")
+    // Pagination links preserving `q` and `sort` without u64 overflow
+    let qs_tail = ""
+    if args.search_query.len() > 0u64 {
+        qs_tail.push("&q=${pct_encode_query_val(args.search_query)}")
+    }
+    if args.sort_col.len() > 0u64 {
+        qs_tail.push("&sort=${pct_encode_query_val(args.sort_col)}")
+    }
+    b.open("nav", [("class", "bar"), ("aria-label", "Pagination")])
+    if args.page > 1u64 {
+        b.element("a", [("class", "btn"), ("href", "${res.base_path}?page=${args.page - 1u64}${qs_tail}")], "Prev")
+    }
+    b.element("span", [], "Page ${args.page}")
+    if args.has_next && args.page < std.u64.MAX {
+        b.element("a", [("class", "btn"), ("href", "${res.base_path}?page=${args.page + 1u64}${qs_tail}")], "Next")
+    }
+    b.close("nav")
+    b.close("main")
+    b.close("body")
+    b.close("html")
+    let out = b.finish_strict() catch { e => { fail .Html(e) } }
+    out.into_str()
+}

@@ -1,0 +1,12 @@
+Package {
+    name: "heme_admin"
+    version: "1.4.0"
+    caps: []
+    deps: [
+        Dep { name: "html", source: .Blood, caps: [] },
+        Dep { name: "zip", source: .Blood, caps: [] },
+        Dep { name: "admin" },
+        Dep { name: "xlsx" },
+        Dep { name: "session" },
+    ]
+}

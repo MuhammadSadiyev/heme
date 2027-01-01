@@ -1,0 +1,10 @@
+Package {
+    name: "heme_live"
+    version: "1.4.0"
+    caps: []
+    deps: [
+        Dep { name: "html", source: .Blood, caps: [] },
+        Dep { name: "sse_ws" },
+        Dep { name: "validate" },
+    ]
+}

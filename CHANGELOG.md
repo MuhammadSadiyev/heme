@@ -2,6 +2,18 @@
 
 All notable changes to `heme` are documented here.
 
+## `v1.4.0` — 2027-01-01
+
+Fourth milestone on the flagship full-stack path (`v1.1` → `v2.0`): adds **`v2/admin` (`heme_admin`)** and **`v2/live` (`heme_live`)** — both strictly `caps: []` pure Blood (zero Node.js, zero React, zero CDN, Wasm-ready), built directly on Blood `0.0.30`'s `html` and `zip` (`Method.Deflated`).
+
+### Added
+- **`v2/admin` (`heme_admin`):** Django-class Admin Studio over `heme/admin`, `heme/xlsx`, `heme/session`, Blood `html.Buffer` (`b.style`, `b.element_with("select", ...)`), and Blood `zip.Archive` (real binary DEFLATE `.xlsx` exports). Includes RBAC `guard_action`, constant-time `guard_csrf`, mass-assignment guard, bulk-action allowlist + row-selection checkboxes, RFC 4180 CSV with formula-injection neutralization (incl. `\n` and leading whitespace), XML 1.0 illegal control-char stripping, UTF-16 code-unit Excel sheet-name validation (rejecting leading/trailing `'`, `History`, `> 31` units incl. astral emoji), strict CSP3 `nonce-value` grammar, and `q`/`sort`-preserving pagination with `page == 0`/`u64.MAX` guards.
+- **`v2/live` (`heme_live`):** Server-rendered reactive HTML + SSE DOM patch engine over Blood `html` and `heme` `sse_ws` + `validate`. Enforces Blood's `html.Html` trust boundary at compile time (`LivePatch.html_body` is `priv`), protects reserved `#heme-toast` from non-`.Toast` ops, validates DOM IDs (`form_id <= 57` for `-errors`), escapes JSON strings cleanly for single-line SSE, validates strict CSP3 nonces & SSE endpoints (blocking `//`, `\`, `%ZZ`), renders real-time `validate.Report` errors, reactive table rows, status badges, and a zero-CDN CSP3-nonced SSE client shell preserving `0`/`false`.
+
+### Verification
+- **3 independent Devil's Advocate rounds**, final verdict: **`yaxshi`** (0 genuine bugs remaining in either package).
+- Local (`blood 0.0.30`, LLVM 23): `blood check v2/admin v2/live` ✅, `blood lint v2/admin v2/live` (`0 lint findings`) ✅, `blood test v2/admin v2/live` (`2/2 passed`, real DEFLATE `.xlsx` round-tripped via Blood `zip.Archive.from_bytes`) ✅.
+
 ## `v1.3.0` — 2027-01-01
 
 Third milestone on the flagship full-stack path (`v1.1` → `v2.0`): adds **`v2/auth` (`heme_auth`)** built directly on top of Blood `0.0.30`'s `sql`, `jwt` (pure), and `std.crypto.aes_gcm_*`, plus `heme` `kdf`, `password`, `totp`, `oauth`, `session`, and `heme_data` — zero C/C++/Rust FFI (`caps: [Clock, Random]`, `sql.sqlite` isolated to `test_deps`).

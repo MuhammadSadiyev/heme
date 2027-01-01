@@ -1,0 +1,287 @@
+// heme v1.4.0 `heme_live` — server-rendered reactive HTML + SSE DOM patch engine built on
+// Blood `html` (pure) and `heme` `sse_ws` + `validate`. Zero Node.js, zero React, zero CDN,
+// `caps: []` Wasm-ready.
+namespace heme_live
+
+/// Errors returned by `heme_live` patch encoding or shell rendering.
+@derive(Eq, Show)
+pub enum LiveError {
+    Sse(SseError)
+    Html(html.Error)
+    InvalidTargetId
+    InvalidEndpoint
+    InvalidNonce
+    InvalidRowWidth
+    ReservedTarget
+}
+
+/// DOM mutation operation emitted to the lightweight `heme_live` SSE client bridge.
+@derive(Copy, Eq, Show)
+pub enum PatchMode {
+    ReplaceInner
+    ReplaceOuter
+    Append
+    Prepend
+    Remove
+    Toast
+}
+
+fn PatchMode.as_str(m: PatchMode) -> str {
+    match m {
+        .ReplaceInner => "inner",
+        .ReplaceOuter => "outer",
+        .Append => "append",
+        .Prepend => "prepend",
+        .Remove => "remove",
+        .Toast => "toast",
+    }
+}
+
+/// Typed DOM patch payload delivered over Server-Sent Events.
+/// `html_body` is private so callers can only construct HTML mutations from typed `html.Html`
+/// (preventing unescaped strings from reaching `innerHTML`/`outerHTML`/`insertAdjacentHTML`).
+@derive(Eq, Show)
+pub struct LivePatch {
+    pub mode: PatchMode
+    pub target_id: str
+    priv html_body: str
+}
+
+/// Returns the serialized patch HTML or toast text.
+pub fn LivePatch.body(p: LivePatch) -> view str { p.html_body }
+
+/// Constructs a DOM mutation patch strictly from Blood's typed `html.Html`.
+/// Rejects `.Toast` (use `render_live_toast`) and blocks mutating the reserved `#heme-toast` element.
+pub fn LivePatch.from_html(mode: PatchMode, target_id: str, content: html.Html) -> LivePatch fails { LiveError } {
+    if mode is .Toast { fail .ReservedTarget }
+    if !is_valid_dom_id(target_id) { fail .InvalidTargetId }
+    if target_id == "heme-toast" { fail .ReservedTarget }
+    LivePatch {
+        mode,
+        target_id: target_id.clone(),
+        html_body: content.clone().into_str(),
+    }
+}
+
+/// Constructs a safe DOM element removal patch (never touches reserved `#heme-toast`).
+pub fn LivePatch.remove(target_id: str) -> LivePatch fails { LiveError } {
+    if !is_valid_dom_id(target_id) { fail .InvalidTargetId }
+    if target_id == "heme-toast" { fail .ReservedTarget }
+    LivePatch {
+        mode: .Remove,
+        target_id: target_id.clone(),
+        html_body: "",
+    }
+}
+
+fn is_valid_dom_id(s: str) -> bool {
+    let raw: [u8] = s
+    let n = raw.len()
+    if n == 0u64 || n > 64u64 { return false }
+    let b0 = raw[0]
+    let ok0 = (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z')
+    if !ok0 { return false }
+    for i in 1u64..n {
+        let b = raw[i]
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validates CSP3 `nonce-value` grammar: `1*(ALPHA/DIGIT/"+"/"/"/"-"/"_") *2("=")` with total len `16..=128`.
+fn is_valid_nonce(s: str) -> bool {
+    let raw: [u8] = s
+    let n = raw.len()
+    if n < 16u64 || n > 128u64 { return false }
+    let eq_count: u64 = 0u64
+    let seen_eq = false
+    for b in raw {
+        if b == '=' {
+            seen_eq = true
+            eq_count += 1u64
+            if eq_count > 2u64 { return false }
+        } else {
+            if seen_eq { return false }
+            let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+                || b == '+' || b == '/' || b == '_' || b == '-'
+            if !ok { return false }
+        }
+    }
+    eq_count < n
+}
+
+fn lv_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+fn is_safe_sse_endpoint(ep: str) -> bool {
+    let raw: [u8] = ep
+    let n = raw.len()
+    if n < 2u64 || n > 512u64 { return false }
+    if raw[0] != '/' || raw[1] == '/' { return false }
+    for i in 0u64..n {
+        let b = raw[i]
+        if b <= 0x20u8 || b >= 0x7Fu8 || b == '"' || b == '\'' || b == '<' || b == '>' || b == '\\' || b == '#' {
+            return false
+        }
+        if i > 0u64 && b == '/' && raw[i - 1u64] == '/' { return false }
+        if b == '%' && (i + 2u64 >= n || !lv_hex(raw[i + 1u64]) || !lv_hex(raw[i + 2u64])) {
+            return false
+        }
+    }
+    true
+}
+
+fn json_escape_str(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
+    let hex: [u8] = "0123456789abcdef"
+    for b in raw {
+        if b == '"' {
+            out.push_byte('\\'); out.push_byte('"')
+        } else if b == '\\' {
+            out.push_byte('\\'); out.push_byte('\\')
+        } else if b == '\n' {
+            out.push_byte('\\'); out.push_byte('n')
+        } else if b == '\r' {
+            out.push_byte('\\'); out.push_byte('r')
+        } else if b == '\t' {
+            out.push_byte('\\'); out.push_byte('t')
+        } else if b == 0x08u8 {
+            out.push_byte('\\'); out.push_byte('b')
+        } else if b == 0x0Cu8 {
+            out.push_byte('\\'); out.push_byte('f')
+        } else if b < 0x20u8 {
+            out.push_byte('\\'); out.push_byte('u'); out.push_byte('0'); out.push_byte('0')
+            out.push_byte(hex[(b >> 4u8).to_u64()])
+            out.push_byte(hex[(b & 0x0Fu8).to_u64()])
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+/// Encodes a `LivePatch` as a WHATWG Server-Sent Event (`event: heme_patch`) via `heme/sse_ws`.
+/// Enforces that non-`.Toast` ops never target the reserved `#heme-toast` container.
+pub fn encode_patch_sse(seq_id: u64, patch: LivePatch) -> str fails { LiveError } {
+    if !is_valid_dom_id(patch.target_id) { fail .InvalidTargetId }
+    if !(patch.mode is .Toast) && patch.target_id == "heme-toast" { fail .ReservedTarget }
+    let mode_s = patch.mode.as_str()
+    let id_esc = json_escape_str(patch.target_id)
+    let html_esc = json_escape_str(patch.html_body)
+    let data = "{\"op\":\"${mode_s}\",\"id\":\"${id_esc}\",\"html\":\"${html_esc}\"}"
+    let ev = SseEvent {
+        id: "${seq_id}",
+        event: "heme_patch",
+        data,
+        retry_ms: .None,
+    }
+    encode_sse_event(ev) catch { e => { fail .Sse(e) } }
+}
+
+/// Encodes a keep-alive SSE comment line via `heme/sse_ws`.
+pub fn encode_live_heartbeat() -> str fails { LiveError } {
+    sse_heartbeat("keepalive") catch { e => { fail .Sse(e) } }
+}
+
+/// Renders a real-time validation error summary patch from a `heme/validate` `Report`
+/// using Blood's `html.Buffer` (100% XSS-escaped). `form_id` must be `<= 57` ASCII bytes
+/// so `"${form_id}-errors"` fits within the 64-byte DOM ID limit.
+pub fn render_live_form_errors(form_id: str, report: Report) -> LivePatch fails { LiveError } {
+    if !is_valid_dom_id(form_id) || form_id.len() > 57u64 { fail .InvalidTargetId }
+    let target = "${form_id}-errors"
+    if target == "heme-toast" { fail .ReservedTarget }
+    let b = html.Buffer.new()
+    if report.is_err() {
+        b.open("ul", [("class", "heme-errors"), ("role", "alert")])
+        let issues = report.issues()
+        for i in 0u64..issues.len() {
+            let iss = issues[i]
+            b.open("li", [])
+            b.element("strong", [], iss.path)
+            b.text(": ")
+            b.text(iss.message)
+            b.close("li")
+        }
+        b.close("ul")
+    }
+    let rendered = b.finish_strict() catch { e => { fail .Html(e) } }
+    LivePatch.from_html(.ReplaceInner, target, rendered)?
+}
+
+/// Renders reactive `<tr><td>...</td></tr>` table rows for a `<tbody>` target (XSS-escaped).
+pub fn render_live_table_rows(tbody_id: str, col_count: u64, rows: [Vec<str>]) -> LivePatch fails { LiveError } {
+    if !is_valid_dom_id(tbody_id) { fail .InvalidTargetId }
+    if col_count == 0u64 { fail .InvalidRowWidth }
+    let b = html.Buffer.new()
+    for r in 0u64..rows.len() {
+        if rows[r].len() != col_count { fail .InvalidRowWidth }
+        b.open("tr", [])
+        for c in 0u64..col_count {
+            b.element("td", [], rows[r][c])
+        }
+        b.close("tr")
+    }
+    let rendered = b.finish_strict() catch { e => { fail .Html(e) } }
+    LivePatch.from_html(.ReplaceInner, tbody_id, rendered)?
+}
+
+/// Renders a flat-2D status badge patch (`up` / `down`) for live dashboards.
+pub fn render_live_status_badge(target_id: str, label: str, healthy: bool) -> LivePatch fails { LiveError } {
+    if !is_valid_dom_id(target_id) { fail .InvalidTargetId }
+    let cls = if healthy { "heme-badge heme-ok" } else { "heme-badge heme-err" }
+    let b = html.Buffer.new()
+    b.element("span", [("class", cls), ("role", "status")], label)
+    let rendered = b.finish_strict() catch { e => { fail .Html(e) } }
+    LivePatch.from_html(.ReplaceInner, target_id, rendered)?
+}
+
+/// Renders a toast notification patch (plain text; rendered strictly via `textContent` on the client).
+pub fn render_live_toast(message: str) -> LivePatch {
+    LivePatch {
+        mode: .Toast,
+        target_id: "heme-toast",
+        html_body: message.clone(),
+    }
+}
+
+/// Renders a complete zero-CDN, zero-Node HTML shell with a CSP3-nonced SSE DOM patcher.
+/// `body_trusted_html` MUST be Blood's typed `html.Html`.
+pub fn render_live_shell(
+    title: str,
+    sse_endpoint: str,
+    body_trusted_html: html.Html,
+    csp_nonce: str,
+) -> str fails { LiveError } {
+    if !is_safe_sse_endpoint(sse_endpoint) { fail .InvalidEndpoint }
+    if !is_valid_nonce(csp_nonce) { fail .InvalidNonce }
+    let b = html.Buffer.new()
+    b.doctype()
+    b.open("html", [("lang", "en")])
+    b.open("head", [])
+    b.void_element("meta", [("charset", "utf-8")])
+    b.void_element("meta", [("name", "viewport"), ("content", "width=device-width,initial-scale=1")])
+    b.element("title", [], title)
+    let css = html.Css.raw_trusted("body{font-family:system-ui,-apple-system,sans-serif;margin:0;background:#0f172a;color:#e2e8f0}main{max-width:960px;margin:24px auto;padding:0 16px}.heme-badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600}.heme-ok{background:#14532d;color:#86efac}.heme-err{background:#7f1d1d;color:#fca5a5}.heme-errors{color:#fca5a5;padding-left:20px}#heme-toast{position:fixed;bottom:16px;right:16px;background:#1e293b;color:#f8fafc;padding:10px 14px;border-radius:8px;border:1px solid #334155}")
+    b.style(css, html.Attrs.new().set("nonce", csp_nonce))
+    b.close("head")
+    b.open("body", [])
+    b.open("main", [])
+    b.html(body_trusted_html)
+    b.close("main")
+    b.element("div", [("id", "heme-toast"), ("aria-live", "polite")], "")
+    let ep_js = json_escape_str(sse_endpoint)
+    let js = html.Js.raw_trusted("(function(){var es=new EventSource(\"${ep_js}\");es.addEventListener(\"heme_patch\",function(e){var p;try{p=JSON.parse(e.data);}catch(_){return;}if(!p||typeof p.id!==\"string\")return;var v=p.html===null||p.html===undefined?\"\":String(p.html);if(p.op===\"toast\"){var t=document.getElementById(\"heme-toast\");if(t)t.textContent=v;return;}if(p.id===\"heme-toast\")return;var el=document.getElementById(p.id);if(!el)return;if(p.op===\"inner\")el.innerHTML=v;else if(p.op===\"outer\")el.outerHTML=v;else if(p.op===\"append\")el.insertAdjacentHTML(\"beforeend\",v);else if(p.op===\"prepend\")el.insertAdjacentHTML(\"afterbegin\",v);else if(p.op===\"remove\")el.remove();});})();")
+    b.script(js, html.Attrs.new().set("nonce", csp_nonce))
+    b.close("body")
+    b.close("html")
+    let out = b.finish_strict() catch { e => { fail .Html(e) } }
+    out.into_str()
+}

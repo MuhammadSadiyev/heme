@@ -1,0 +1,195 @@
+// Unit & security regression tests for heme v1.4.0 `heme_admin` (including real DEFLATE `.xlsx`!).
+namespace heme_admin
+
+fn sample_resource() -> AdminResource {
+    let m = ModelAdmin.new("users", "Users", 25u64)
+    m.add_field("id", "ID", FieldFlags { in_list: true, editable: false, searchable: false })
+    m.add_field("email", "Email", FieldFlags { in_list: true, editable: true, searchable: true })
+    m.add_field("note", "Note", FieldFlags { in_list: true, editable: true, searchable: true })
+    let actions: Vec<str> = Vec.new()
+    actions.push("archive")
+    AdminResource {
+        model: m,
+        base_path: "/admin/users",
+        list_permission: "admin:users:read",
+        write_permission: "admin:users:write",
+        export_permission: "admin:users:export",
+        bulk_actions: actions,
+    }
+}
+
+test "heme_admin RBAC, CSRF, mass-assignment, CSV quoting/formula, real DEFLATE xlsx, and HTML studio" {
+    let res = sample_resource()
+    let rbac = RbacPolicy.new()
+    rbac.grant("staff", "admin:users:read")
+    rbac.grant("admin", "admin:*")
+
+    // RBAC allow/deny
+    guard_action(rbac, ["staff"], res, .List)?
+    let denied = false
+    let _ = guard_action(rbac, ["staff"], res, .Export) catch {
+        AdminStudioError.Forbidden => { denied = true }
+        e => { fail e }
+    }
+    assert(denied)
+    guard_action(rbac, ["admin"], res, .Export)?
+
+    // CSRF
+    guard_csrf("csrf-secret-token-123456", "csrf-secret-token-123456")?
+    let csrf_bad = false
+    let _ = guard_csrf("csrf-secret-token-123456", "wrong-secret-token-12345") catch {
+        AdminStudioError.InvalidCsrf => { csrf_bad = true }
+        e => { fail e }
+    }
+    assert(csrf_bad)
+
+    // Mass-assignment guard blocks non-editable `id` & unknown field
+    let ma_bad = false
+    let _ = assert_mass_assign_safe(res, ["id", "email"]) catch {
+        AdminStudioError.Admin(AdminError.FieldNotEditable) => { ma_bad = true }
+        e => { fail e }
+    }
+    assert(ma_bad)
+    let ma_unk = false
+    let _ = assert_mass_assign_safe(res, ["role"]) catch {
+        AdminStudioError.Admin(AdminError.UnknownField) => { ma_unk = true }
+        e => { fail e }
+    }
+    assert(ma_unk)
+    assert_mass_assign_safe(res, ["email", "note"])?
+
+    // Bulk action allowlist
+    assert_bulk_action_allowed(res, "archive")?
+    let bulk_bad = false
+    let _ = assert_bulk_action_allowed(res, "drop_all") catch {
+        AdminStudioError.Forbidden => { bulk_bad = true }
+        e => { fail e }
+    }
+    assert(bulk_bad)
+
+    // CSV formula neutralization (incl. \n=, leading space =, RFC 4180 quotes/commas/newlines)
+    assert(csv_cell_safe("\n=CMD|' /C calc'!A0").starts_with("\"'"))
+    assert(csv_cell_safe(" =1+1") == "' =1+1")
+    assert(csv_cell_safe("a, \"b\"\nc") == "\"a, \"\"b\"\"\nc\"")
+    assert(csv_cell_safe("+sum(1,2)").starts_with("\"'"))
+    assert(csv_cell_safe("-1+1") == "'-1+1")
+    assert(csv_cell_safe("@cmd") == "'@cmd")
+
+    // Rows with formula-injection, XML 1.0 illegal ctrl bytes, and XSS payload
+    let rows: Vec<Vec<str>> = Vec.new()
+    let r1: Vec<str> = Vec.new()
+    r1.push("1")
+    r1.push("alice@acme.test")
+    r1.push("=CMD|' /C calc'!A0\u{0000}\u{000b} \"q\", <script>alert(1)</script>")
+    rows.push(move r1)
+
+    let csv = export_csv(res, rows.view_of())?
+    assert(csv.starts_with("ID,Email,Note\r\n"))
+    assert(csv.contains("\"'=CMD|") && csv.contains("\"\"q\"\""))
+
+    // REAL binary DEFLATE `.xlsx` archive verified via Blood `zip.Archive.from_bytes`
+    let xlsx_bytes = export_resource_xlsx(res, rows.view_of())?
+    assert(xlsx_bytes.len() > 100u64 && xlsx_bytes[0] == 0x50u8 && xlsx_bytes[1] == 0x4Bu8)
+    let parsed = zip.Archive.from_bytes(xlsx_bytes.view_of())?
+    assert(parsed.find("[Content_Types].xml") is .Some(_))
+    assert(parsed.find("_rels/.rels") is .Some(_))
+    assert(parsed.find("xl/_rels/workbook.xml.rels") is .Some(_))
+    assert(parsed.find("xl/workbook.xml") is .Some(_))
+    assert(parsed.find("xl/worksheets/sheet1.xml") is .Some(_))
+    let sxml_bytes = parsed.bytes("xl/worksheets/sheet1.xml", zip.Options.default())?
+    let sxml = sxml_bytes.to_str()?
+    assert((sxml.contains("'=CMD|") || sxml.contains("&apos;=CMD|")) && !sxml.contains("<script>"))
+    assert(!sxml.contains("\u{0000}") && !sxml.contains("\u{000b}"))
+
+    // Sheet name rules: Cyrillic/Uzbek <= 31 chars OK; 'foo, foo', History rejected
+    let uz_m = ModelAdmin.new("Ҳисоботлар", "Reports", 10u64)
+    uz_m.add_field("id", "ID", FieldFlags { in_list: true, editable: false, searchable: false })
+    let uz_res = AdminResource {
+        model: uz_m, base_path: "/admin/reports",
+        list_permission: "r", write_permission: "w", export_permission: "e", bulk_actions: Vec.new(),
+    }
+    let _ = export_resource_xlsx(uz_res, [])?
+
+    let bad_names: Vec<str> = Vec.new()
+    bad_names.push("'Users")
+    bad_names.push("Users'")
+    bad_names.push("History")
+    bad_names.push("history")
+    bad_names.push("a[b]")
+    bad_names.push("😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀")
+    for bn in bad_names {
+        let bm = ModelAdmin.new(bn, "Bad", 10u64)
+        bm.add_field("id", "ID", FieldFlags { in_list: true, editable: false, searchable: false })
+        let br = AdminResource {
+            model: bm, base_path: "/admin/bad",
+            list_permission: "r", write_permission: "w", export_permission: "e", bulk_actions: Vec.new(),
+        }
+        let rej = false
+        let _ = export_resource_xlsx(br, []) catch {
+            AdminStudioError.SheetNameInvalid => { rej = true; Vec<u8>.new() }
+            e => { fail e }
+        }
+        assert(rej)
+    }
+
+    // Flat-2D HTML Admin Studio page (XSS escaped, CSP3 nonce, CSRF, bulk checkbox, q/sort pagination)
+    let page = render_admin_page(res, rows.view_of(), AdminPageArgs {
+        csrf_token: "csrf-secret-token-123456",
+        search_query: "a b&c",
+        sort_col: "email",
+        page: 2u64,
+        has_next: true,
+        dark_mode: true,
+        csp_nonce: "nonceABCDEF012345==",
+    })?
+    assert(page.contains("<!DOCTYPE html>"))
+    assert(page.contains("nonce=\"nonceABCDEF012345==\""))
+    assert(!page.contains("<script>") && page.contains("&lt;script&gt;"))
+    assert(page.contains("name=\"_csrf\"") && page.contains("name=\"ids\""))
+    assert(page.contains("?page=1&amp;q=a%20b%26c&amp;sort=email"))
+    assert(page.contains("?page=3&amp;q=a%20b%26c&amp;sort=email"))
+
+    // page == u64.MAX with has_next MUST NOT trap on overflow
+    let pmax = render_admin_page(res, [], AdminPageArgs {
+        csrf_token: "csrf-secret-token-123456", search_query: "", sort_col: "",
+        page: std.u64.MAX, has_next: true, dark_mode: false, csp_nonce: "nonceABCDEF01234567",
+    })?
+    assert(pmax.contains("No records found."))
+
+    // page == 0, trailing slash base_path, double slash, embedded `=` nonce rejected
+    let p0_bad = false
+    let _ = render_admin_page(res, [], AdminPageArgs {
+        csrf_token: "csrf-secret-token-123456", search_query: "", sort_col: "",
+        page: 0u64, has_next: false, dark_mode: true, csp_nonce: "nonceABCDEF01234567",
+    }) catch {
+        AdminStudioError.InvalidPage => { p0_bad = true; "" }
+        e => { fail e }
+    }
+    assert(p0_bad)
+
+    let bad_nonce = false
+    let _ = render_admin_page(res, [], AdminPageArgs {
+        csrf_token: "csrf-secret-token-123456", search_query: "", sort_col: "",
+        page: 1u64, has_next: false, dark_mode: true, csp_nonce: "================",
+    }) catch {
+        AdminStudioError.InvalidNonce => { bad_nonce = true; "" }
+        e => { fail e }
+    }
+    assert(bad_nonce)
+
+    let m_sl = ModelAdmin.new("x", "X", 10u64)
+    m_sl.add_field("id", "ID", FieldFlags { in_list: true, editable: false, searchable: false })
+    let r_sl = AdminResource {
+        model: m_sl, base_path: "/admin/users/",
+        list_permission: "r", write_permission: "w", export_permission: "e", bulk_actions: Vec.new(),
+    }
+    let sl_bad = false
+    let _ = render_admin_page(r_sl, [], AdminPageArgs {
+        csrf_token: "csrf-secret-token-123456", search_query: "", sort_col: "",
+        page: 1u64, has_next: false, dark_mode: true, csp_nonce: "nonceABCDEF01234567",
+    }) catch {
+        AdminStudioError.InvalidBasePath => { sl_bad = true; "" }
+        e => { fail e }
+    }
+    assert(sl_bad)
+}

@@ -1,0 +1,138 @@
+// Pure unit & XSS/CSRF/injection regression tests for heme v1.4.0 `heme_live`.
+namespace heme_live
+
+test "heme_live typed Html trust boundary, all PatchModes, JSON escaping, and CSP3 shell guards" {
+    // Real-time form validation patch (XSS payload escaped in path & message)
+    let rep = Report.new()
+    rep.push("<b>email</b>", "bad_email", "<script>alert(1)</script> \"q\"\n\\x\t\u{0008}\u{000c}\u{0000}")
+    let fp = render_live_form_errors("signup-form", rep)?
+    assert(fp.target_id == "signup-form-errors")
+    assert(!fp.body().contains("<script>") && fp.body().contains("&lt;script&gt;") && fp.body().contains("&lt;b&gt;email&lt;/b&gt;"))
+
+    // Clean report emits empty inner HTML
+    let clean_fp = render_live_form_errors("signup-form", Report.new())?
+    assert(clean_fp.body().len() == 0u64)
+
+    // form_id length boundary: 57 ok, 58 rejected
+    let id57 = "a12345678901234567890123456789012345678901234567890123456"
+    let _ = render_live_form_errors(id57, Report.new())?
+    let id58_bad = false
+    let _ = render_live_form_errors("${id57}7", Report.new()) catch {
+        LiveError.InvalidTargetId => { id58_bad = true; clean_fp.clone() }
+        e => { fail e }
+    }
+    assert(id58_bad)
+
+    // SSE framing & JSON escaping (single line, no raw CR/LF or control chars)
+    let frame = encode_patch_sse(42u64, fp)?
+    assert(frame.starts_with("id: 42\nevent: heme_patch\ndata: "))
+    assert(frame.contains("\\n") && frame.contains("\\t") && frame.contains("\\b") && frame.contains("\\f") && frame.contains("\\u0000") && frame.contains("\\\\"))
+
+    // All 6 PatchModes encoded + reserved #heme-toast blocked on non-Toast ops
+    let hb_buf = html.Buffer.new()
+    hb_buf.element("p", [], "ok")
+    let h_ok = hb_buf.finish_strict()?
+    let p_out = LivePatch.from_html(.ReplaceOuter, "box-1", h_ok)?
+    let p_app = LivePatch.from_html(.Append, "box-1", h_ok)?
+    let p_pre = LivePatch.from_html(.Prepend, "box-1", h_ok)?
+    let p_rem = LivePatch.remove("box-1")?
+    let p_tst = render_live_toast("Saved!")
+    assert(encode_patch_sse(1u64, p_out)?.contains("\"op\":\"outer\""))
+    assert(encode_patch_sse(2u64, p_app)?.contains("\"op\":\"append\""))
+    assert(encode_patch_sse(3u64, p_pre)?.contains("\"op\":\"prepend\""))
+    assert(encode_patch_sse(4u64, p_rem)?.contains("\"op\":\"remove\""))
+    assert(encode_patch_sse(5u64, p_tst)?.contains("\"op\":\"toast\""))
+
+    let toast_hijack = false
+    let _ = LivePatch.from_html(.ReplaceInner, "heme-toast", h_ok) catch {
+        LiveError.ReservedTarget => { toast_hijack = true; p_rem.clone() }
+        e => { fail e }
+    }
+    assert(toast_hijack)
+
+    let toast_rem = false
+    let _ = LivePatch.remove("heme-toast") catch {
+        LiveError.ReservedTarget => { toast_rem = true; p_rem.clone() }
+        e => { fail e }
+    }
+    assert(toast_rem)
+
+    // Heartbeat comment
+    assert(encode_live_heartbeat()?.starts_with(": "))
+
+    // Table rows: normal, empty, zero col_count, width mismatch
+    let rows: Vec<Vec<str>> = Vec.new()
+    let r1: Vec<str> = Vec.new()
+    r1.push("api")
+    r1.push("<b>up</b>")
+    rows.push(move r1)
+    let tp = render_live_table_rows("monitors-body", 2u64, rows.view_of())?
+    assert(tp.body().contains("&lt;b&gt;up&lt;/b&gt;"))
+    assert(render_live_table_rows("monitors-body", 2u64, [])?.body().len() == 0u64)
+
+    let zero_col = false
+    let _ = render_live_table_rows("monitors-body", 0u64, []) catch {
+        LiveError.InvalidRowWidth => { zero_col = true; tp.clone() }
+        e => { fail e }
+    }
+    assert(zero_col)
+
+    let bad_w = false
+    let _ = render_live_table_rows("monitors-body", 3u64, rows.view_of()) catch {
+        LiveError.InvalidRowWidth => { bad_w = true; tp.clone() }
+        e => { fail e }
+    }
+    assert(bad_w)
+
+    // Invalid DOM id rejected
+    let bad_id = false
+    let _ = LivePatch.remove("x\" onclick=1") catch {
+        LiveError.InvalidTargetId => { bad_id = true; p_rem.clone() }
+        e => { fail e }
+    }
+    assert(bad_id)
+
+    // Status badge (healthy + unhealthy + XSS escape)
+    let bp_ok = render_live_status_badge("svc-1", "Healthy", true)?
+    let bp_err = render_live_status_badge("svc-1", "<img src=x>", false)?
+    assert(bp_ok.body().contains("heme-ok"))
+    assert(bp_err.body().contains("heme-err") && !bp_err.body().contains("<img"))
+
+    // Shell rendering with CSP3 nonce on both <style> and <script> + unsafe endpoint/nonce checks
+    let inner = html.Buffer.new()
+    inner.element("h1", [], "Live <Status>")
+    let shell = render_live_shell("Uptime <Title>", "/live/events", inner.finish_strict()?, "abcDEF01234567==") ?
+    assert(shell.contains("<!DOCTYPE html>") && shell.contains("EventSource(\"/live/events\")"))
+    assert(shell.contains("<style nonce=\"abcDEF01234567==\">") && shell.contains("<script nonce=\"abcDEF01234567==\">"))
+    assert(shell.contains("Live &lt;Status&gt;") && shell.contains("Uptime &lt;Title&gt;"))
+
+    let bad_eps: Vec<str> = Vec.new()
+    bad_eps.push("//evil.com/sse")
+    bad_eps.push("/\\evil")
+    bad_eps.push("/%ZZ")
+    bad_eps.push("/a//b")
+    bad_eps.push("/live?a='")
+    for ep in bad_eps {
+        let rej = false
+        let b2 = html.Buffer.new()
+        let _ = render_live_shell("X", ep, b2.finish_strict()?, "abcDEF0123456789-_") catch {
+            LiveError.InvalidEndpoint => { rej = true; "" }
+            e => { fail e }
+        }
+        assert(rej)
+    }
+
+    let bad_nonces: Vec<str> = Vec.new()
+    bad_nonces.push("short\"")
+    bad_nonces.push("================")
+    bad_nonces.push("a=b=c=d=e=f=g=h=")
+    for nc in bad_nonces {
+        let rej = false
+        let b3 = html.Buffer.new()
+        let _ = render_live_shell("X", "/events", b3.finish_strict()?, nc) catch {
+            LiveError.InvalidNonce => { rej = true; "" }
+            e => { fail e }
+        }
+        assert(rej)
+    }
+}
