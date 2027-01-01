@@ -1,0 +1,53 @@
+// Live runnable HTTP/1.1 demo binary powered by `heme_core` (v2.0).
+// Exposes /healthz, /readyz, /metrics, /openapi.json, /docs, and /api/v1/items/{id}.
+namespace heme_core_live
+
+const ROUTE_ITEM_GET: u32 = 10u32
+
+layer LiveApi: http.App needs { heme_core.HemeRuntime } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        heme_core.HemeRuntime.register_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let start = std.perf.now_ns()
+        match heme_core.HemeRuntime.prelude(req, start) {
+            .Some(r) => return heme_core.HemeRuntime.finalize(start, move r)
+            .None => {}
+        }
+        let r = match req.route_id {
+            ROUTE_ITEM_GET => {
+                match heme_core.param_u64(req, 0u64, "id", "/api/v1/items/{id}") {
+                    .Ok(id) => heme_core.json_ok("{\"id\":${id},\"framework\":\"heme-v2\"}")
+                    .Err(e) => e
+                }
+            }
+            _ => heme_core.problem(404u16, heme_core.ProblemArgs {
+                problem_type: "https://heme.dev/errors/not-found",
+                title: "Not Found",
+                detail: "Route missing",
+                instance: "",
+            })
+        }
+        heme_core.HemeRuntime.finalize(start, move r)
+    }
+}
+
+pub fn main() needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict, heme_core.CoreError } {
+    let cfg = heme_core.HemeConfig.default("heme v2 Live API", "2.0.0")
+    cfg.port = 18090u16
+    cfg.server_url = "http://127.0.0.1:18090"
+    cfg.rate_per_sec = 50000u64
+    cfg.rate_burst = 50000u64
+    let app = heme_core.HemeApp.new(move cfg)?
+    app.route(http.Method.Get, "/api/v1/items/{id}", ROUTE_ITEM_GET, "item.get", "Get item by ID", "items", false)
+    let _order = app.boot_check() catch {
+        err => {
+            heme_core.close_heme_app(move app)
+            fail err
+        }
+    }
+    provide { heme_core.LiveHemeRuntime(move app), LiveApi } {
+        http.serve(18090u16)?
+    }
+}

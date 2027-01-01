@@ -126,35 +126,159 @@ fn oa_param_in(p: ParamIn) -> str {
     }
 }
 
-fn oa_esc(s: str) -> str {
+fn oa_lower_ascii(s: str) -> str {
     let raw: [u8] = s
     let out = std.bytes.Bytes.with_capacity(raw.len())
     for b in raw {
-        if b == '"' {
-            out.push_byte('\\')
-            out.push_byte('"')
-        } else if b == '\\' {
-            out.push_byte('\\')
-            out.push_byte('\\')
-        } else if b == '\n' {
-            out.push_byte('\\')
-            out.push_byte('n')
-        } else if b == '\r' {
-            out.push_byte('\\')
-            out.push_byte('r')
-        } else if b == '\t' {
-            out.push_byte('\\')
-            out.push_byte('t')
-        } else if b >= 0x20 {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
             out.push_byte(b)
         }
     }
-    out.to_str() catch {
-        std.Malformed { .. } => {
-            assert(false)
-            ""
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+fn oa_json_ptr_esc(s: str) -> str {
+    let raw: [u8] = s
+    let digits: [u8; 16] = ['0','1','2','3','4','5','6','7','8','9','A','B','C','D','E','F']
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b == '~' {
+            out.push_byte('~')
+            out.push_byte('0')
+        } else if b == '/' {
+            out.push_byte('~')
+            out.push_byte('1')
+        } else {
+            let safe = (b >= 'A' && b <= 'Z')
+                || (b >= 'a' && b <= 'z')
+                || (b >= '0' && b <= '9')
+                || b == '-' || b == '.' || b == '_'
+                || b == '!' || b == '$' || b == '&' || b == '\''
+                || b == '(' || b == ')' || b == '*' || b == '+'
+                || b == ',' || b == ';' || b == '=' || b == ':' || b == '@'
+            if safe {
+                out.push_byte(b)
+            } else {
+                out.push_byte('%')
+                out.push_byte(digits[((b >> 4) & 0x0Fu8).to_u64()])
+                out.push_byte(digits[(b & 0x0Fu8).to_u64()])
+            }
         }
     }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+fn oa_is_safe_url(u: str) -> bool {
+    let raw: [u8] = u
+    if raw.len() == 0u64 {
+        return false
+    }
+    // Reject all ASCII control bytes (WHATWG URL parsers strip \t, \r, \n before parsing).
+    for b in raw {
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return false
+        }
+    }
+    if raw[0] == '/' {
+        // Reject protocol-relative `//host` and backslash-normalized `/\host`.
+        return raw.len() == 1u64 || (raw[1] != '/' && raw[1] != '\\')
+    }
+    let low = oa_lower_ascii(u)
+    low.starts_with("http://") || low.starts_with("https://")
+}
+
+fn oa_hex_char(n: u8) -> str {
+    let digits: [u8; 16] = ['0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f']
+    let b = std.bytes.Bytes.with_capacity(1)
+    b.push_byte(digits[(n & 0x0F).to_u64()])
+    b.to_str() catch { std.Malformed { .. } => "0" }
+}
+
+fn oa_esc(s: str) -> str {
+    let raw: [u8] = s
+    let out = ""
+    let run_start: u64 = 0u64
+    for i in 0..raw.len() {
+        let b = raw[i]
+        let esc_opt: Option<str> = if b == '"' { .Some("\\\"") }
+            else if b == '\\' { .Some("\\\\") }
+            else if b == 8u8 { .Some("\\b") }
+            else if b == 12u8 { .Some("\\f") }
+            else if b == '\n' { .Some("\\n") }
+            else if b == '\r' { .Some("\\r") }
+            else if b == '\t' { .Some("\\t") }
+            else if b < 0x20u8 {
+                let hi = oa_hex_char((b >> 4) & 0x0F)
+                let lo = oa_hex_char(b & 0x0F)
+                .Some("\\u00${hi}${lo}")
+            }
+            else { .None }
+        if esc_opt is .Some(rep) {
+            if i > run_start {
+                let chunk = std.bytes.Bytes.with_capacity(i - run_start)
+                for j in run_start..i {
+                    chunk.push_byte(raw[j])
+                }
+                let s_part = chunk.to_str() catch { std.Malformed { .. } => "\\uFFFD" }
+                out.push(s_part)
+            }
+            out.push(rep)
+            run_start = i + 1u64
+        }
+    }
+    if raw.len() > run_start {
+        if run_start == 0u64 {
+            return s.clone()
+        }
+        let tail = std.bytes.Bytes.with_capacity(raw.len() - run_start)
+        for j in run_start..raw.len() {
+            tail.push_byte(raw[j])
+        }
+        let t_part = tail.to_str() catch { std.Malformed { .. } => "\\uFFFD" }
+        out.push(t_part)
+    }
+    out
+}
+
+fn oa_html_esc(s: str) -> str {
+    let raw: [u8] = s
+    let out = ""
+    let run_start: u64 = 0u64
+    for i in 0..raw.len() {
+        let b = raw[i]
+        let esc_opt: Option<str> = if b == '&' { .Some("&amp;") }
+            else if b == '<' { .Some("&lt;") }
+            else if b == '>' { .Some("&gt;") }
+            else if b == '"' { .Some("&quot;") }
+            else if b == '\'' { .Some("&#39;") }
+            else { .None }
+        if esc_opt is .Some(rep) {
+            if i > run_start {
+                let chunk = std.bytes.Bytes.with_capacity(i - run_start)
+                for j in run_start..i {
+                    chunk.push_byte(raw[j])
+                }
+                let s_part = chunk.to_str() catch { std.Malformed { .. } => "?" }
+                out.push(s_part)
+            }
+            out.push(rep)
+            run_start = i + 1u64
+        }
+    }
+    if raw.len() > run_start {
+        if run_start == 0u64 {
+            return s.clone()
+        }
+        let tail = std.bytes.Bytes.with_capacity(raw.len() - run_start)
+        for j in run_start..raw.len() {
+            tail.push_byte(raw[j])
+        }
+        let t_part = tail.to_str() catch { std.Malformed { .. } => "?" }
+        out.push(t_part)
+    }
+    out
 }
 
 fn write_schema_json(s: SchemaDef) -> str {
@@ -207,56 +331,115 @@ pub fn OpenApiSpec.to_json(spec: OpenApiSpec) -> str {
         out.push(",\"servers\":[{\"url\":\"${srv}\"}]")
     }
     out.push(",\"paths\":{")
+    let emitted_paths: Vec<str> = Vec.new()
     for i in 0..spec.operations.len() {
-        let op = spec.operations[i]
-        if i > 0 {
+        let path_key = spec.operations[i].path
+        let already = for k in 0..emitted_paths.len() {
+            if emitted_paths[k] == path_key {
+                break true
+            }
+        } else {
+            false
+        }
+        if already {
+            continue
+        }
+        if emitted_paths.len() > 0 {
             out.push(",")
         }
-        let p = oa_esc(op.path)
-        let m = oa_esc(op.method)
-        let oid = oa_esc(op.operation_id)
-        let sum = oa_esc(op.summary)
-        out.push("\"${p}\":{\"${m}\":{\"operationId\":\"${oid}\",\"summary\":\"${sum}\"")
-        if op.tag.len() > 0 {
-            let tg = oa_esc(op.tag)
-            out.push(",\"tags\":[\"${tg}\"]")
-        }
-        if op.params.len() > 0 {
-            out.push(",\"parameters\":[")
-            for j in 0..op.params.len() {
-                let pr = op.params[j]
-                if j > 0 {
-                    out.push(",")
-                }
-                let prn = oa_esc(pr.name)
-                let pri = oa_param_in(pr.location)
-                let prt = oa_type_str(pr.schema_type)
-                let req_s = if pr.required { "true" } else { "false" }
-                out.push("{\"name\":\"${prn}\",\"in\":\"${pri}\",\"required\":${req_s},\"schema\":{\"type\":\"${prt}\"}}")
+        emitted_paths.push(path_key.clone())
+        let p = oa_esc(path_key)
+        out.push("\"${p}\":{")
+        let first_op = true
+        let emitted_methods: Vec<str> = Vec.new()
+        for idx in 0..spec.operations.len() {
+            let op = spec.operations[idx]
+            if op.path != path_key {
+                continue
             }
-            out.push("]")
+            let m_low = oa_lower_ascii(op.method)
+            let dup_m = for mk in 0..emitted_methods.len() {
+                if emitted_methods[mk] == m_low {
+                    break true
+                }
+            } else {
+                false
+            }
+            if dup_m {
+                continue
+            }
+            emitted_methods.push(m_low.clone())
+            if !first_op {
+                out.push(",")
+            }
+            first_op = false
+            let m = oa_esc(m_low)
+            let oid = oa_esc(op.operation_id)
+            let sum = oa_esc(op.summary)
+            out.push("\"${m}\":{\"operationId\":\"${oid}\",\"summary\":\"${sum}\"")
+            if op.tag.len() > 0 {
+                let tg = oa_esc(op.tag)
+                out.push(",\"tags\":[\"${tg}\"]")
+            }
+            if op.params.len() > 0 {
+                out.push(",\"parameters\":[")
+                for j in 0..op.params.len() {
+                    let pr = op.params[j]
+                    if j > 0 {
+                        out.push(",")
+                    }
+                    let prn = oa_esc(pr.name)
+                    let pri = oa_param_in(pr.location)
+                    let prt = oa_type_str(pr.schema_type)
+                    let req_s = if pr.required { "true" } else { "false" }
+                    out.push("{\"name\":\"${prn}\",\"in\":\"${pri}\",\"required\":${req_s}")
+                    if pr.description.len() > 0 {
+                        let prd = oa_esc(pr.description)
+                        out.push(",\"description\":\"${prd}\"")
+                    }
+                    out.push(",\"schema\":{\"type\":\"${prt}\"}}")
+                }
+                out.push("]")
+            }
+            if op.request_schema.len() > 0 {
+                let rs = oa_esc(oa_json_ptr_esc(op.request_schema))
+                out.push(",\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/${rs}\"}}}}")
+            }
+            out.push(",\"responses\":{\"${op.response_status}\":{\"description\":\"Success\"")
+            if op.response_schema.len() > 0 {
+                let rs = oa_esc(oa_json_ptr_esc(op.response_schema))
+                out.push(",\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/${rs}\"}}}")
+            }
+            out.push("},\"default\":{\"description\":\"Error\",\"content\":{\"application/problem+json\":{\"schema\":{\"$$ref\":\"#/components/schemas/ProblemDetails\"}}}}}")
+            if op.security_scheme.len() > 0 {
+                let ss = oa_esc(op.security_scheme)
+                out.push(",\"security\":[{\"${ss}\":[]}]")
+            }
+            out.push("}")
         }
-        if op.request_schema.len() > 0 {
-            let rs = oa_esc(op.request_schema)
-            out.push(",\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/${rs}\"}}}}")
-        }
-        out.push(",\"responses\":{\"${op.response_status}\":{\"description\":\"Success\"")
-        if op.response_schema.len() > 0 {
-            let rs = oa_esc(op.response_schema)
-            out.push(",\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/${rs}\"}}}")
-        }
-        out.push("},\"default\":{\"description\":\"Error\",\"content\":{\"application/problem+json\":{\"schema\":{\"$$ref\":\"#/components/schemas/ProblemDetails\"}}}}}")
-        if op.security_scheme.len() > 0 {
-            let ss = oa_esc(op.security_scheme)
-            out.push(",\"security\":[{\"${ss}\":[]}]")
-        }
-        out.push("}}")
+        out.push("}")
     }
-    out.push("},\"components\":{\"schemas\":{\"ProblemDetails\":{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"status\":{\"type\":\"integer\"},\"detail\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"request_id\":{\"type\":\"string\"}},\"required\":[\"type\",\"title\",\"status\"]}")
+    let has_custom_problem = for i in 0..spec.schemas.len() {
+        if spec.schemas[i].name == "ProblemDetails" {
+            break true
+        }
+    } else {
+        false
+    }
+    out.push("},\"components\":{\"schemas\":{")
+    let wrote_schema = false
+    if !has_custom_problem {
+        out.push("\"ProblemDetails\":{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"status\":{\"type\":\"integer\"},\"detail\":{\"type\":\"string\"},\"instance\":{\"type\":\"string\"},\"request_id\":{\"type\":\"string\"}},\"required\":[\"type\",\"title\",\"status\"]}")
+        wrote_schema = true
+    }
     for i in 0..spec.schemas.len() {
+        if wrote_schema {
+            out.push(",")
+        }
+        wrote_schema = true
         let sn = oa_esc(spec.schemas[i].name)
         let sj = write_schema_json(spec.schemas[i])
-        out.push(",\"${sn}\":${sj}")
+        out.push("\"${sn}\":${sj}")
     }
     out.push("}")
     if spec.has_bearer_auth || spec.has_cookie_auth || spec.has_api_key_auth {
@@ -282,8 +465,13 @@ pub fn OpenApiSpec.to_json(spec: OpenApiSpec) -> str {
 }
 
 /// Generates a minimal, self-contained HTML documentation page pointing at `spec_url`.
+/// Rejects unsafe URL schemes (e.g. `javascript:`, `data:`) — only `/...`, `http://`, and `https://` are linked.
 pub fn render_docs_html(title: str, spec_url: str) -> str {
-    let t = oa_esc(title)
-    let u = oa_esc(spec_url)
-    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>${t}</title></head><body><h1>${t}</h1><p>OpenAPI 3.1.0 specification: <a href=\"${u}\">${u}</a></p></body></html>"
+    let t = oa_html_esc(title)
+    if oa_is_safe_url(spec_url) {
+        let u = oa_html_esc(spec_url)
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>${t}</title></head><body><h1>${t}</h1><p>OpenAPI 3.1.0 specification: <a href=\"${u}\">${u}</a></p></body></html>"
+    } else {
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>${t}</title></head><body><h1>${t}</h1><p>OpenAPI 3.1.0 specification URL rejected.</p></body></html>"
+    }
 }

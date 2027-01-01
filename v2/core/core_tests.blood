@@ -83,7 +83,7 @@ test "heme_core built-in routes: healthz, readyz, metrics, openapi.json, docs, s
         DiError.DuplicateService | DiError.UnknownService | DiError.CircularDependency => { ok_reg = false }
     }
     let order = app.boot_check() catch {
-        CoreError.MetricsInitFailed | CoreError.DiValidationFailed | CoreError.UnsafeProdConfig => {
+        CoreError.MetricsInitFailed | CoreError.DiDuplicateService | CoreError.DiUnknownService | CoreError.DiCircularDependency | CoreError.UnsafeProdConfig | CoreError.InvalidRateLimit | CoreError.InvalidCorsConfig | CoreError.InvalidCspNonce => {
             ok_reg = false
             Vec<str>.new()
         }
@@ -156,10 +156,291 @@ test "heme_core rate limit enforces 429 + Retry-After via Blood ratelimit.Atomic
     let rbac = RbacPolicy.new()
 
     provide { LiveHemeRuntime(move app), AuthCtxImpl(move rbac), DemoApp } {
-        let r1 = http.call(http.Method.Get, "/healthz")
+        // Rate limit applies to application/docs routes (while /healthz, /readyz, /metrics stay exempt).
+        let r1 = http.call(http.Method.Get, "/openapi.json")
         assert(r1.status == 200u16)
-        let r2 = http.call(http.Method.Get, "/healthz")
+        let r2 = http.call(http.Method.Get, "/openapi.json")
         assert(r2.status == 429u16)
-        assert(r2.header("Retry-After") is .Some(_))
+        assert(r2.header("Retry-After") is .Some("1"))
+        assert(resp_body_str(r2)?.contains("/openapi.json"))
+
+        // /healthz, /readyz, /metrics bypass rate limiter so probes & scrapes never break
+        let h = http.call(http.Method.Get, "/healthz")
+        assert(h.status == 200u16)
+        let rdy = http.call(http.Method.Get, "/readyz")
+        assert(rdy.status == 200u16)
+        let m = http.call(http.Method.Get, "/metrics")
+        assert(m.status == 200u16)
+
+        // Unmatched 404 and 405 MUST still be rate-limited (no flood bypass)
+        let nf = http.call(http.Method.Get, "/does-not-exist")
+        assert(nf.status == 429u16)
+        let m405 = http.call(http.Method.Post, "/healthz")
+        assert(m405.status == 429u16)
     }
+}
+
+test "heme_core rejects unsafe prod CORS, ctrl byte, invalid CSP nonce, burst=0, DI cycle, 405 Allow, OpenAPI dedup/ptr/XSS" {
+    // 1. Unsafe prod CORS `*` (including OWS `" * "`) rejected inside HemeApp.new
+    let pcfg = HemeConfig.default("Prod API", "2.0.0")
+    pcfg.is_prod = true
+    pcfg.cors_origin = " * "
+    let cors_rejected = false
+    let tmp_app = HemeApp.new(move pcfg) catch {
+        CoreError.UnsafeProdConfig => {
+            cors_rejected = true
+            HemeApp.new(HemeConfig.default("fallback", "1.0.0"))?
+        }
+        CoreError.MetricsInitFailed | CoreError.DiDuplicateService | CoreError.DiUnknownService | CoreError.DiCircularDependency | CoreError.InvalidRateLimit | CoreError.InvalidCorsConfig | CoreError.InvalidCspNonce => {
+            assert(false)
+            HemeApp.new(HemeConfig.default("fallback", "1.0.0"))?
+        }
+    }
+    close_heme_app(move tmp_app)
+    assert(cors_rejected)
+
+    // 1b. rate_per_sec > 0 with rate_burst == 0 rejected inside HemeApp.new
+    let rlcfg = HemeConfig.default("Bad RL", "2.0.0")
+    rlcfg.rate_per_sec = 10u64
+    rlcfg.rate_burst = 0u64
+    let rl_rejected = false
+    let tmp_rl = HemeApp.new(move rlcfg) catch {
+        CoreError.InvalidRateLimit => {
+            rl_rejected = true
+            HemeApp.new(HemeConfig.default("fallback2", "1.0.0"))?
+        }
+        CoreError.MetricsInitFailed | CoreError.DiDuplicateService | CoreError.DiUnknownService | CoreError.DiCircularDependency | CoreError.UnsafeProdConfig | CoreError.InvalidCorsConfig | CoreError.InvalidCspNonce => {
+            assert(false)
+            HemeApp.new(HemeConfig.default("fallback2", "1.0.0"))?
+        }
+    }
+    close_heme_app(move tmp_rl)
+    assert(rl_rejected)
+
+    // 1c. Invalid CSP nonce (contains quote/semicolon) rejected inside HemeApp.new
+    let cspcfg = HemeConfig.default("Bad CSP", "2.0.0")
+    cspcfg.csp_nonce = "abc'; script-src *"
+    let csp_rejected = false
+    let tmp_csp = HemeApp.new(move cspcfg) catch {
+        CoreError.InvalidCspNonce => {
+            csp_rejected = true
+            HemeApp.new(HemeConfig.default("fallback3", "1.0.0"))?
+        }
+        CoreError.MetricsInitFailed | CoreError.DiDuplicateService | CoreError.DiUnknownService | CoreError.DiCircularDependency | CoreError.UnsafeProdConfig | CoreError.InvalidRateLimit | CoreError.InvalidCorsConfig => {
+            assert(false)
+            HemeApp.new(HemeConfig.default("fallback3", "1.0.0"))?
+        }
+    }
+    close_heme_app(move tmp_csp)
+    assert(csp_rejected)
+
+    // 2. Circular DI graph rejected with exact DiCircularDependency error
+    let dcfg = HemeConfig.default("Cycle API", "2.0.0")
+    let dapp = HemeApp.new(move dcfg)?
+    let da: Vec<str> = Vec.new()
+    da.push("b")
+    let db: Vec<str> = Vec.new()
+    db.push("a")
+    dapp.di.register("a", .Singleton, move da) catch {
+        DiError.DuplicateService | DiError.UnknownService | DiError.CircularDependency => { assert(false) }
+    }
+    dapp.di.register("b", .Singleton, move db) catch {
+        DiError.DuplicateService | DiError.UnknownService | DiError.CircularDependency => { assert(false) }
+    }
+    let cycle_rejected = false
+    let _ = dapp.boot_check() catch {
+        CoreError.DiCircularDependency => {
+            cycle_rejected = true
+            Vec<str>.new()
+        }
+        CoreError.MetricsInitFailed | CoreError.DiDuplicateService | CoreError.DiUnknownService | CoreError.UnsafeProdConfig | CoreError.InvalidRateLimit | CoreError.InvalidCorsConfig | CoreError.InvalidCspNonce => {
+            assert(false)
+            Vec<str>.new()
+        }
+    }
+    close_heme_app(move dapp)
+    assert(cycle_rejected)
+
+    // 3. OpenAPI grouped paths (GET + DELETE same path), $ref schema, HTML-escaped /docs, 405 Allow, u64 overflow
+    let scfg = HemeConfig.default("Spec <script>API</script>", "2.0.0")
+    scfg.port = 9090u16
+    scfg.is_prod = true
+    scfg.cors_origin = "https://safe.example"
+    let sapp = HemeApp.new(move scfg)?
+    let props: Vec<SchemaProperty> = Vec.new()
+    props.push(SchemaProperty { name: "id", schema_type: .Integer, format: "int64", required: true, description: "Item ID" })
+    sapp.schema(SchemaDef { name: "Item", properties: move props })
+    let op_get = OpenApiOperation {
+        method: "get",
+        path: "/api/v1/items/{id}",
+        operation_id: "item.get",
+        summary: "Get item",
+        tag: "items",
+        params: Vec.new(),
+        request_schema: "",
+        response_status: 200u16,
+        response_schema: "Item",
+        security_scheme: "",
+    }
+    let op_del = OpenApiOperation {
+        method: "delete",
+        path: "/api/v1/items/{id}",
+        operation_id: "item.delete",
+        summary: "Delete item",
+        tag: "items",
+        params: Vec.new(),
+        request_schema: "",
+        response_status: 200u16,
+        response_schema: "",
+        security_scheme: "",
+    }
+    sapp.route_spec(http.Method.Get, "/api/v1/items/{id}", ROUTE_ITEM_GET, move op_get)
+    sapp.route_spec(http.Method.Delete, "/api/v1/items/{id}", ROUTE_ADMIN_ONLY, move op_del)
+    // Verify HemeApp.finalize_response_at never traps on reversed clock
+    let skew_resp = sapp.finalize_response_at(5_000_000u64, 1_000_000u64, json_ok("{\"ok\":true}"))
+    assert(skew_resp.status == 200u16)
+    assert(skew_resp.header("Strict-Transport-Security") is .Some(_))
+    assert(skew_resp.header("Vary") is .Some("Origin"))
+    let rbac = RbacPolicy.new()
+
+    provide { LiveHemeRuntime(move sapp), AuthCtxImpl(move rbac), DemoApp } {
+        let spec = http.call(http.Method.Get, "/openapi.json")
+        assert(spec.status == 200u16)
+        let spec_txt = resp_body_str(spec)?
+        assert(spec_txt.contains("#/components/schemas/Item"))
+        assert(spec_txt.contains("http://127.0.0.1:9090"))
+        assert(spec_txt.contains("\"get\":") && spec_txt.contains("\"delete\":"))
+        let _decoded = std.json.decode<std.json.Value>(spec_txt)?
+
+        // /docs HTML-escapes title (no raw <script> tag!)
+        let docs = http.call(http.Method.Get, "/docs")
+        assert(docs.status == 200u16)
+        let docs_txt = resp_body_str(docs)?
+        assert(!docs_txt.contains("<script>"))
+        assert(docs_txt.contains("&lt;script&gt;"))
+
+        // 405 Method Not Allowed preserves Allow header and includes request path in instance
+        let m405 = http.call(http.Method.Post, "/healthz")
+        assert(m405.status == 405u16)
+        assert(m405.header("Allow") is .Some(_))
+        let m405_txt = resp_body_str(m405)?
+        assert(m405_txt.contains("Method Not Allowed"))
+        assert(m405_txt.contains("/healthz"))
+
+        // u64 overflow in path param returns 400
+        let ovf = http.call(http.Method.Get, "/api/v1/items/99999999999999999999999999")
+        assert(ovf.status == 400u16)
+        assert(resp_body_str(ovf)?.contains("Overflow"))
+    }
+
+    // 4. esc_json control-char escaping round-trips through std.json.decode
+    let ctrl_bytes = std.bytes.Bytes.with_capacity(8)
+    ctrl_bytes.push_byte('a')
+    ctrl_bytes.push_byte(0x01u8)
+    ctrl_bytes.push_byte('\t')
+    ctrl_bytes.push_byte('\n')
+    ctrl_bytes.push_byte('"')
+    ctrl_bytes.push_byte('\\')
+    ctrl_bytes.push_byte('z')
+    let raw_ctrl = ctrl_bytes.to_str()?
+    let p_resp = problem(400u16, ProblemArgs { problem_type: "https://heme.dev/errors/bad", title: "Bad", detail: raw_ctrl, instance: "/test" })
+    let p_txt = resp_body_str(p_resp)?
+    assert(p_txt.contains("\\u0001"))
+    assert(p_txt.contains("\\t"))
+    assert(p_txt.contains("\\n"))
+    let _parsed_prob = std.json.decode<std.json.Value>(p_txt)?
+
+    // 5. Control byte 0x07 in cors_origin rejected
+    let bad_cb = std.bytes.Bytes.with_capacity(20)
+    let bad_p: [u8] = "https://a.example"
+    for b in bad_p { bad_cb.push_byte(b) }
+    bad_cb.push_byte(7u8)
+    let bad_c = HemeConfig.default("Ctrl CORS", "2.0.0")
+    bad_c.cors_origin = bad_cb.to_str()?
+    let ctrl_rejected = false
+    let tmp_ctrl = HemeApp.new(move bad_c) catch {
+        CoreError.InvalidCorsConfig => {
+            ctrl_rejected = true
+            HemeApp.new(HemeConfig.default("fallback4", "1.0.0"))?
+        }
+        CoreError.MetricsInitFailed | CoreError.DiDuplicateService | CoreError.DiUnknownService | CoreError.DiCircularDependency | CoreError.UnsafeProdConfig | CoreError.InvalidRateLimit | CoreError.InvalidCspNonce => {
+            assert(false)
+            HemeApp.new(HemeConfig.default("fallback4", "1.0.0"))?
+        }
+    }
+    close_heme_app(move tmp_ctrl)
+    assert(ctrl_rejected)
+
+    // 6. Vary: Origin exact multi-line token matching (no substring bug, preserves prior Vary, no duplicate)
+    let vcfg = HemeConfig.default("Vary API", "2.0.0")
+    vcfg.cors_origin = "https://ok.example"
+    let vapp = HemeApp.new(move vcfg)?
+    let vr1 = vapp.with_security_headers(json_ok("{\"a\":1}").with_header("Vary", "X-Origin"))
+    assert(vr1.headers.contains("Vary: X-Origin\r\n"))
+    assert(vr1.headers.contains("Vary: Origin\r\n"))
+    let vr2 = vapp.with_security_headers(json_ok("{\"a\":1}").with_header("Vary", "origin"))
+    assert(vr2.headers.contains("Vary: origin\r\n"))
+    assert(!vr2.headers.contains("Vary: Origin\r\n"))
+    let vr3 = vapp.with_security_headers(
+        json_ok("{\"a\":1}").with_added_header("Vary", "Accept-Encoding").with_added_header("Vary", "Origin")
+    )
+    assert(vr3.headers.contains("Vary: Accept-Encoding\r\n"))
+    assert(vr3.headers.contains("Vary: Origin\r\n"))
+    close_heme_app(move vapp)
+    let pair = vr3.headers.split_once("Vary: Origin\r\n")?
+    assert(!pair.after.contains("Vary: Origin\r\n"))
+
+    // 7. render_docs_html rejects javascript:, data:, //host, /\host, and /\t/host bypasses
+    assert(!render_docs_html("API", "javascript:alert(1)").contains("href="))
+    assert(!render_docs_html("API", "data:text/html,hi").contains("href="))
+    assert(!render_docs_html("API", "//evil.com").contains("href="))
+    assert(!render_docs_html("API", "/\\evil.com").contains("href="))
+    let tab_url = std.bytes.Bytes.with_capacity(12)
+    let tp1: [u8] = "/"
+    tab_url.push_byte(tp1[0])
+    tab_url.push_byte('\t')
+    let tp2: [u8] = "/evil.com"
+    for b in tp2 { tab_url.push_byte(b) }
+    assert(!render_docs_html("API", tab_url.to_str()?).contains("href="))
+    assert(render_docs_html("API", "/openapi.json").contains("href=\"/openapi.json\""))
+
+    // 8. OpenApiSpec.to_json deduplicates case-folded methods, custom ProblemDetails, emits param description & RFC 6901 §6 $ref
+    let oa = OpenApiSpec.new("Dedup", "1.0.0", "https://api.example")
+    let cp: Vec<SchemaProperty> = Vec.new()
+    cp.push(SchemaProperty { name: "msg", schema_type: .String, format: "", required: true, description: "Message" })
+    oa.add_schema(SchemaDef { name: "ProblemDetails", properties: move cp })
+    let ep: Vec<SchemaProperty> = Vec.new()
+    ep.push(SchemaProperty { name: "ok", schema_type: .Boolean, format: "", required: true, description: "OK" })
+    oa.add_schema(SchemaDef { name: "a/b~c [café]", properties: move ep })
+    let ps: Vec<OpenApiParam> = Vec.new()
+    ps.push(OpenApiParam { name: "q", location: .Query, schema_type: .String, required: false, description: "Search query" })
+    oa.add_operation(OpenApiOperation {
+        method: "GET",
+        path: "/search",
+        operation_id: "search.first",
+        summary: "Search",
+        tag: "s",
+        params: move ps,
+        request_schema: "",
+        response_status: 200u16,
+        response_schema: "a/b~c [café]",
+        security_scheme: "",
+    })
+    oa.add_operation(OpenApiOperation {
+        method: "get",
+        path: "/search",
+        operation_id: "search.dup",
+        summary: "Dup",
+        tag: "s",
+        params: Vec.new(),
+        request_schema: "",
+        response_status: 200u16,
+        response_schema: "",
+        security_scheme: "",
+    })
+    let oa_json = oa.to_json()
+    assert(oa_json.contains("\"description\":\"Search query\""))
+    assert(oa_json.contains("#/components/schemas/a~1b~0c%20%5Bcaf%C3%A9%5D"))
+    assert(!oa_json.contains("search.dup"))
+    let _oa_parsed = std.json.decode<std.json.Value>(oa_json)?
 }

@@ -13,11 +13,19 @@ pub const SYS_DOCS: u32 = 90005u32
 @derive(Copy, Eq, Show)
 pub enum CoreError {
     MetricsInitFailed
-    DiValidationFailed
+    DiDuplicateService
+    DiUnknownService
+    DiCircularDependency
     UnsafeProdConfig
+    InvalidRateLimit
+    InvalidCorsConfig
+    InvalidCspNonce
 }
 
 /// Framework runtime configuration with safe defaults.
+/// - `server_url`: if empty, derived automatically from `port` (`http://127.0.0.1:${port}`).
+/// - `rate_per_sec`: `0` disables rate limiting (`unlimited()`); when `> 0`, `rate_burst` must be `> 0`.
+/// - `csp_nonce`: optional per-boot nonce (strictly `[A-Za-z0-9+/=_-]`); rejected if invalid.
 pub struct HemeConfig {
     pub service_name: str
     pub version: str
@@ -37,7 +45,7 @@ pub fn HemeConfig.default(service_name: str, version: str) -> HemeConfig {
     HemeConfig {
         service_name: service_name.clone(),
         version: version.clone(),
-        server_url: "http://127.0.0.1:8080",
+        server_url: "",
         port: 8080u16,
         is_prod: false,
         enable_docs: true,
@@ -72,8 +80,137 @@ pub struct HemeApp {
     pub routes: Vec<HemeRoute>
 }
 
-/// Initializes a new `HemeApp` with Blood Prometheus metrics and atomic rate limiting.
+fn trim_ows(s: str) -> str {
+    let raw: [u8] = s
+    let start: u64 = 0u64
+    let end: u64 = raw.len()
+    while start < end && (raw[start] == ' ' || raw[start] == '\t') {
+        start += 1u64
+    }
+    while end > start && (raw[end - 1u64] == ' ' || raw[end - 1u64] == '\t') {
+        end -= 1u64
+    }
+    if start == 0u64 && end == raw.len() {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(raw[i])
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+fn has_header_ctrl(s: str) -> bool {
+    let raw: [u8] = s
+    for b in raw {
+        if (b < 0x20u8 && b != '\t') || b == 0x7Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+fn eq_ci_ascii(a: [u8], start: u64, end: u64, want_lower: [u8]) -> bool {
+    if end - start != want_lower.len() {
+        return false
+    }
+    for i in 0..want_lower.len() {
+        let c = a[start + i]
+        let lc = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lc != want_lower[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn has_vary_origin_token(raw: [u8], start: u64, end: u64) -> bool {
+    let want: [u8] = "origin"
+    let pos = start
+    while pos <= end {
+        let comma = pos
+        while comma < end && raw[comma] != ',' {
+            comma += 1u64
+        }
+        let s = pos
+        let e = comma
+        while s < e && (raw[s] == ' ' || raw[s] == '\t') { s += 1u64 }
+        while e > s && (raw[e - 1u64] == ' ' || raw[e - 1u64] == '\t') { e -= 1u64 }
+        if eq_ci_ascii(raw, s, e, want) {
+            return true
+        }
+        if comma == end {
+            break
+        }
+        pos = comma + 1u64
+    }
+    false
+}
+
+fn headers_have_vary_origin(headers_block: str) -> bool {
+    let raw: [u8] = headers_block
+    let vary_name: [u8] = "vary"
+    let pos: u64 = 0u64
+    while pos < raw.len() {
+        let line_end = pos
+        while line_end < raw.len() && raw[line_end] != '\n' {
+            line_end += 1u64
+        }
+        let eff_end = if line_end > pos && raw[line_end - 1u64] == '\r' { line_end - 1u64 } else { line_end }
+        let colon = pos
+        while colon < eff_end && raw[colon] != ':' {
+            colon += 1u64
+        }
+        if colon < eff_end && eq_ci_ascii(raw, pos, colon, vary_name) {
+            if has_vary_origin_token(raw, colon + 1u64, eff_end) {
+                return true
+            }
+        }
+        pos = line_end + 1u64
+    }
+    false
+}
+
+fn is_valid_csp_nonce(s: str) -> bool {
+    let raw: [u8] = s
+    for b in raw {
+        let ok = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '+' || b == '/' || b == '=' || b == '_' || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+fn validate_config(cfg: HemeConfig) fails { CoreError } {
+    if cfg.rate_per_sec > 0u64 && cfg.rate_burst == 0u64 {
+        fail .InvalidRateLimit
+    }
+    if has_header_ctrl(cfg.cors_origin) {
+        fail .InvalidCorsConfig
+    }
+    let origin = trim_ows(cfg.cors_origin)
+    if cfg.is_prod && origin == "*" {
+        fail .UnsafeProdConfig
+    }
+    if !is_valid_csp_nonce(cfg.csp_nonce) {
+        fail .InvalidCspNonce
+    }
+}
+
+/// Initializes a new `HemeApp` with Blood Prometheus metrics, atomic rate limiting,
+/// and strict boot-time config validation.
 pub fn HemeApp.new(move config: HemeConfig) -> HemeApp fails { CoreError } {
+    validate_config(config)?
+    let norm_origin = trim_ows(config.cors_origin)
+    let resolved_url = if config.server_url.len() > 0u64 {
+        config.server_url.clone()
+    } else {
+        "http://127.0.0.1:${config.port}"
+    }
     let reg = metrics.Registry.new()
     errdefer metrics.Registry.close(move reg)
     let buckets: [f64; 8] = [0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 50.0, 250.0]
@@ -98,11 +235,24 @@ pub fn HemeApp.new(move config: HemeConfig) -> HemeApp fails { CoreError } {
     } else {
         ratelimit.Config.per_second(config.rate_per_sec, config.rate_burst)
     }
-    let spec = OpenApiSpec.new(config.service_name, config.version, config.server_url)
+    let spec = OpenApiSpec.new(config.service_name, config.version, resolved_url)
     spec.has_bearer_auth = true
     let sec = SecurityHeaders.default(config.csp_nonce)
+    let final_cfg = HemeConfig {
+        service_name: config.service_name,
+        version: config.version,
+        server_url: resolved_url,
+        port: config.port,
+        is_prod: config.is_prod,
+        enable_docs: config.enable_docs,
+        ready: config.ready,
+        rate_per_sec: config.rate_per_sec,
+        rate_burst: config.rate_burst,
+        csp_nonce: config.csp_nonce,
+        cors_origin: norm_origin,
+    }
     HemeApp {
-        config,
+        config: move final_cfg,
         limiter: ratelimit.AtomicLimiter.new(rl_cfg),
         metrics_reg: reg,
         req_counter: req_c,
@@ -126,11 +276,23 @@ pub fn close_heme_app(move app: HemeApp) {
     metrics.Registry.close(move metrics_reg)
 }
 
+/// Validates boot invariants: config checks + DI cycle check (returning topological boot order).
+pub fn HemeApp.boot_check(app: HemeApp) -> Vec<str> fails { CoreError } {
+    validate_config(app.config)?
+    let order = app.di.resolve_boot_order() catch {
+        DiError.DuplicateService => { fail .DiDuplicateService }
+        DiError.UnknownService => { fail .DiUnknownService }
+        DiError.CircularDependency => { fail .DiCircularDependency }
+    }
+    order
+}
+
 /// Ambient framework runtime service wired into `http.App` layers via `provide`.
 pub service HemeRuntime {
     fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict }
     fn prelude(req: http.Request, now_ns: u64) -> Option<http.Response>
     fn finalize(start_ns: u64, move resp: http.Response) -> http.Response
+    fn finalize_at(start_ns: u64, end_ns: u64, move resp: http.Response) -> http.Response
 }
 
 /// Default live `HemeRuntime` layer backed by a `HemeApp` instance (auto-closed on exit).
@@ -149,19 +311,9 @@ pub layer LiveHemeRuntime(move app: HemeApp): HemeRuntime {
     fn finalize(start_ns: u64, move resp: http.Response) -> http.Response {
         app.finalize_response(start_ns, move resp)
     }
-}
-
-/// Validates boot invariants: DI cycle check (returning topological boot order) and strict prod config guards.
-pub fn HemeApp.boot_check(app: HemeApp) -> Vec<str> fails { CoreError } {
-    let order = app.di.resolve_boot_order() catch {
-        DiError.DuplicateService | DiError.UnknownService | DiError.CircularDependency => {
-            fail .DiValidationFailed
-        }
+    fn finalize_at(start_ns: u64, end_ns: u64, move resp: http.Response) -> http.Response {
+        app.finalize_response_at(start_ns, end_ns, move resp)
     }
-    if app.config.is_prod && app.config.cors_origin == "*" {
-        fail .UnsafeProdConfig
-    }
-    order
 }
 
 /// Registers built-in system routes (`/healthz`, `/readyz`, `/metrics`, `/openapi.json`, `/docs`).
@@ -184,7 +336,9 @@ fn method_str(m: http.Method) -> str {
         .Delete => "delete"
         .Head => "head"
         .Options => "options"
-        _ => "get"
+        .Connect => "connect"
+        .Trace => "trace"
+        .Query => "query"
     }
 }
 
@@ -215,23 +369,87 @@ pub fn HemeApp.route(
     app.openapi.add_operation(move op)
 }
 
-/// Escapes minimal JSON string characters (`"`, `\`, `\r`, `\n`).
+/// Declares an application route with explicit OpenAPI 3.1 `$ref` request/response schemas.
+pub fn HemeApp.route_spec(
+    mut app: HemeApp,
+    method: http.Method,
+    path: str,
+    id: u32,
+    move op: OpenApiOperation,
+) {
+    app.routes.push(HemeRoute { method, path: path.clone(), id })
+    app.openapi.add_operation(move op)
+}
+
+/// Registers a reusable OpenAPI 3.1 component schema (`#/components/schemas/{name}`).
+pub fn HemeApp.schema(mut app: HemeApp, move def: SchemaDef) {
+    app.openapi.add_schema(move def)
+}
+
+fn hex_char(n: u8) -> str {
+    let digits: [u8; 16] = ['0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f']
+    let b = std.bytes.Bytes.with_capacity(1)
+    b.push_byte(digits[(n & 0x0F).to_u64()])
+    b.to_str() catch { std.Malformed { .. } => "0" }
+}
+
+/// Escapes JSON string characters per RFC 8259 (`"`, `\`, `\b`, `\f`, `\n`, `\r`, `\t`, and `0x00..=0x1F`).
 fn esc_json(s: str) -> str {
     let raw: [u8] = s
     let out = ""
-    for b in raw {
-        if b == '"' { out.push("\\\"") }
-        else if b == '\\' { out.push("\\\\") }
-        else if b == '\r' { out.push("\\r") }
-        else if b == '\n' { out.push("\\n") }
-        else {
-            let tmp = std.bytes.Bytes.with_capacity(1)
-            tmp.push_byte(b)
-            let ch = tmp.to_str() catch { std.Malformed { .. } => "?" }
-            out.push(ch)
+    let run_start: u64 = 0u64
+    for i in 0..raw.len() {
+        let b = raw[i]
+        let esc_opt: Option<str> = if b == '"' { .Some("\\\"") }
+            else if b == '\\' { .Some("\\\\") }
+            else if b == 8u8 { .Some("\\b") }
+            else if b == 12u8 { .Some("\\f") }
+            else if b == '\n' { .Some("\\n") }
+            else if b == '\r' { .Some("\\r") }
+            else if b == '\t' { .Some("\\t") }
+            else if b < 0x20u8 {
+                let hi = hex_char((b >> 4) & 0x0F)
+                let lo = hex_char(b & 0x0F)
+                .Some("\\u00${hi}${lo}")
+            }
+            else { .None }
+        if esc_opt is .Some(rep) {
+            if i > run_start {
+                let chunk = std.bytes.Bytes.with_capacity(i - run_start)
+                for j in run_start..i {
+                    chunk.push_byte(raw[j])
+                }
+                let s_part = chunk.to_str() catch { std.Malformed { .. } => "\\uFFFD" }
+                out.push(s_part)
+            }
+            out.push(rep)
+            run_start = i + 1u64
         }
     }
+    if raw.len() > run_start {
+        if run_start == 0u64 {
+            return s.clone()
+        }
+        let tail = std.bytes.Bytes.with_capacity(raw.len() - run_start)
+        for j in run_start..raw.len() {
+            tail.push_byte(raw[j])
+        }
+        let t_part = tail.to_str() catch { std.Malformed { .. } => "\\uFFFD" }
+        out.push(t_part)
+    }
     out
+}
+
+fn req_path_str(req: http.Request) -> str {
+    if req.pattern.len() > 0u64 {
+        return req.pattern.clone()
+    }
+    let raw = req.path()
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        b.push_byte(raw[i])
+    }
+    b.to_str() catch { std.Malformed { .. } => "/" }
 }
 
 /// Builds a `200 OK` JSON response.
@@ -319,27 +537,61 @@ pub fn param_u64(req: http.Request, idx: u64, name: str, instance: str) -> Resul
     .Ok(acc)
 }
 
-/// Attaches `heme/middleware` security headers (and configured CORS origin) to `resp`.
+/// Attaches `heme/middleware` security headers (plus HSTS in prod and merged `Vary: Origin` for CORS).
 pub fn HemeApp.with_security_headers(app: HemeApp, move resp: http.Response) -> http.Response {
     let r = move resp
     r = r.with_header("X-Content-Type-Options", "nosniff")
     r = r.with_header("X-Frame-Options", app.security.frame_options)
     r = r.with_header("Referrer-Policy", app.security.referrer_policy)
     r = r.with_header("Permissions-Policy", app.security.permissions_policy)
+    if app.config.is_prod && app.security.hsts_max_age > 0u64 {
+        let hsts = if app.security.include_subdomains {
+            "max-age=${app.security.hsts_max_age}; includeSubDomains"
+        } else {
+            "max-age=${app.security.hsts_max_age}"
+        }
+        r = r.with_header("Strict-Transport-Security", hsts)
+    }
     if app.security.csp.len() > 0u64 {
         r = r.with_header("Content-Security-Policy", app.security.csp)
     }
     if app.config.cors_origin.len() > 0u64 {
         r = r.with_header("Access-Control-Allow-Origin", app.config.cors_origin)
-        r = r.with_header("Vary", "Origin")
+        if !headers_have_vary_origin(r.headers) {
+            r = r.with_added_header("Vary", "Origin")
+        }
     }
     r
 }
 
-/// Runs rate limiting (via Blood `ratelimit.AtomicLimiter`), unmatched 404/405 handling,
-/// and built-in system routes (`/healthz`, `/readyz`, `/metrics`, `/openapi.json`, `/docs`).
-/// Returns `Some(Response)` when the request is already handled; `None` proceeds to user handlers.
+/// Runs matched system probes (`/healthz`, `/readyz`, `/metrics`) BEFORE rate limiting so
+/// noisy clients cannot trip K8s liveness/readiness or blind Prometheus scrapes. Then enforces
+/// rate limiting (`429` + `Retry-After`) across ALL other requests including unmatched `404`/`405`,
+/// preserves `Allow` on `405`, and serves `/openapi.json` + `/docs`.
 pub fn HemeApp.handle_prelude(app: HemeApp, req: http.Request, now_ns: u64) -> Option<http.Response> {
+    let inst = req_path_str(req)
+
+    if req.match_status == 200u16 {
+        match req.route_id {
+            SYS_HEALTHZ => {
+                let svc = esc_json(app.config.service_name)
+                let ver = esc_json(app.config.version)
+                return .Some(json_ok("{\"status\":\"ok\",\"service\":\"${svc}\",\"version\":\"${ver}\"}"))
+            }
+            SYS_READYZ => {
+                if app.config.ready {
+                    return .Some(json_ok("{\"ready\":true}"))
+                }
+                return .Some(json_status(503u16, "{\"ready\":false}"))
+            }
+            SYS_METRICS => {
+                let body = app.metrics_reg.export_prometheus()
+                return .Some(http.Response.text(200u16, move body).with_content_type("text/plain; version=0.0.4; charset=utf-8"))
+            }
+            _ => {}
+        }
+    }
+
     let decision = app.limiter.check(now_ns)
     match decision {
         .Allowed => {}
@@ -350,12 +602,13 @@ pub fn HemeApp.handle_prelude(app: HemeApp, req: http.Request, now_ns: u64) -> O
             } else {
                 (retry_after_ns - 1u64) / ratelimit.NS_PER_SEC + 1u64
             }
-            let resp = problem(429u16, ProblemArgs { problem_type: "https://heme.dev/errors/rate-limited", title: "Too Many Requests", detail: "Rate limit exceeded", instance: req.pattern.clone() })
+            let resp = problem(429u16, ProblemArgs { problem_type: "https://heme.dev/errors/rate-limited", title: "Too Many Requests", detail: "Rate limit exceeded", instance: inst })
             return .Some(resp.with_header("Retry-After", "${secs}"))
         }
         .ExceedsBurst => {
             app.rl_counter.inc()
-            return .Some(problem(429u16, ProblemArgs { problem_type: "https://heme.dev/errors/rate-limited", title: "Too Many Requests", detail: "Request exceeds burst limit", instance: req.pattern.clone() }))
+            let resp = problem(429u16, ProblemArgs { problem_type: "https://heme.dev/errors/rate-limited", title: "Too Many Requests", detail: "Request exceeds burst limit", instance: inst })
+            return .Some(resp.with_header("Retry-After", "1"))
         }
     }
 
@@ -363,29 +616,23 @@ pub fn HemeApp.handle_prelude(app: HemeApp, req: http.Request, now_ns: u64) -> O
         .Some(unmatched) => {
             let st = unmatched.status
             let title = if st == 405u16 { "Method Not Allowed" } else { "Not Found" }
-            let resp = problem(st, ProblemArgs { problem_type: "https://heme.dev/errors/http-${st}", title: title.clone(), detail: title, instance: "" })
+            let resp = problem(st, ProblemArgs { problem_type: "https://heme.dev/errors/http-${st}", title: title.clone(), detail: title, instance: inst })
+            if st == 405u16 {
+                match unmatched.header("Allow") {
+                    .Some(allow_hdr) => { resp = resp.with_header("Allow", allow_hdr) }
+                    .None => {
+                        if req.allow.len() > 0u64 {
+                            resp = resp.with_header("Allow", req.allow)
+                        }
+                    }
+                }
+            }
             return .Some(resp)
         }
         .None => {}
     }
 
     match req.route_id {
-        SYS_HEALTHZ => {
-            let svc = esc_json(app.config.service_name)
-            let ver = esc_json(app.config.version)
-            .Some(json_ok("{\"status\":\"ok\",\"service\":\"${svc}\",\"version\":\"${ver}\"}"))
-        }
-        SYS_READYZ => {
-            if app.config.ready {
-                .Some(json_ok("{\"ready\":true}"))
-            } else {
-                .Some(json_status(503u16, "{\"ready\":false}"))
-            }
-        }
-        SYS_METRICS => {
-            let body = app.metrics_reg.export_prometheus()
-            .Some(http.Response.text(200u16, move body).with_content_type("text/plain; version=0.0.4; charset=utf-8"))
-        }
         SYS_OPENAPI => .Some(json_ok(app.openapi.to_json())),
         SYS_DOCS => {
             let html_doc = render_docs_html(app.config.service_name, "/openapi.json")
@@ -395,14 +642,19 @@ pub fn HemeApp.handle_prelude(app: HemeApp, req: http.Request, now_ns: u64) -> O
     }
 }
 
-/// Records Prometheus request metrics & latency, then attaches security headers.
-pub fn HemeApp.finalize_response(app: HemeApp, start_ns: u64, move resp: http.Response) -> http.Response {
+/// Deterministic latency finalizer (uses saturating subtraction so clock skew never traps).
+pub fn HemeApp.finalize_response_at(app: HemeApp, start_ns: u64, end_ns: u64, move resp: http.Response) -> http.Response {
     app.req_counter.inc()
     if resp.status >= 400u16 {
         app.err_counter.inc()
     }
-    let elapsed_ns = std.perf.now_ns() - start_ns
+    let elapsed_ns = std.u64.saturating_sub(end_ns, start_ns)
     let elapsed_ms = elapsed_ns.to_f64() / 1_000_000.0
     app.latency_ms.observe(elapsed_ms)
     app.with_security_headers(move resp)
+}
+
+/// Records Prometheus request metrics & latency using `std.perf.now_ns()`, then attaches security headers.
+pub fn HemeApp.finalize_response(app: HemeApp, start_ns: u64, move resp: http.Response) -> http.Response {
+    app.finalize_response_at(start_ns, std.perf.now_ns(), move resp)
 }
