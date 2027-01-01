@@ -103,7 +103,6 @@ jobs:
                   "packages/*",
               ]
               grants: [
-                  Grant { via: ["pg", "tls"], source: .Blood, caps: [.Fs] },
                   Grant { via: ["pg", "tls.io"], source: .Blood, caps: [.Fs, .Net] },
                   Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] },
               ]

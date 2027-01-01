@@ -248,7 +248,7 @@ jobs:
           if subprocess.call(["which", "php"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
               os.makedirs("/tmp/bench/php", exist_ok=True)
               with open("/tmp/bench/php/index.php", "w") as f:
-                  f.write('<?php header("Content-Type: application/json"); echo json_encode(["status"=>"ok","service"=>"heme v1.1 Live API","version":"1.1.0"]);')
+                  f.write('<?php header("Content-Type: application/json"); echo json_encode(["status"=>"ok","service"=>"heme v1.1 Live API","version"=>"1.1.0"]);')
               targets.append({
                   "name": "PHP built-in CLI (NOT Laravel/FPM)",
                   "model": "single-process php -S dev server",
