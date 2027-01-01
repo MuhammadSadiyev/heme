@@ -1,0 +1,1946 @@
+// heme v1.3.0 `heme_auth` — full-stack identity & access module built directly ON TOP of
+// Blood `sql` + `jwt` (pure) + `std.crypto.aes_gcm_*` and `heme` `kdf`, `password`, `totp`,
+// `oauth`, `session`, `heme_data`. Zero C/C++/Rust FFI (`caps: [Clock, Random]`,
+// `sql.sqlite` isolated to `test_deps`).
+namespace heme_auth
+
+const MAX_PASSWORD_BYTES: u64 = 1024u64
+const HEX_TOKEN_LEN: u64 = 64u64
+
+/// Errors returned by `heme_auth` operations.
+@derive(Eq, Show)
+pub enum AuthError {
+    Data(heme_data.DataError)
+    Sql(sql.Error)
+    Kdf(KdfError)
+    Password(PasswordError)
+    Totp(TotpError)
+    OAuth(OAuthError)
+    Session(SessionError)
+    Jwt(jwt.Error)
+    Os(std.os.Errno)
+    CryptoError
+    InvalidEmail
+    WeakPassword
+    EmailTaken
+    InvalidSlug
+    SlugTaken
+    InvalidOrgName
+    OrgNotFound
+    InvalidRole
+    AlreadyMember
+    InvalidCredentials
+    UserNotFound
+    UserDisabled
+    EmailNotVerified
+    PermissionDenied
+    InvalidToken
+    TokenExpiredOrUsed
+    TotpNotEnrolled
+    TotpAlreadyEnabled
+    InvalidTotpCode
+    TotpReplay
+    InvalidRecoveryCode
+    InvalidSecret
+    InvalidScope
+    InvalidLimit
+    InvalidAction
+    InvalidUserAgent
+    InvalidTtl
+    InvalidClaim
+    InvalidOAuthUrl
+    InvalidOAuthClient
+    SessionExpired
+    Overflow
+    UnsupportedDialect
+}
+
+/// Authenticated user summary (never contains `password_phc` or token hashes).
+@derive(Eq, Show)
+pub struct AuthUser {
+    pub id: i64
+    pub tenant_id: i64
+    pub email: str
+    pub role: str
+    pub email_verified: bool
+    pub disabled: bool
+}
+
+/// Result of password authentication.
+@derive(Eq, Show)
+pub struct LoginOutcome {
+    pub user: AuthUser
+    pub needs_rehash: bool
+    pub totp_required: bool
+}
+
+/// Parameters for `register_user`.
+pub struct RegisterArgs {
+    pub email: str
+    pub password: str
+    pub role: str
+    pub policy: PasswordPolicy
+    pub kdf_cfg: Argon2idConfig
+    pub now_secs: i64
+}
+
+/// Newly issued signed cookie session (intentionally omits `Show` to avoid leaking secrets).
+@derive(Eq)
+pub struct SessionIssued {
+    pub cookie_value: str
+    pub expires_at: i64
+}
+
+/// Verified session principal.
+@derive(Eq, Show)
+pub struct SessionInfo {
+    pub user_id: i64
+    pub tenant_id: i64
+    pub email: str
+    pub role: str
+    pub expires_at: i64
+}
+
+/// Active session device summary (never exposes `id_hash`).
+@derive(Eq, Show)
+pub struct SessionSummary {
+    pub created_at: i64
+    pub last_seen_at: i64
+    pub expires_at: i64
+    pub user_agent: str
+}
+
+/// TOTP enrollment payload returned once to the user (intentionally omits `Show`).
+@derive(Eq)
+pub struct TotpEnrollment {
+    pub otpauth_uri: str
+    pub secret_base32: str
+    pub recovery_codes: Vec<str>
+}
+
+/// Issued scoped Personal Access Token (plaintext returned ONCE; intentionally omits `Show`).
+@derive(Eq)
+pub struct ApiTokenIssued {
+    pub id: i64
+    pub token: str
+    pub prefix: str
+    pub expires_at: i64
+}
+
+/// Verified API token principal.
+@derive(Eq, Show)
+pub struct ApiTokenPrincipal {
+    pub token_id: i64
+    pub user_id: i64
+    pub tenant_id: i64
+    pub scopes: str
+}
+
+/// Verified JWT access token principal.
+@derive(Eq, Show)
+pub struct JwtPrincipal {
+    pub user_id: i64
+    pub tenant_id: i64
+    pub jti: str
+    pub exp: i64
+}
+
+/// Built-in OAuth 2.1 / OIDC provider presets.
+@derive(Eq, Show)
+pub enum OAuthProviderPreset {
+    GitHub
+    Google
+    Oidc { auth_endpoint: str, token_endpoint: str }
+}
+
+/// OAuth 2.1 PKCE start payload (intentionally omits `Show` to avoid leaking `code_verifier`).
+@derive(Eq)
+pub struct OAuthStart {
+    pub auth_url: str
+    pub state: str
+    pub nonce: str
+    pub code_verifier: str
+    pub token_endpoint: str
+}
+
+/// Immutable security audit event (never stores secrets or hashes).
+@derive(sql.Row, Eq, Show)
+pub struct AuditEvent {
+    pub id: i64
+    pub actor_user_id: Option<i64>
+    pub action: str
+    pub subject: str
+    pub created_at: i64
+}
+
+@derive(sql.Row, Eq, Show)
+struct UserAuthRow {
+    pub id: i64
+    pub tenant_id: i64
+    pub email: str
+    pub password_phc: str
+    pub email_verified_at: Option<i64>
+    pub disabled_at: Option<i64>
+}
+
+@derive(sql.Row, Eq, Show)
+struct RoleRow {
+    pub role: str
+}
+
+@derive(sql.Row, Eq, Show)
+struct SessionRow {
+    pub user_id: i64
+    pub tenant_id: i64
+    pub last_seen_at: i64
+    pub expires_at: i64
+    pub email: str
+    pub disabled_at: Option<i64>
+    pub role: str
+}
+
+@derive(sql.Row, Eq, Show)
+struct SessionMetaRow {
+    pub created_at: i64
+    pub last_seen_at: i64
+    pub expires_at: i64
+    pub user_agent: str
+}
+
+@derive(sql.Row, Eq, Show)
+struct TotpRow {
+    pub secret_enc: str
+    pub enabled: i64
+    pub last_step: i64
+}
+
+@derive(sql.Row, Eq, Show)
+struct TokenRow {
+    pub user_id: i64
+    pub kind: str
+    pub target_email: str
+    pub role: str
+    pub expires_at: i64
+    pub used_at: Option<i64>
+}
+
+@derive(sql.Row, Eq, Show)
+struct ApiTokenRow {
+    pub id: i64
+    pub user_id: i64
+    pub tenant_id: i64
+    pub secret_hash: str
+    pub scopes: str
+    pub expires_at: i64
+    pub revoked_at: Option<i64>
+    pub disabled_at: Option<i64>
+}
+
+@derive(sql.Row, Eq, Show)
+struct UserMetaRow {
+    pub email: str
+    pub email_verified_at: Option<i64>
+    pub disabled_at: Option<i64>
+}
+
+@derive(sql.Row, Eq, Show)
+struct OrgSlugRow {
+    pub slug: str
+}
+
+@derive(sql.Row, Copy, Eq, Show)
+struct UserStateRow {
+    pub disabled_at: Option<i64>
+}
+
+fn require_tenant_id() -> i64 needs { heme_data.TenantScope } fails { AuthError } {
+    let tid = heme_data.TenantScope.tenant_id()
+    if tid <= 0 { fail .Data(.InvalidTenantId) }
+    tid
+}
+
+fn sha256_hex(s: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(s))
+}
+
+fn hex_encode(buf: [u8]) -> str fails { AuthError } {
+    let out = std.bytes.Bytes.with_capacity(buf.len() * 2u64)
+    let digits: [u8] = "0123456789abcdef"
+    for b in buf {
+        out.push_byte(digits[(b >> 4u8).to_u64()])
+        out.push_byte(digits[(b & 0x0Fu8).to_u64()])
+    }
+    out.to_str() catch { std.Malformed { .. } => { fail .InvalidToken } }
+}
+
+fn random_hex(nbytes: u64) -> str needs { std.sys.Random } fails { AuthError } {
+    let buf = std.sys.Random.bytes(nbytes) catch { e => { fail .Os(e) } }
+    hex_encode(buf)?
+}
+
+fn is_valid_hex_token(raw_token: str) -> bool {
+    let raw: [u8] = raw_token
+    if raw.len() != HEX_TOKEN_LEN { return false }
+    for b in raw {
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+fn checked_add_i64(a: i64, b: i64) -> i64 fails { AuthError } {
+    if b > 0 && a > std.i64.MAX - b { fail .Overflow }
+    if b < 0 && a < std.i64.MIN - b { fail .Overflow }
+    a + b
+}
+
+fn idle_cutoff(now_secs: i64, idle_ttl_secs: i64) -> i64 {
+    if now_secs > std.i64.MIN + idle_ttl_secs { now_secs - idle_ttl_secs } else { std.i64.MIN }
+}
+
+fn encrypt_totp_secret(enc_key: [u8], tid: i64, user_id: i64, secret: [u8]) -> str needs { std.sys.Random } fails { AuthError } {
+    if enc_key.len() != 32u64 { fail .InvalidSecret }
+    let nonce = std.sys.Random.bytes(12u64) catch { e => { fail .Os(e) } }
+    let aad = "heme_totp:${tid}:${user_id}"
+    let sealed = std.bytes.Bytes.with_capacity(secret.len() + 16u64)
+    std.crypto.aes_gcm_seal(enc_key, nonce, aad, secret, mut sealed) catch {
+        _ => { fail .CryptoError }
+    }
+    let nb64 = std.enc.base64_str(nonce, std.enc.Base64.UrlNoPad)
+    let sb64 = std.enc.base64_str(sealed.view_of(), std.enc.Base64.UrlNoPad)
+    "v1:${nb64}:${sb64}"
+}
+
+fn decrypt_totp_secret(enc_key: [u8], tid: i64, user_id: i64, stored: str) -> Vec<u8> fails { AuthError } {
+    if enc_key.len() != 32u64 { fail .InvalidSecret }
+    if !stored.starts_with("v1:") { fail .CryptoError }
+    let rest = stored[3u64..stored.len()]
+    let rb: [u8] = rest
+    let sep = for i in 0u64..rb.len() {
+        if rb[i] == ':' { break i }
+    } else {
+        fail .CryptoError
+    }
+    let nb64 = rest[0u64..sep]
+    let sb64 = rest[(sep + 1u64)..rest.len()]
+    let nonce = std.enc.base64_decode_vec(nb64, std.enc.Base64.UrlNoPad) catch {
+        std.Malformed { .. } => { fail .CryptoError }
+    }
+    if nonce.len() != 12u64 { fail .CryptoError }
+    let sealed = std.enc.base64_decode_vec(sb64, std.enc.Base64.UrlNoPad) catch {
+        std.Malformed { .. } => { fail .CryptoError }
+    }
+    let aad = "heme_totp:${tid}:${user_id}"
+    let plain = std.bytes.Bytes.with_capacity(sealed.len())
+    std.crypto.aes_gcm_open(enc_key, nonce.view_of(), aad, sealed.view_of(), mut plain) catch {
+        _ => { fail .CryptoError }
+    }
+    plain.view_of().to_vec()
+}
+
+/// Returns reversible `heme_auth` schema migrations (versions `1001..=1003`) for SQLite or PostgreSQL.
+/// Uses composite tenant foreign keys `(tenant_id, user_id)` referencing `heme_users(tenant_id, id)`
+/// across every child table, and stores TOTP secrets AES-256-GCM encrypted in `secret_enc`.
+/// Note: on SQLite, enable `PRAGMA foreign_keys = ON` on your connection so cascades are enforced.
+pub fn auth_migrations(dialect: sql.Dialect) -> Vec<heme_data.ReversibleMigration> fails { AuthError } {
+    let pk = match dialect {
+        .Sqlite => "INTEGER PRIMARY KEY AUTOINCREMENT",
+        .Postgres => "BIGSERIAL PRIMARY KEY",
+        .Mysql | .Duckdb => { fail .UnsupportedDialect }
+    }
+    let int_t = match dialect {
+        .Sqlite => "INTEGER",
+        .Postgres => "BIGINT",
+        .Mysql | .Duckdb => { fail .UnsupportedDialect }
+    }
+    let m: Vec<heme_data.ReversibleMigration> = Vec.new()
+    m.push(heme_data.ReversibleMigration {
+        version: 1001,
+        name: "heme_auth_orgs_users_memberships",
+        up: "CREATE TABLE heme_orgs (id ${pk}, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, created_at ${int_t} NOT NULL); CREATE TABLE heme_users (id ${pk}, tenant_id ${int_t} NOT NULL REFERENCES heme_orgs(id) ON DELETE CASCADE, email TEXT NOT NULL, password_phc TEXT NOT NULL, email_verified_at ${int_t}, disabled_at ${int_t}, created_at ${int_t} NOT NULL, updated_at ${int_t} NOT NULL, UNIQUE(tenant_id, email), UNIQUE(tenant_id, id)); CREATE TABLE heme_memberships (id ${pk}, tenant_id ${int_t} NOT NULL REFERENCES heme_orgs(id) ON DELETE CASCADE, user_id ${int_t} NOT NULL, role TEXT NOT NULL, created_at ${int_t} NOT NULL, UNIQUE(tenant_id, user_id), FOREIGN KEY (tenant_id, user_id) REFERENCES heme_users(tenant_id, id) ON DELETE CASCADE); CREATE INDEX idx_heme_memberships_user ON heme_memberships(user_id);",
+        down: "DROP TABLE heme_memberships; DROP TABLE heme_users; DROP TABLE heme_orgs;",
+    })
+    m.push(heme_data.ReversibleMigration {
+        version: 1002,
+        name: "heme_auth_sessions_totp_recovery",
+        up: "CREATE TABLE heme_sessions (id_hash TEXT PRIMARY KEY, tenant_id ${int_t} NOT NULL REFERENCES heme_orgs(id) ON DELETE CASCADE, user_id ${int_t} NOT NULL, created_at ${int_t} NOT NULL, last_seen_at ${int_t} NOT NULL, expires_at ${int_t} NOT NULL, user_agent TEXT NOT NULL, FOREIGN KEY (tenant_id, user_id) REFERENCES heme_users(tenant_id, id) ON DELETE CASCADE); CREATE INDEX idx_heme_sessions_user ON heme_sessions(tenant_id, user_id); CREATE INDEX idx_heme_sessions_exp ON heme_sessions(expires_at); CREATE TABLE heme_totp (tenant_id ${int_t} NOT NULL REFERENCES heme_orgs(id) ON DELETE CASCADE, user_id ${int_t} NOT NULL, secret_enc TEXT NOT NULL, enabled ${int_t} NOT NULL DEFAULT 0, last_step ${int_t} NOT NULL DEFAULT -1, created_at ${int_t} NOT NULL, PRIMARY KEY (tenant_id, user_id), FOREIGN KEY (tenant_id, user_id) REFERENCES heme_users(tenant_id, id) ON DELETE CASCADE); CREATE TABLE heme_recovery_codes (id ${pk}, tenant_id ${int_t} NOT NULL REFERENCES heme_orgs(id) ON DELETE CASCADE, user_id ${int_t} NOT NULL, code_hash TEXT NOT NULL, used_at ${int_t}, UNIQUE(tenant_id, user_id, code_hash), FOREIGN KEY (tenant_id, user_id) REFERENCES heme_users(tenant_id, id) ON DELETE CASCADE);",
+        down: "DROP TABLE heme_recovery_codes; DROP TABLE heme_totp; DROP TABLE heme_sessions;",
+    })
+    m.push(heme_data.ReversibleMigration {
+        version: 1003,
+        name: "heme_auth_tokens_api_audit",
+        up: "CREATE TABLE heme_tokens (token_hash TEXT PRIMARY KEY, tenant_id ${int_t} NOT NULL REFERENCES heme_orgs(id) ON DELETE CASCADE, user_id ${int_t} NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('email_verify', 'password_reset', 'org_invite')), target_email TEXT NOT NULL, role TEXT NOT NULL, expires_at ${int_t} NOT NULL, used_at ${int_t}, created_at ${int_t} NOT NULL, FOREIGN KEY (tenant_id, user_id) REFERENCES heme_users(tenant_id, id) ON DELETE CASCADE); CREATE INDEX idx_heme_tokens_lookup ON heme_tokens(tenant_id, user_id, kind); CREATE INDEX idx_heme_tokens_exp ON heme_tokens(expires_at); CREATE TABLE heme_api_tokens (id ${pk}, tenant_id ${int_t} NOT NULL REFERENCES heme_orgs(id) ON DELETE CASCADE, user_id ${int_t} NOT NULL, name TEXT NOT NULL, prefix TEXT NOT NULL UNIQUE, secret_hash TEXT NOT NULL, scopes TEXT NOT NULL, expires_at ${int_t} NOT NULL, last_used_at ${int_t}, revoked_at ${int_t}, created_at ${int_t} NOT NULL, FOREIGN KEY (tenant_id, user_id) REFERENCES heme_users(tenant_id, id) ON DELETE CASCADE); CREATE INDEX idx_heme_api_tokens_user ON heme_api_tokens(tenant_id, user_id); CREATE TABLE heme_audit_log (id ${pk}, tenant_id ${int_t} NOT NULL REFERENCES heme_orgs(id) ON DELETE CASCADE, actor_user_id ${int_t}, action TEXT NOT NULL, subject TEXT NOT NULL, created_at ${int_t} NOT NULL); CREATE INDEX idx_heme_audit_tenant ON heme_audit_log(tenant_id, id DESC);",
+        down: "DROP TABLE heme_audit_log; DROP TABLE heme_api_tokens; DROP TABLE heme_tokens;",
+    })
+    m
+}
+
+fn is_local_atext(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '.' || b == '_' || b == '%' || b == '+' || b == '-'
+}
+
+fn is_valid_domain_part(raw: [u8]) -> bool {
+    let n = raw.len()
+    if n < 3u64 || n > 253u64 { return false }
+    if raw[0] == '.' || raw[n - 1u64] == '.' { return false }
+    let label_len: u64 = 0u64
+    let dot_count: u64 = 0u64
+    for i in 0u64..n {
+        let b = raw[i]
+        if b == '.' {
+            if label_len == 0u64 || label_len > 63u64 || raw[i - 1u64] == '-' { return false }
+            label_len = 0u64
+            dot_count += 1u64
+        } else {
+            let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+            if !ok { return false }
+            if label_len == 0u64 && b == '-' { return false }
+            label_len += 1u64
+            if label_len > 63u64 { return false }
+        }
+    }
+    if label_len == 0u64 || raw[n - 1u64] == '-' { return false }
+    dot_count >= 1u64
+}
+
+/// Lowercases and validates an email address (local `1..=64` bytes, domain `3..=253` valid DNS labels).
+pub fn normalize_email(raw_in: str) -> str fails { AuthError } {
+    let trimmed = raw_in.trim()
+    let raw: [u8] = trimmed
+    let n = raw.len()
+    if n < 5u64 || n > 254u64 { fail .InvalidEmail }
+    let at_pos = n
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = raw[i]
+        if b <= 0x20u8 || b >= 0x7Fu8 { fail .InvalidEmail }
+        if b == '@' {
+            if at_pos < n { fail .InvalidEmail }
+            at_pos = i
+            out.push_byte(b)
+        } else {
+            let lc = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+            out.push_byte(lc)
+        }
+    }
+    if at_pos == 0u64 || at_pos > 64u64 || at_pos + 1u64 >= n { fail .InvalidEmail }
+    let ob = out.view_of()
+    if ob[0] == '.' || ob[at_pos - 1u64] == '.' { fail .InvalidEmail }
+    for i in 0u64..at_pos {
+        if !is_local_atext(ob[i]) { fail .InvalidEmail }
+        if ob[i] == '.' && i > 0u64 && ob[i - 1u64] == '.' { fail .InvalidEmail }
+    }
+    if !is_valid_domain_part(ob[(at_pos + 1u64)..n]) { fail .InvalidEmail }
+    out.to_str() catch { std.Malformed { .. } => { fail .InvalidEmail } }
+}
+
+fn email_local_part(email: str) -> str {
+    let eb: [u8] = email
+    let at = for i in 0u64..eb.len() {
+        if eb[i] == '@' { break i }
+    } else {
+        eb.len()
+    }
+    email[0u64..at].clone()
+}
+
+fn normalize_slug(raw_in: str) -> str fails { AuthError } {
+    let s = raw_in.trim()
+    let raw: [u8] = s
+    let n = raw.len()
+    if n < 2u64 || n > 64u64 { fail .InvalidSlug }
+    if raw[0] == '-' || raw[n - 1u64] == '-' { fail .InvalidSlug }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for b in raw {
+        let lc = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        let ok = (lc >= 'a' && lc <= 'z') || (lc >= '0' && lc <= '9') || lc == '-'
+        if !ok { fail .InvalidSlug }
+        out.push_byte(lc)
+    }
+    out.to_str() catch { std.Malformed { .. } => { fail .InvalidSlug } }
+}
+
+fn is_valid_role(role: str) -> bool {
+    let raw: [u8] = role
+    let n = raw.len()
+    if n == 0u64 || n > 48u64 { return false }
+    for b in raw {
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+fn has_ctrl_or_bidi(s: str) -> bool {
+    let raw: [u8] = s
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if b < 0x20u8 || b == 0x7Fu8 { return true }
+        // UTF-8 C1 controls (U+0080..U+009F)
+        if b == 0xC2u8 && i + 1u64 < n && raw[i + 1u64] >= 0x80u8 && raw[i + 1u64] <= 0x9Fu8 {
+            return true
+        }
+        // UTF-8 Arabic letter mark (U+061C)
+        if b == 0xD8u8 && i + 1u64 < n && raw[i + 1u64] == 0x9Cu8 {
+            return true
+        }
+        // UTF-8 LRM/RLM (U+200E..200F), LS/PS (U+2028..2029), bidi overrides/isolates (U+202A..202E, U+2066..2069)
+        if b == 0xE2u8 && i + 2u64 < n && raw[i + 1u64] == 0x80u8 {
+            let b2 = raw[i + 2u64]
+            if b2 == 0x8Eu8 || b2 == 0x8Fu8 || (b2 >= 0xA8u8 && b2 <= 0xAEu8) {
+                return true
+            }
+        }
+        if b == 0xE2u8 && i + 2u64 < n && raw[i + 1u64] == 0x81u8 && raw[i + 2u64] >= 0xA6u8 && raw[i + 2u64] <= 0xA9u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn sanitize_ua(ua: str) -> str fails { AuthError } {
+    if ua.len() > 256u64 || has_ctrl_or_bidi(ua) { fail .InvalidUserAgent }
+    ua.clone()
+}
+
+fn sanitize_org_name(name: str) -> str fails { AuthError } {
+    let clean = name.trim()
+    if clean.len() == 0u64 || clean.len() > 120u64 || has_ctrl_or_bidi(clean) {
+        fail .InvalidOrgName
+    }
+    clean.clone()
+}
+
+fn is_valid_single_scope(piece: str) -> bool {
+    let pb: [u8] = piece
+    let n = pb.len()
+    if n == 0u64 || n > 64u64 { return false }
+    for b in pb {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == ':' || b == '.' || b == '_' || b == '-' || b == '*'
+        if !ok { return false }
+    }
+    true
+}
+
+fn validate_scopes(raw_scopes: str) -> str fails { AuthError } {
+    if raw_scopes.len() > 512u64 || has_ctrl_or_bidi(raw_scopes) { fail .InvalidScope }
+    let parts: Vec<str> = Vec.new()
+    let raw: [u8] = raw_scopes
+    let n = raw.len()
+    let i: u64 = 0u64
+    if n == 0u64 { fail .InvalidScope }
+    while i < n {
+        let st = i
+        while i < n && raw[i] != ',' { i += 1u64 }
+        let piece = raw_scopes[st..i].trim()
+        if !is_valid_single_scope(piece) { fail .InvalidScope }
+        let dup = for k in 0u64..parts.len() {
+            if parts[k] == piece { break true }
+        } else {
+            false
+        }
+        if !dup { parts.push(piece.clone()) }
+        if i < n && raw[i] == ',' {
+            i += 1u64
+            if i == n { fail .InvalidScope }
+        }
+    }
+    if parts.len() == 0u64 { fail .InvalidScope }
+    let out = ""
+    for k in 0u64..parts.len() {
+        if k > 0u64 { out.push(",") }
+        out.push(parts[k])
+    }
+    out
+}
+
+fn ensure_active_member_tx(tx: sql.Tx, tid: i64, user_id: i64) -> Option<AuthError> needs { sql.Db } fails { sql.Error } {
+    if ensure_active_user_tx(tx, tid, user_id)? is .Some(ae) {
+        return .Some(ae)
+    }
+    let m = tx.scalar_opt<i64>(sql"SELECT id FROM heme_memberships WHERE tenant_id = $tid AND user_id = $user_id LIMIT 1")?
+    if m is .None { return .Some(.PermissionDenied) }
+    .None
+}
+
+fn write_audit(tid: i64, actor: Option<i64>, action: str, subject: str, now_secs: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO heme_audit_log (tenant_id, actor_user_id, action, subject, created_at) VALUES ($tid, $actor, $action, $subject, $now_secs)".exec()?
+}
+
+fn ensure_active_user_tx(tx: sql.Tx, tid: i64, user_id: i64) -> Option<AuthError> needs { sql.Db } fails { sql.Error } {
+    if user_id <= 0 { return .Some(.UserNotFound) }
+    let u_opt = tx.query_opt<UserStateRow>(sql"SELECT disabled_at FROM heme_users WHERE id = $user_id AND tenant_id = $tid LIMIT 1")?
+    let u = match u_opt { .Some(r) => r, .None => { return .Some(.UserNotFound) } }
+    if u.disabled_at is .Some(_) { return .Some(.UserDisabled) }
+    .None
+}
+
+/// Creates a new organization/tenant and returns its ID.
+pub fn create_org(slug: str, name: str, now_secs: i64) -> i64 needs { sql.Db } fails { AuthError } {
+    let clean_slug = normalize_slug(slug)?
+    let clean_name = sanitize_org_name(name)?
+    sql"INSERT INTO heme_orgs (slug, name, created_at) VALUES ($clean_slug, $clean_name, $now_secs) RETURNING id".scalar<i64>() catch {
+        e => {
+            if e is sql.Error.UniqueViolation { fail .SlugTaken }
+            fail .Sql(e)
+        }
+    }
+}
+
+/// Registers a user inside `TenantScope`, enforces `PasswordPolicy` against real org slug + email
+/// + local part, hashes with Argon2id, creates membership, and writes an audit entry atomically.
+pub fn register_user(args: RegisterArgs) -> AuthUser needs { sql.Db, heme_data.TenantScope, std.sys.Random } fails { AuthError } {
+    let tid = require_tenant_id()?
+    let email = normalize_email(args.email)?
+    if !is_valid_role(args.role) { fail .InvalidRole }
+    if args.password.len() > MAX_PASSWORD_BYTES { fail .WeakPassword }
+    let org_row = sql"SELECT slug FROM heme_orgs WHERE id = $tid LIMIT 1".query_opt<OrgSlugRow>() catch {
+        e => { fail .Sql(e) }
+    }
+    let org_slug = match org_row { .Some(r) => r.slug, .None => { fail .OrgNotFound } }
+    let ctx: Vec<str> = Vec.new()
+    ctx.push(email.clone())
+    ctx.push(email_local_part(email))
+    ctx.push(org_slug)
+    let report = evaluate_password(args.password, args.policy, ctx.view_of()) catch {
+        e => { fail .Password(e) }
+    }
+    if !report.ok { fail .WeakPassword }
+    let salt = std.sys.Random.bytes(16u64) catch { e => { fail .Os(e) } }
+    let phc = hash_argon2id(args.password, salt, args.kdf_cfg) catch {
+        e => { fail .Kdf(e) }
+    }
+    let role = args.role.clone()
+    let now = args.now_secs
+    let biz_err: Option<AuthError> = .None
+    let uid = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let dup = tx.scalar_opt<i64>(sql"SELECT id FROM heme_users WHERE tenant_id = $tid AND email = $email LIMIT 1")?
+        if dup is .Some(_) {
+            biz_err = .Some(.EmailTaken)
+            fail sql.Error.Transaction
+        }
+        let new_id = tx.scalar<i64>(sql"INSERT INTO heme_users (tenant_id, email, password_phc, created_at, updated_at) VALUES ($tid, $email, $phc, $now, $now) RETURNING id")?
+        let _ = tx.exec(sql"INSERT INTO heme_memberships (tenant_id, user_id, role, created_at) VALUES ($tid, $new_id, $role, $now)")?
+        let act: Option<i64> = .Some(new_id)
+        let _ = tx.exec(sql"INSERT INTO heme_audit_log (tenant_id, actor_user_id, action, subject, created_at) VALUES ($tid, $act, 'user.registered', $email, $now)")?
+        new_id
+    }) catch {
+        err => {
+            match biz_err {
+                .Some(ae) => { fail ae }
+                .None => {
+                    if err is sql.Error.UniqueViolation { fail .EmailTaken }
+                    fail .Sql(err)
+                }
+            }
+        }
+    }
+    AuthUser {
+        id: uid,
+        tenant_id: tid,
+        email,
+        role: args.role.clone(),
+        email_verified: false,
+        disabled: false,
+    }
+}
+
+/// Authenticates email + password inside `TenantScope`.
+/// Caps password length (`1024` bytes), denies deleted memberships and disabled accounts
+/// with `.InvalidCredentials` (no password-validity oracle), and runs Argon2id work on unknown emails.
+/// Note: legacy stored PHCs weaker than `target_kdf` should be rehashed immediately when `needs_rehash == true`.
+pub fn authenticate_password(
+    email_in: str,
+    pw: str,
+    target_kdf: Argon2idConfig,
+    now_secs: i64,
+) -> LoginOutcome needs { sql.Db, heme_data.TenantScope, std.sys.Random } fails { AuthError } {
+    let tid = require_tenant_id()?
+    let email = normalize_email(email_in)?
+    if pw.len() > MAX_PASSWORD_BYTES { fail .InvalidCredentials }
+    let user_opt = sql"SELECT id, tenant_id, email, password_phc, email_verified_at, disabled_at FROM heme_users WHERE tenant_id = $tid AND email = $email LIMIT 1".query_opt<UserAuthRow>() catch {
+        e => { fail .Sql(e) }
+    }
+    match user_opt {
+        .None => {
+            let salt = std.sys.Random.bytes(16u64) catch { e => { fail .Os(e) } }
+            let _ = hash_argon2id(pw, salt, target_kdf) catch { e => { fail .Kdf(e) } }
+            let _ = write_audit(tid, .None, "auth.login_failed", "unknown", now_secs) catch { e => { fail .Sql(e) } }
+            fail .InvalidCredentials
+        }
+        .Some(u) => {
+            let ok = verify_phc(pw, u.password_phc) catch { e => { fail .Kdf(e) } }
+            if !ok {
+                let _ = write_audit(tid, .Some(u.id), "auth.login_failed", u.email, now_secs) catch { e => { fail .Sql(e) } }
+                fail .InvalidCredentials
+            }
+            if u.disabled_at is .Some(_) {
+                let _ = write_audit(tid, .Some(u.id), "auth.login_disabled", u.email, now_secs) catch { e => { fail .Sql(e) } }
+                fail .InvalidCredentials
+            }
+            let uid = u.id
+            let role_opt = sql"SELECT role FROM heme_memberships WHERE tenant_id = $tid AND user_id = $uid LIMIT 1".query_opt<RoleRow>() catch {
+                e => { fail .Sql(e) }
+            }
+            let role = match role_opt {
+                .Some(r) => r.role
+                .None => {
+                    let _ = write_audit(tid, .Some(uid), "auth.login_no_membership", u.email, now_secs) catch { e => { fail .Sql(e) } }
+                    fail .InvalidCredentials
+                }
+            }
+            let rehash = needs_rehash_argon2id(u.password_phc, target_kdf) catch { e => { fail .Kdf(e) } }
+            let totp_en = sql"SELECT enabled FROM heme_totp WHERE tenant_id = $tid AND user_id = $uid LIMIT 1".scalar_opt<i64>() catch {
+                e => { fail .Sql(e) }
+            }
+            let totp_req = totp_en is .Some(1)
+            let _ = write_audit(tid, .Some(uid), "auth.login_ok", u.email, now_secs) catch { e => { fail .Sql(e) } }
+            LoginOutcome {
+                user: AuthUser {
+                    id: uid,
+                    tenant_id: u.tenant_id,
+                    email: u.email,
+                    role,
+                    email_verified: u.email_verified_at is .Some(_),
+                    disabled: false,
+                },
+                needs_rehash: rehash,
+                totp_required: totp_req,
+            }
+        }
+    }
+}
+
+/// Issues a DB-backed, HMAC-signed cookie session (stores only SHA-256 of the raw session ID).
+pub fn create_session(
+    user_id: i64,
+    cookie_secret: [u8],
+    abs_ttl_secs: i64,
+    user_agent: str,
+    now_secs: i64,
+) -> SessionIssued needs { sql.Db, heme_data.TenantScope, std.sys.Random } fails { AuthError } {
+    let tid = require_tenant_id()?
+    if cookie_secret.len() < 16u64 { fail .InvalidSecret }
+    if abs_ttl_secs <= 0 { fail .InvalidTtl }
+    let ua = sanitize_ua(user_agent)?
+    let exp = checked_add_i64(now_secs, abs_ttl_secs)?
+    let raw_id = random_hex(32u64)?
+    let id_hash = sha256_hex(raw_id)
+    let biz_err: Option<AuthError> = .None
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        if ensure_active_member_tx(tx, tid, user_id)? is .Some(ae) {
+            biz_err = .Some(ae)
+            fail sql.Error.Transaction
+        }
+        let _ = tx.exec(sql"INSERT INTO heme_sessions (id_hash, tenant_id, user_id, created_at, last_seen_at, expires_at, user_agent) VALUES ($id_hash, $tid, $user_id, $now_secs, $now_secs, $exp, $ua)")?
+        let uid_s = "${user_id}"
+        let act: Option<i64> = .Some(user_id)
+        tx.exec(sql"INSERT INTO heme_audit_log (tenant_id, actor_user_id, action, subject, created_at) VALUES ($tid, $act, 'session.created', $uid_s, $now_secs)")?
+    }) catch {
+        err => { match biz_err { .Some(ae) => { fail ae }, .None => { fail .Sql(err) } } }
+    }
+    let cookie = sign_cookie_value(cookie_secret, raw_id) catch { e => { fail .Session(e) } }
+    SessionIssued { cookie_value: cookie, expires_at: exp }
+}
+
+/// Verifies signed cookie + DB row + absolute/idle TTL (skew & overflow safe) + active member.
+/// Deletes the session if the user has been disabled so re-enabling cannot resurrect it.
+pub fn verify_session(
+    cookie_value: str,
+    cookie_secret: [u8],
+    idle_ttl_secs: i64,
+    now_secs: i64,
+) -> SessionInfo needs { sql.Db, heme_data.TenantScope } fails { AuthError } {
+    let tid = require_tenant_id()?
+    if cookie_secret.len() < 16u64 { fail .InvalidSecret }
+    if idle_ttl_secs <= 0 { fail .InvalidTtl }
+    let raw_id = verify_cookie_value(cookie_secret, cookie_value) catch { e => { fail .Session(e) } }
+    let id_hash = sha256_hex(raw_id)
+    let row_opt = sql"SELECT s.user_id, s.tenant_id, s.last_seen_at, s.expires_at, u.email, u.disabled_at, m.role FROM heme_sessions s JOIN heme_users u ON u.id = s.user_id AND u.tenant_id = s.tenant_id JOIN heme_memberships m ON m.user_id = s.user_id AND m.tenant_id = s.tenant_id WHERE s.id_hash = $id_hash AND s.tenant_id = $tid LIMIT 1".query_opt<SessionRow>() catch {
+        e => { fail .Sql(e) }
+    }
+    let row = match row_opt {
+        .Some(r) => r
+        .None => {
+            let _ = sql"DELETE FROM heme_sessions WHERE id_hash = $id_hash AND tenant_id = $tid".exec() catch {
+                e => { fail .Sql(e) }
+            }
+            fail .SessionExpired
+        }
+    }
+    if row.disabled_at is .Some(_) {
+        let uid = row.user_id
+        let _ = sql"DELETE FROM heme_sessions WHERE tenant_id = $tid AND user_id = $uid".exec() catch {
+            e => { fail .Sql(e) }
+        }
+        fail .UserDisabled
+    }
+    let cutoff = idle_cutoff(now_secs, idle_ttl_secs)
+    let idle_expired = row.last_seen_at <= cutoff
+    if row.expires_at <= now_secs || idle_expired {
+        let _ = sql"DELETE FROM heme_sessions WHERE id_hash = $id_hash AND tenant_id = $tid AND (expires_at <= $now_secs OR last_seen_at <= $cutoff)".exec() catch {
+            e => { fail .Sql(e) }
+        }
+        fail .SessionExpired
+    }
+    let updated = sql"UPDATE heme_sessions SET last_seen_at = $now_secs WHERE id_hash = $id_hash AND tenant_id = $tid AND expires_at > $now_secs AND last_seen_at > $cutoff AND last_seen_at < $now_secs AND EXISTS (SELECT 1 FROM heme_users u JOIN heme_memberships m ON m.user_id = u.id AND m.tenant_id = u.tenant_id WHERE u.id = heme_sessions.user_id AND u.tenant_id = heme_sessions.tenant_id AND u.disabled_at IS NULL)".exec() catch {
+        e => { fail .Sql(e) }
+    }
+    if updated == 0 {
+        let still_alive = sql"SELECT s.id_hash FROM heme_sessions s JOIN heme_users u ON u.id = s.user_id AND u.tenant_id = s.tenant_id JOIN heme_memberships m ON m.user_id = s.user_id AND m.tenant_id = s.tenant_id WHERE s.id_hash = $id_hash AND s.tenant_id = $tid AND u.disabled_at IS NULL AND s.expires_at > $now_secs AND s.last_seen_at > $cutoff LIMIT 1".scalar_opt<str>() catch {
+            e => { fail .Sql(e) }
+        }
+        if still_alive is .None { fail .SessionExpired }
+    }
+    SessionInfo {
+        user_id: row.user_id,
+        tenant_id: row.tenant_id,
+        email: row.email,
+        role: row.role,
+        expires_at: row.expires_at,
+    }
+}
+
+@derive(Copy)
+enum RotateOutcome {
+    Rotated
+    Expired
+    Disabled
+}
+
+/// Atomically rotates an active session in a single transaction (verifies cookie once,
+/// validates `abs_ttl_secs > 0`, deletes disabled/orphaned/expired rows cleanly so they
+/// cannot resurrect, and inserts a new CSPRNG session).
+pub fn rotate_session(
+    old_cookie: str,
+    cookie_secret: [u8],
+    idle_ttl_secs: i64,
+    abs_ttl_secs: i64,
+    user_agent: str,
+    now_secs: i64,
+) -> SessionIssued needs { sql.Db, heme_data.TenantScope, std.sys.Random } fails { AuthError } {
+    let tid = require_tenant_id()?
+    if cookie_secret.len() < 16u64 { fail .InvalidSecret }
+    if idle_ttl_secs <= 0 || abs_ttl_secs <= 0 { fail .InvalidTtl }
+    let ua = sanitize_ua(user_agent)?
+    let exp = checked_add_i64(now_secs, abs_ttl_secs)?
+    let old_raw = verify_cookie_value(cookie_secret, old_cookie) catch { e => { fail .Session(e) } }
+    let old_hash = sha256_hex(old_raw)
+    let new_raw = random_hex(32u64)?
+    let new_hash = sha256_hex(new_raw)
+    let cutoff = idle_cutoff(now_secs, idle_ttl_secs)
+    let outcome = sql.tx_write(|mut tx: sql.Tx| -> RotateOutcome {
+        let row_opt = tx.query_opt<SessionRow>(sql"SELECT s.user_id, s.tenant_id, s.last_seen_at, s.expires_at, u.email, u.disabled_at, m.role FROM heme_sessions s JOIN heme_users u ON u.id = s.user_id AND u.tenant_id = s.tenant_id JOIN heme_memberships m ON m.user_id = s.user_id AND m.tenant_id = s.tenant_id WHERE s.id_hash = $old_hash AND s.tenant_id = $tid LIMIT 1")?
+        let row = match row_opt {
+            .Some(r) => r
+            .None => {
+                let _ = tx.exec(sql"DELETE FROM heme_sessions WHERE id_hash = $old_hash AND tenant_id = $tid")?
+                return .Expired
+            }
+        }
+        if row.disabled_at is .Some(_) {
+            let uid = row.user_id
+            let _ = tx.exec(sql"DELETE FROM heme_sessions WHERE tenant_id = $tid AND user_id = $uid")?
+            return .Disabled
+        }
+        if row.expires_at <= now_secs || row.last_seen_at <= cutoff {
+            let _ = tx.exec(sql"DELETE FROM heme_sessions WHERE id_hash = $old_hash AND tenant_id = $tid AND (expires_at <= $now_secs OR last_seen_at <= $cutoff)")?
+            return .Expired
+        }
+        let del = tx.exec(sql"DELETE FROM heme_sessions WHERE id_hash = $old_hash AND tenant_id = $tid")?
+        if del != 1 {
+            return .Expired
+        }
+        let uid = row.user_id
+        let _ = tx.exec(sql"INSERT INTO heme_sessions (id_hash, tenant_id, user_id, created_at, last_seen_at, expires_at, user_agent) VALUES ($new_hash, $tid, $uid, $now_secs, $now_secs, $exp, $ua)")?
+        let uid_s = "${uid}"
+        let act: Option<i64> = .Some(uid)
+        let _ = tx.exec(sql"INSERT INTO heme_audit_log (tenant_id, actor_user_id, action, subject, created_at) VALUES ($tid, $act, 'session.rotated', $uid_s, $now_secs)")?
+        .Rotated
+    }) catch {
+        err => { fail .Sql(err) }
+    }
+    match outcome {
+        .Expired => { fail .SessionExpired }
+        .Disabled => { fail .UserDisabled }
+        .Rotated => {
+            let cookie = sign_cookie_value(cookie_secret, new_raw) catch { e => { fail .Session(e) } }
+            SessionIssued { cookie_value: cookie, expires_at: exp }
+        }
+    }
+}
+
+/// Revokes a single signed session cookie (fails `.SessionExpired` if absent/already revoked).
+pub fn revoke_session(cookie_value: str, cookie_secret: [u8], now_secs: i64) needs { sql.Db, heme_data.TenantScope } fails { AuthError } {
+    let tid = require_tenant_id()?
+    if cookie_secret.len() < 16u64 { fail .InvalidSecret }
+    let raw_id = verify_cookie_value(cookie_secret, cookie_value) catch { e => { fail .Session(e) } }
+    let id_hash = sha256_hex(raw_id)
+    let uid_opt = sql"DELETE FROM heme_sessions WHERE id_hash = $id_hash AND tenant_id = $tid RETURNING user_id".scalar_opt<i64>() catch {
+        e => { fail .Sql(e) }
+    }
+    let uid = match uid_opt { .Some(u) => u, .None => { fail .SessionExpired } }
+    let _ = write_audit(tid, .Some(uid), "session.revoked", "${uid}", now_secs) catch { e => { fail .Sql(e) } }
+}
+
+/// Revokes all active sessions for an existing tenant user across all devices.
+pub fn revoke_all_sessions(user_id: i64, now_secs: i64) -> i64 needs { sql.Db, heme_data.TenantScope } fails { AuthError } {
+    let tid = require_tenant_id()?
+    if user_id <= 0 { fail .UserNotFound }
+    let u_ok = sql"SELECT id FROM heme_users WHERE id = $user_id AND tenant_id = $tid LIMIT 1".scalar_opt<i64>() catch {
+        e => { fail .Sql(e) }
+    }
+    if u_ok is .None { fail .UserNotFound }
+    let cnt = sql"DELETE FROM heme_sessions WHERE tenant_id = $tid AND user_id = $user_id".exec() catch {
+        e => { fail .Sql(e) }
+    }
+    let _ = write_audit(tid, .Some(user_id), "session.revoke_all", "${user_id}", now_secs) catch { e => { fail .Sql(e) } }
+    cnt
+}
+
+/// Lists active (non-absolute-expired and non-idle-expired) sessions for a user inside `TenantScope`.
+pub fn list_sessions(user_id: i64, idle_ttl_secs: i64, now_secs: i64) -> Vec<SessionSummary> needs { sql.Db, heme_data.TenantScope } fails { AuthError } {
+    let tid = require_tenant_id()?
+    if idle_ttl_secs <= 0 { fail .InvalidTtl }
+    let cutoff = idle_cutoff(now_secs, idle_ttl_secs)
+    let rows = sql"SELECT created_at, last_seen_at, expires_at, user_agent FROM heme_sessions WHERE tenant_id = $tid AND user_id = $user_id AND expires_at > $now_secs AND last_seen_at > $cutoff ORDER BY last_seen_at DESC LIMIT 100".query_as<SessionMetaRow>() catch {
+        e => { fail .Sql(e) }
+    }
+    let out: Vec<SessionSummary> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        out.push(SessionSummary {
+            created_at: rows[i].created_at,
+            last_seen_at: rows[i].last_seen_at,
+            expires_at: rows[i].expires_at,
+            user_agent: rows[i].user_agent.clone(),
+        })
+    }
+    out
+}
+
+/// Issues a single-use SHA-256 hashed email verification token, invalidating prior unused tokens.
+pub fn issue_email_verify_token(user_id: i64, ttl_secs: i64, now_secs: i64) -> str needs { sql.Db, heme_data.TenantScope, std.sys.Random } fails { AuthError } {
+    let tid = require_tenant_id()?
+    if ttl_secs <= 0 { fail .InvalidTtl }
+    let exp = checked_add_i64(now_secs, ttl_secs)?
+    let raw = random_hex(32u64)?
+    let h = sha256_hex(raw)
+    let biz_err: Option<AuthError> = .None
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let u_opt = tx.query_opt<UserMetaRow>(sql"SELECT email, email_verified_at, disabled_at FROM heme_users WHERE id = $user_id AND tenant_id = $tid LIMIT 1")?
+        let u = match u_opt {
+            .Some(r) => r
+            .None => { biz_err = .Some(.UserNotFound); fail sql.Error.Transaction }
+        }
+        if u.disabled_at is .Some(_) {
+            biz_err = .Some(.UserDisabled)
+            fail sql.Error.Transaction
+        }
+        let u_email = u.email
+        let _ = tx.exec(sql"UPDATE heme_tokens SET used_at = $now_secs WHERE tenant_id = $tid AND user_id = $user_id AND kind = 'email_verify' AND used_at IS NULL")?
+        tx.exec(sql"INSERT INTO heme_tokens (token_hash, tenant_id, user_id, kind, target_email, role, expires_at, created_at) VALUES ($h, $tid, $user_id, 'email_verify', $u_email, '', $exp, $now_secs)")?
+    }) catch {
+        err => { match biz_err { .Some(ae) => { fail ae }, .None => { fail .Sql(err) } } }
+    }
+    raw
+}
+
+/// Atomically consumes an email verification token and marks `email_verified_at` on an active user.
+pub fn consume_email_verify_token(raw_token: str, now_secs: i64) -> i64 needs { sql.Db, heme_data.TenantScope } fails { AuthError } {
+    let tid = require_tenant_id()?
+    if !is_valid_hex_token(raw_token) { fail .InvalidToken }
+    let h = sha256_hex(raw_token)
+    let biz_err: Option<AuthError> = .None
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let tok_opt = tx.query_opt<TokenRow>(sql"SELECT user_id, kind, target_email, role, expires_at, used_at FROM heme_tokens WHERE token_hash = $h AND tenant_id = $tid AND kind = 'email_verify' LIMIT 1")?
+        let tok = match tok_opt {
+            .Some(t) => t
+            .None => { biz_err = .Some(.TokenExpiredOrUsed); fail sql.Error.Transaction }
+        }
+        if tok.used_at is .Some(_) || tok.expires_at <= now_secs {
+            biz_err = .Some(.TokenExpiredOrUsed)
+            fail sql.Error.Transaction
+        }
+        let uid = tok.user_id
+        let u_opt = tx.query_opt<UserMetaRow>(sql"SELECT email, email_verified_at, disabled_at FROM heme_users WHERE id = $uid AND tenant_id = $tid LIMIT 1")?
+        let u = match u_opt {
+            .Some(r) => r
+            .None => { biz_err = .Some(.UserNotFound); fail sql.Error.Transaction }
+        }
+        if u.disabled_at is .Some(_) {
+            biz_err = .Some(.UserDisabled)
+            fail sql.Error.Transaction
+        }
+        if !std.crypto.ct_eq(sha256_hex(u.email), sha256_hex(tok.target_email)) {
+            biz_err = .Some(.TokenExpiredOrUsed)
+            fail sql.Error.Transaction
+        }
+        let t_email = tok.target_email
+        let u1 = tx.exec(sql"UPDATE heme_tokens SET used_at = $now_secs WHERE token_hash = $h AND tenant_id = $tid AND used_at IS NULL AND expires_at > $now_secs")?
+        if u1 != 1 {
+            biz_err = .Some(.TokenExpiredOrUsed)
+            fail sql.Error.Transaction
+        }
+        let u2 = tx.exec(sql"UPDATE heme_users SET email_verified_at = $now_secs, updated_at = $now_secs WHERE id = $uid AND tenant_id = $tid AND email = $t_email AND disabled_at IS NULL")?
+        if u2 != 1 {
+            biz_err = .Some(.UserDisabled)
+            fail sql.Error.Transaction
+        }
+        let uid_s = "${uid}"
+        let act: Option<i64> = .Some(uid)
+        let _ = tx.exec(sql"INSERT INTO heme_audit_log (tenant_id, actor_user_id, action, subject, created_at) VALUES ($tid, $act, 'user.email_verified', $uid_s, $now_secs)")?
+        uid
+    }) catch {
+        err => { match biz_err { .Some(ae) => { fail ae }, .None => { fail .Sql(err) } } }
+    }
+}
+
+/// Issues a single-use password reset token if active email exists (invalidating prior unused tokens).
+/// Runs equivalent random+hash work when email is absent to minimize timing leaks.
+pub fn issue_password_reset_token(email_in: str, ttl_secs: i64, now_secs: i64) -> Option<str> needs { sql.Db, heme_data.TenantScope, std.sys.Random } fails { AuthError } {
+    let tid = require_tenant_id()?
+    if ttl_secs <= 0 { fail .InvalidTtl }
+    let email = normalize_email(email_in)?
+    let exp = checked_add_i64(now_secs, ttl_secs)?
+    let raw = random_hex(32u64)?
+    let h = sha256_hex(raw)
+    let uid_opt = sql"SELECT id FROM heme_users WHERE tenant_id = $tid AND email = $email AND disabled_at IS NULL LIMIT 1".scalar_opt<i64>() catch {
+        e => { fail .Sql(e) }
+    }
+    let uid = match uid_opt { .Some(id) => id, .None => { return .None } }
+    let biz_err: Option<AuthError> = .None
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let u_opt = tx.query_opt<UserMetaRow>(sql"SELECT email, email_verified_at, disabled_at FROM heme_users WHERE id = $uid AND tenant_id = $tid LIMIT 1")?
+        let u = match u_opt {
+            .Some(r) => r
+            .None => { biz_err = .Some(.UserNotFound); fail sql.Error.Transaction }
+        }
+        if u.disabled_at is .Some(_) {
+            biz_err = .Some(.UserDisabled)
+            fail sql.Error.Transaction
+        }
+        if !std.crypto.ct_eq(sha256_hex(u.email), sha256_hex(email)) {
+            biz_err = .Some(.UserNotFound)
+            fail sql.Error.Transaction
+        }
+        let _ = tx.exec(sql"UPDATE heme_tokens SET used_at = $now_secs WHERE tenant_id = $tid AND user_id = $uid AND kind = 'password_reset' AND used_at IS NULL")?
+        tx.exec(sql"INSERT INTO heme_tokens (token_hash, tenant_id, user_id, kind, target_email, role, expires_at, created_at) VALUES ($h, $tid, $uid, 'password_reset', $email, '', $exp, $now_secs)")?
+    }) catch {
+        err => {
+            if biz_err is .Some(_) { return .None }
+            fail .Sql(err)
+        }
+    }
+    .Some(raw)
+}
+
+/// Atomically verifies token BEFORE Argon2id work (prevents unauthenticated KDF DoS),
+/// enforces `PasswordPolicy` with `[email, local_part, org_slug]`, updates hash,
+/// and revokes ALL active sessions AND API tokens for the user.
+pub fn consume_password_reset_token(
+    raw_token: str,
+    new_password: str,
+    policy: PasswordPolicy,
+    kdf_cfg: Argon2idConfig,
+    now_secs: i64,
+) -> i64 needs { sql.Db, heme_data.TenantScope, std.sys.Random } fails { AuthError } {
+    let tid = require_tenant_id()?
+    if !is_valid_hex_token(raw_token) { fail .InvalidToken }
+    if new_password.len() > MAX_PASSWORD_BYTES { fail .WeakPassword }
+    let h = sha256_hex(raw_token)
+    // Look up token + user + org BEFORE running Argon2id!
+    let tok_opt = sql"SELECT user_id, kind, target_email, role, expires_at, used_at FROM heme_tokens WHERE token_hash = $h AND tenant_id = $tid AND kind = 'password_reset' LIMIT 1".query_opt<TokenRow>() catch {
+        e => { fail .Sql(e) }
+    }
+    let tok = match tok_opt { .Some(t) => t, .None => { fail .TokenExpiredOrUsed } }
+    if tok.used_at is .Some(_) || tok.expires_at <= now_secs { fail .TokenExpiredOrUsed }
+    let uid = tok.user_id
+    let u_opt = sql"SELECT email, email_verified_at, disabled_at FROM heme_users WHERE id = $uid AND tenant_id = $tid LIMIT 1".query_opt<UserMetaRow>() catch {
+        e => { fail .Sql(e) }
+    }
+    let u = match u_opt { .Some(r) => r, .None => { fail .UserNotFound } }
+    if u.disabled_at is .Some(_) { fail .UserDisabled }
+    if !std.crypto.ct_eq(sha256_hex(u.email), sha256_hex(tok.target_email)) {
+        fail .TokenExpiredOrUsed
+    }
+    let t_email = tok.target_email.clone()
+    let org_row = sql"SELECT slug FROM heme_orgs WHERE id = $tid LIMIT 1".query_opt<OrgSlugRow>() catch {
+        e => { fail .Sql(e) }
+    }
+    let org_slug = match org_row { .Some(r) => r.slug, .None => { fail .OrgNotFound } }
+    let ctx: Vec<str> = Vec.new()
+    ctx.push(u.email.clone())
+    ctx.push(email_local_part(u.email))
+    ctx.push(org_slug)
+    let report = evaluate_password(new_password, policy, ctx.view_of()) catch { e => { fail .Password(e) } }
+    if !report.ok { fail .WeakPassword }
+    let salt = std.sys.Random.bytes(16u64) catch { e => { fail .Os(e) } }
+    let phc = hash_argon2id(new_password, salt, kdf_cfg) catch { e => { fail .Kdf(e) } }
+    let biz_err: Option<AuthError> = .None
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let u1 = tx.exec(sql"UPDATE heme_tokens SET used_at = $now_secs WHERE token_hash = $h AND tenant_id = $tid AND kind = 'password_reset' AND used_at IS NULL AND expires_at > $now_secs")?
+        if u1 != 1 {
+            biz_err = .Some(.TokenExpiredOrUsed)
+            fail sql.Error.Transaction
+        }
+        let u2 = tx.exec(sql"UPDATE heme_users SET password_phc = $phc, updated_at = $now_secs WHERE id = $uid AND tenant_id = $tid AND email = $t_email AND disabled_at IS NULL")?
+        if u2 != 1 {
+            biz_err = .Some(.UserDisabled)
+            fail sql.Error.Transaction
+        }
+        let _ = tx.exec(sql"DELETE FROM heme_sessions WHERE tenant_id = $tid AND user_id = $uid")?
+        let _ = tx.exec(sql"UPDATE heme_api_tokens SET revoked_at = $now_secs WHERE tenant_id = $tid AND user_id = $uid AND revoked_at IS NULL")?
+        let uid_s = "${uid}"
+        let act: Option<i64> = .Some(uid)
+        let _ = tx.exec(sql"INSERT INTO heme_audit_log (tenant_id, actor_user_id, action, subject, created_at) VALUES ($tid, $act, 'auth.password_reset', $uid_s, $now_secs)")?
+        uid
+    }) catch {
+        err => { match biz_err { .Some(ae) => { fail ae }, .None => { fail .Sql(err) } } }
+    }
+}
+
+/// Creates a single-use organization invite token bound to `invite_email` and `role`,
+/// invalidating prior unused invites for the same email in `TenantScope`.
+pub fn create_org_invite(
+    invite_email: str,
+    role: str,
+    ttl_secs: i64,
+    actor_user_id: i64,
+    now_secs: i64,
+) -> str needs { sql.Db, heme_data.TenantScope, std.sys.Random } fails { AuthError } {
+    let tid = require_tenant_id()?
+    let email = normalize_email(invite_email)?
+    if !is_valid_role(role) { fail .InvalidRole }
+    if ttl_secs <= 0 { fail .InvalidTtl }
+    let exp = checked_add_i64(now_secs, ttl_secs)?
+    let raw = random_hex(32u64)?
+    let h = sha256_hex(raw)
+    let biz_err: Option<AuthError> = .None
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        if ensure_active_member_tx(tx, tid, actor_user_id)? is .Some(ae) {
+            biz_err = .Some(ae)
+            fail sql.Error.Transaction
+        }
+        let _ = tx.exec(sql"UPDATE heme_tokens SET used_at = $now_secs WHERE tenant_id = $tid AND kind = 'org_invite' AND target_email = $email AND used_at IS NULL")?
+        let _ = tx.exec(sql"INSERT INTO heme_tokens (token_hash, tenant_id, user_id, kind, target_email, role, expires_at, created_at) VALUES ($h, $tid, $actor_user_id, 'org_invite', $email, $role, $exp, $now_secs)")?
+        let act: Option<i64> = .Some(actor_user_id)
+        tx.exec(sql"INSERT INTO heme_audit_log (tenant_id, actor_user_id, action, subject, created_at) VALUES ($tid, $act, 'org.invite_created', $email, $now_secs)")?
+    }) catch {
+        err => { match biz_err { .Some(ae) => { fail ae }, .None => { fail .Sql(err) } } }
+    }
+    raw
+}
+
+/// Atomically accepts an organization invite by registering the invited email as a verified member
+/// with the invite's bound `role`.
+pub fn accept_org_invite_register(
+    raw_token: str,
+    pw: str,
+    policy: PasswordPolicy,
+    kdf_cfg: Argon2idConfig,
+    now_secs: i64,
+) -> AuthUser needs { sql.Db, heme_data.TenantScope, std.sys.Random } fails { AuthError } {
+    let tid = require_tenant_id()?
+    if !is_valid_hex_token(raw_token) { fail .InvalidToken }
+    if pw.len() > MAX_PASSWORD_BYTES { fail .WeakPassword }
+    let h = sha256_hex(raw_token)
+    let tok_opt = sql"SELECT user_id, kind, target_email, role, expires_at, used_at FROM heme_tokens WHERE token_hash = $h AND tenant_id = $tid AND kind = 'org_invite' LIMIT 1".query_opt<TokenRow>() catch {
+        e => { fail .Sql(e) }
+    }
+    let tok = match tok_opt { .Some(t) => t, .None => { fail .TokenExpiredOrUsed } }
+    if tok.used_at is .Some(_) || tok.expires_at <= now_secs { fail .TokenExpiredOrUsed }
+    let org_row = sql"SELECT slug FROM heme_orgs WHERE id = $tid LIMIT 1".query_opt<OrgSlugRow>() catch {
+        e => { fail .Sql(e) }
+    }
+    let org_slug = match org_row { .Some(r) => r.slug, .None => { fail .OrgNotFound } }
+    let email = tok.target_email.clone()
+    let role = tok.role.clone()
+    let ctx: Vec<str> = Vec.new()
+    ctx.push(email.clone())
+    ctx.push(email_local_part(email))
+    ctx.push(org_slug)
+    let report = evaluate_password(pw, policy, ctx.view_of()) catch { e => { fail .Password(e) } }
+    if !report.ok { fail .WeakPassword }
+    let salt = std.sys.Random.bytes(16u64) catch { e => { fail .Os(e) } }
+    let phc = hash_argon2id(pw, salt, kdf_cfg) catch { e => { fail .Kdf(e) } }
+    let biz_err: Option<AuthError> = .None
+    let new_uid = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let u1 = tx.exec(sql"UPDATE heme_tokens SET used_at = $now_secs WHERE token_hash = $h AND tenant_id = $tid AND kind = 'org_invite' AND used_at IS NULL AND expires_at > $now_secs")?
+        if u1 != 1 {
+            biz_err = .Some(.TokenExpiredOrUsed)
+            fail sql.Error.Transaction
+        }
+        let dup = tx.scalar_opt<i64>(sql"SELECT id FROM heme_users WHERE tenant_id = $tid AND email = $email LIMIT 1")?
+        if dup is .Some(_) {
+            biz_err = .Some(.EmailTaken)
+            fail sql.Error.Transaction
+        }
+        let uid = tx.scalar<i64>(sql"INSERT INTO heme_users (tenant_id, email, password_phc, email_verified_at, created_at, updated_at) VALUES ($tid, $email, $phc, $now_secs, $now_secs, $now_secs) RETURNING id")?
+        let _ = tx.exec(sql"INSERT INTO heme_memberships (tenant_id, user_id, role, created_at) VALUES ($tid, $uid, $role, $now_secs)")?
+        let act: Option<i64> = .Some(uid)
+        let _ = tx.exec(sql"INSERT INTO heme_audit_log (tenant_id, actor_user_id, action, subject, created_at) VALUES ($tid, $act, 'org.invite_accepted', $email, $now_secs)")?
+        uid
+    }) catch {
+        err => {
+            match biz_err {
+                .Some(ae) => { fail ae }
+                .None => {
+                    if err is sql.Error.UniqueViolation { fail .EmailTaken }
+                    fail .Sql(err)
+                }
+            }
+        }
+    }
+    AuthUser {
+        id: new_uid,
+        tenant_id: tid,
+        email,
+        role,
+        email_verified: true,
+        disabled: false,
+    }
+}
+
+/// Atomically accepts an invite for an existing active, email-verified tenant user without membership
+/// (or re-adds a previously removed member). Blocks unverified email pre-takeover and disabled users.
+pub fn accept_org_invite(raw_token: str, user_id: i64, now_secs: i64) -> str needs { sql.Db, heme_data.TenantScope } fails { AuthError } {
+    let tid = require_tenant_id()?
+    if !is_valid_hex_token(raw_token) { fail .InvalidToken }
+    let h = sha256_hex(raw_token)
+    let biz_err: Option<AuthError> = .None
+    sql.tx_write(|mut tx: sql.Tx| -> str {
+        let tok_opt = tx.query_opt<TokenRow>(sql"SELECT user_id, kind, target_email, role, expires_at, used_at FROM heme_tokens WHERE token_hash = $h AND tenant_id = $tid AND kind = 'org_invite' LIMIT 1")?
+        let tok = match tok_opt {
+            .Some(t) => t
+            .None => { biz_err = .Some(.TokenExpiredOrUsed); fail sql.Error.Transaction }
+        }
+        if tok.used_at is .Some(_) || tok.expires_at <= now_secs {
+            biz_err = .Some(.TokenExpiredOrUsed)
+            fail sql.Error.Transaction
+        }
+        let u_opt = tx.query_opt<UserMetaRow>(sql"SELECT email, email_verified_at, disabled_at FROM heme_users WHERE id = $user_id AND tenant_id = $tid LIMIT 1")?
+        let u = match u_opt {
+            .Some(r) => r
+            .None => { biz_err = .Some(.UserNotFound); fail sql.Error.Transaction }
+        }
+        if u.disabled_at is .Some(_) {
+            biz_err = .Some(.UserDisabled)
+            fail sql.Error.Transaction
+        }
+        if u.email_verified_at is .None {
+            biz_err = .Some(.EmailNotVerified)
+            fail sql.Error.Transaction
+        }
+        if !std.crypto.ct_eq(sha256_hex(u.email), sha256_hex(tok.target_email)) {
+            biz_err = .Some(.PermissionDenied)
+            fail sql.Error.Transaction
+        }
+        let u1 = tx.exec(sql"UPDATE heme_tokens SET used_at = $now_secs WHERE token_hash = $h AND tenant_id = $tid AND used_at IS NULL AND expires_at > $now_secs")?
+        if u1 != 1 {
+            biz_err = .Some(.TokenExpiredOrUsed)
+            fail sql.Error.Transaction
+        }
+        let role = tok.role
+        // Revoke any pre-removal sessions or API tokens so old higher-privilege creds never resurrect.
+        let _ = tx.exec(sql"DELETE FROM heme_sessions WHERE tenant_id = $tid AND user_id = $user_id")?
+        let _ = tx.exec(sql"UPDATE heme_api_tokens SET revoked_at = $now_secs WHERE tenant_id = $tid AND user_id = $user_id AND revoked_at IS NULL")?
+        let _ = tx.exec(sql"INSERT INTO heme_memberships (tenant_id, user_id, role, created_at) VALUES ($tid, $user_id, $role, $now_secs)")?
+        let act: Option<i64> = .Some(user_id)
+        let u_email = u.email
+        let _ = tx.exec(sql"INSERT INTO heme_audit_log (tenant_id, actor_user_id, action, subject, created_at) VALUES ($tid, $act, 'org.invite_accepted', $u_email, $now_secs)")?
+        role
+    }) catch {
+        err => {
+            match biz_err {
+                .Some(ae) => { fail ae }
+                .None => {
+                    if err is sql.Error.UniqueViolation { fail .AlreadyMember }
+                    fail .Sql(err)
+                }
+            }
+        }
+    }
+}
+
+/// Enrolls TOTP 2FA (disabled until `enable_totp` succeeds), encrypts the shared secret with
+/// AES-256-GCM bound to `(tenant_id, user_id)`, and stores 8 hashed recovery codes.
+/// Guards against concurrent `enable_totp` wiping via `DELETE ... WHERE enabled = 0`.
+pub fn enroll_totp(
+    user_id: i64,
+    enc_key: [u8],
+    issuer: str,
+    account: str,
+    now_secs: i64,
+) -> TotpEnrollment needs { sql.Db, heme_data.TenantScope, std.sys.Random } fails { AuthError } {
+    let tid = require_tenant_id()?
+    if enc_key.len() != 32u64 { fail .InvalidSecret }
+    let raw_ent = std.sys.Random.bytes(20u64) catch { e => { fail .Os(e) } }
+    let secret = secret_from_entropy(raw_ent) catch { e => { fail .Totp(e) } }
+    let secret_b32 = encode_secret_base32(secret)
+    let secret_enc = encrypt_totp_secret(enc_key, tid, user_id, secret)?
+    let cfg = TotpConfig.default(secret, issuer, account) catch { e => { fail .Totp(e) } }
+    let uri = cfg.to_uri() catch { e => { fail .Totp(e) } }
+    let rc_ent = std.sys.Random.bytes(64u64) catch { e => { fail .Os(e) } }
+    let plain_codes = recovery_codes_from_entropy(rc_ent, 8u64) catch { e => { fail .Totp(e) } }
+    let hashed: Vec<str> = Vec.with_capacity(plain_codes.len())
+    for i in 0..plain_codes.len() {
+        let h = hash_recovery_code(plain_codes[i]) catch { e => { fail .Totp(e) } }
+        hashed.push(h)
+    }
+    let biz_err: Option<AuthError> = .None
+    let _ = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        if ensure_active_user_tx(tx, tid, user_id)? is .Some(ae) {
+            biz_err = .Some(ae)
+            fail sql.Error.Transaction
+        }
+        let ex = tx.scalar_opt<i64>(sql"SELECT enabled FROM heme_totp WHERE tenant_id = $tid AND user_id = $user_id LIMIT 1")?
+        if ex is .Some(1) {
+            biz_err = .Some(.TotpAlreadyEnabled)
+            fail sql.Error.Transaction
+        }
+        if ex is .Some(_) {
+            let del = tx.exec(sql"DELETE FROM heme_totp WHERE tenant_id = $tid AND user_id = $user_id AND enabled = 0")?
+            if del != 1 {
+                biz_err = .Some(.TotpAlreadyEnabled)
+                fail sql.Error.Transaction
+            }
+        }
+        let _ = tx.exec(sql"DELETE FROM heme_recovery_codes WHERE tenant_id = $tid AND user_id = $user_id")?
+        let _ = tx.exec(sql"INSERT INTO heme_totp (tenant_id, user_id, secret_enc, enabled, last_step, created_at) VALUES ($tid, $user_id, $secret_enc, 0, -1, $now_secs)")?
+        for i in 0..hashed.len() {
+            let ch = hashed[i]
+            let _ = tx.exec(sql"INSERT INTO heme_recovery_codes (tenant_id, user_id, code_hash) VALUES ($tid, $user_id, $ch)")?
+        }
+        let uid_s = "${user_id}"
+        let act: Option<i64> = .Some(user_id)
+        tx.exec(sql"INSERT INTO heme_audit_log (tenant_id, actor_user_id, action, subject, created_at) VALUES ($tid, $act, 'totp.enrolled', $uid_s, $now_secs)")?
+    }) catch {
+        err => { match biz_err { .Some(ae) => { fail ae }, .None => { fail .Sql(err) } } }
+    }
+    TotpEnrollment { otpauth_uri: uri, secret_base32: secret_b32, recovery_codes: plain_codes }
+}
+
+/// Activates an enrolled TOTP secret for an active user after verifying a live code.
+pub fn enable_totp(user_id: i64, enc_key: [u8], code: str, unix_secs: u64) needs { sql.Db, heme_data.TenantScope } fails { AuthError } {
+    let tid = require_tenant_id()?
+    if enc_key.len() != 32u64 { fail .InvalidSecret }
+    if unix_secs > std.i64.MAX.to_u64() { fail .Overflow }
+    let row_opt = sql"SELECT t.secret_enc, t.enabled, t.last_step FROM heme_totp t JOIN heme_users u ON u.id = t.user_id AND u.tenant_id = t.tenant_id WHERE t.tenant_id = $tid AND t.user_id = $user_id AND u.disabled_at IS NULL LIMIT 1".query_opt<TotpRow>() catch {
+        e => { fail .Sql(e) }
+    }
+    let row = match row_opt { .Some(r) => r, .None => { fail .TotpNotEnrolled } }
+    if row.enabled == 1 { fail .TotpAlreadyEnabled }
+    let expected_enc = row.secret_enc.clone()
+    let secret = decrypt_totp_secret(enc_key, tid, user_id, row.secret_enc)?
+    let step_opt = totp_verify_no_replay(secret, unix_secs, 30u64, .Sha1, 6u8, code, 1u64, .None) catch {
+        e => { fail .Totp(e) }
+    }
+    let step_u64 = match step_opt { .Some(s) => s, .None => { fail .InvalidTotpCode } }
+    if step_u64 > std.i64.MAX.to_u64() { fail .Overflow }
+    let step = step_u64.to_i64()
+    let updated = sql"UPDATE heme_totp SET enabled = 1, last_step = $step WHERE tenant_id = $tid AND user_id = $user_id AND enabled = 0 AND secret_enc = $expected_enc AND EXISTS (SELECT 1 FROM heme_users WHERE id = $user_id AND tenant_id = $tid AND disabled_at IS NULL)".exec() catch {
+        e => { fail .Sql(e) }
+    }
+    if updated != 1 { fail .TotpAlreadyEnabled }
+    let _ = write_audit(tid, .Some(user_id), "totp.enabled", "${user_id}", unix_secs.to_i64()) catch { e => { fail .Sql(e) } }
+}
+
+/// Verifies a live TOTP code for an active user and persists `last_step` via CAS (`last_step < $step`).
+pub fn verify_totp_step(user_id: i64, enc_key: [u8], code: str, unix_secs: u64) needs { sql.Db, heme_data.TenantScope } fails { AuthError } {
+    let tid = require_tenant_id()?
+    if enc_key.len() != 32u64 { fail .InvalidSecret }
+    if unix_secs > std.i64.MAX.to_u64() { fail .Overflow }
+    let row_opt = sql"SELECT t.secret_enc, t.enabled, t.last_step FROM heme_totp t JOIN heme_users u ON u.id = t.user_id AND u.tenant_id = t.tenant_id WHERE t.tenant_id = $tid AND t.user_id = $user_id AND u.disabled_at IS NULL LIMIT 1".query_opt<TotpRow>() catch {
+        e => { fail .Sql(e) }
+    }
+    let row = match row_opt { .Some(r) => r, .None => { fail .TotpNotEnrolled } }
+    if row.enabled != 1 { fail .TotpNotEnrolled }
+    let secret = decrypt_totp_secret(enc_key, tid, user_id, row.secret_enc)?
+    let prev_opt: Option<u64> = if row.last_step >= 0 { .Some(row.last_step.to_u64()) } else { .None }
+    let step_opt = totp_verify_no_replay(secret, unix_secs, 30u64, .Sha1, 6u8, code, 1u64, prev_opt) catch {
+        e => { fail .Totp(e) }
+    }
+    let step_u64 = match step_opt {
+        .Some(s) => s
+        .None => {
+            let any_opt = totp_verify(secret, unix_secs, 30u64, .Sha1, 6u8, code, 1u64) catch {
+                e => { fail .Totp(e) }
+            }
+            if any_opt is .Some(_) { fail .TotpReplay }
+            fail .InvalidTotpCode
+        }
+    }
+    if step_u64 > std.i64.MAX.to_u64() { fail .Overflow }
+    let step = step_u64.to_i64()
+    let changed = sql"UPDATE heme_totp SET last_step = $step WHERE tenant_id = $tid AND user_id = $user_id AND enabled = 1 AND last_step < $step AND EXISTS (SELECT 1 FROM heme_users WHERE id = $user_id AND tenant_id = $tid AND disabled_at IS NULL)".exec() catch {
+        e => { fail .Sql(e) }
+    }
+    if changed != 1 { fail .TotpReplay }
+    let _ = write_audit(tid, .Some(user_id), "totp.verified", "${user_id}", unix_secs.to_i64()) catch { e => { fail .Sql(e) } }
+}
+
+/// Atomically consumes a single-use TOTP recovery code (requires active user and `enabled = 1`).
+pub fn consume_recovery_code(user_id: i64, candidate: str, now_secs: i64) needs { sql.Db, heme_data.TenantScope } fails { AuthError } {
+    let tid = require_tenant_id()?
+    let ch = hash_recovery_code(candidate) catch { e => { fail .Totp(e) } }
+    let ok_user = sql"SELECT t.enabled FROM heme_totp t JOIN heme_users u ON u.id = t.user_id AND u.tenant_id = t.tenant_id WHERE t.tenant_id = $tid AND t.user_id = $user_id AND t.enabled = 1 AND u.disabled_at IS NULL LIMIT 1".scalar_opt<i64>() catch {
+        e => { fail .Sql(e) }
+    }
+    if ok_user is .None { fail .TotpNotEnrolled }
+    let changed = sql"UPDATE heme_recovery_codes SET used_at = $now_secs WHERE tenant_id = $tid AND user_id = $user_id AND code_hash = $ch AND used_at IS NULL AND EXISTS (SELECT 1 FROM heme_users WHERE id = $user_id AND tenant_id = $tid AND disabled_at IS NULL) AND EXISTS (SELECT 1 FROM heme_totp WHERE tenant_id = $tid AND user_id = $user_id AND enabled = 1)".exec() catch {
+        e => { fail .Sql(e) }
+    }
+    if changed != 1 { fail .InvalidRecoveryCode }
+    let _ = write_audit(tid, .Some(user_id), "totp.recovery_used", "${user_id}", now_secs) catch { e => { fail .Sql(e) } }
+}
+
+/// Enforces RBAC permission for an active tenant member via `heme/session`'s `RbacPolicy`.
+pub fn require_member_permission(policy: RbacPolicy, user_id: i64, permission: str) needs { sql.Db, heme_data.TenantScope } fails { AuthError } {
+    let tid = require_tenant_id()?
+    let role_opt = sql"SELECT m.role FROM heme_memberships m JOIN heme_users u ON u.id = m.user_id AND u.tenant_id = m.tenant_id WHERE m.tenant_id = $tid AND m.user_id = $user_id AND u.disabled_at IS NULL LIMIT 1".query_opt<RoleRow>() catch {
+        e => { fail .Sql(e) }
+    }
+    let role = match role_opt { .Some(r) => r.role, .None => { fail .PermissionDenied } }
+    let roles: Vec<str> = Vec.new()
+    roles.push(role)
+    if !policy.is_allowed(roles.view_of(), permission) {
+        fail .PermissionDenied
+    }
+}
+
+fn scope_list_contains(scopes_csv: str, required: str) -> bool {
+    if !is_valid_single_scope(required) { return false }
+    let raw: [u8] = scopes_csv
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let st = i
+        while i < n && raw[i] != ',' { i += 1u64 }
+        let item = scopes_csv[st..i].trim()
+        if item == "*" || item == required { return true }
+        if i < n && raw[i] == ',' { i += 1u64 }
+    }
+    false
+}
+
+fn is_valid_token_prefix(prefix: str) -> bool {
+    if !prefix.starts_with("heme_") || prefix.len() != 21u64 { return false }
+    let raw: [u8] = prefix
+    for i in 5u64..21u64 {
+        let b = raw[i]
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Issues a scoped Personal Access Token (`heme_<16hex>.<64hex>`), storing only SHA-256 of the secret.
+/// Requires active tenant membership inside `tx_write` and retries on 64-bit prefix collision.
+pub fn issue_api_token(
+    user_id: i64,
+    name: str,
+    scopes: str,
+    ttl_secs: i64,
+    now_secs: i64,
+) -> ApiTokenIssued needs { sql.Db, heme_data.TenantScope, std.sys.Random } fails { AuthError } {
+    let tid = require_tenant_id()?
+    let clean_name = name.trim()
+    if clean_name.len() == 0u64 || clean_name.len() > 80u64 || has_ctrl_or_bidi(clean_name) {
+        fail .InvalidAction
+    }
+    let clean_scopes = validate_scopes(scopes)?
+    if ttl_secs <= 0 { fail .InvalidTtl }
+    let exp = checked_add_i64(now_secs, ttl_secs)?
+    let secret = random_hex(32u64)?
+    let shash = sha256_hex(secret)
+    let attempt: u64 = 0u64
+    while attempt < 3u64 {
+        let phex = random_hex(8u64)?
+        let prefix = "heme_${phex}"
+        let biz_err: Option<AuthError> = .None
+        let inserted = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+            if ensure_active_member_tx(tx, tid, user_id)? is .Some(ae) {
+                biz_err = .Some(ae)
+                fail sql.Error.Transaction
+            }
+            let new_id = tx.scalar<i64>(sql"INSERT INTO heme_api_tokens (tenant_id, user_id, name, prefix, secret_hash, scopes, expires_at, created_at) VALUES ($tid, $user_id, $clean_name, $prefix, $shash, $clean_scopes, $exp, $now_secs) RETURNING id")?
+            let act: Option<i64> = .Some(user_id)
+            let _ = tx.exec(sql"INSERT INTO heme_audit_log (tenant_id, actor_user_id, action, subject, created_at) VALUES ($tid, $act, 'token.issued', $prefix, $now_secs)")?
+            new_id
+        }) catch {
+            e => {
+                if biz_err is .Some(ae) { fail ae }
+                if e is sql.Error.UniqueViolation {
+                    attempt += 1u64
+                    continue
+                }
+                fail .Sql(e)
+            }
+        }
+        return ApiTokenIssued { id: inserted, token: "${prefix}.${secret}", prefix, expires_at: exp }
+    }
+    fail .InvalidToken
+}
+
+/// Verifies a scoped Personal Access Token in constant time under `TenantScope`.
+/// Requires active user, active membership, valid `prefix` + `required_scope`, and atomic monotonic `last_used_at` update.
+pub fn verify_api_token(raw_token: str, required_scope: str, now_secs: i64) -> ApiTokenPrincipal needs { sql.Db, heme_data.TenantScope } fails { AuthError } {
+    let tid = require_tenant_id()?
+    if !is_valid_single_scope(required_scope) { fail .InvalidScope }
+    let raw: [u8] = raw_token
+    let dot = for i in 0u64..raw.len() {
+        if raw[i] == '.' { break i }
+    } else {
+        fail .InvalidToken
+    }
+    if dot == 0u64 || dot + 1u64 >= raw.len() { fail .InvalidToken }
+    let prefix = raw_token[0u64..dot]
+    let secret = raw_token[(dot + 1u64)..raw.len()]
+    if !is_valid_token_prefix(prefix) || !is_valid_hex_token(secret) { fail .InvalidToken }
+    let row_opt = sql"SELECT t.id, t.user_id, t.tenant_id, t.secret_hash, t.scopes, t.expires_at, t.revoked_at, u.disabled_at FROM heme_api_tokens t JOIN heme_users u ON u.id = t.user_id AND u.tenant_id = t.tenant_id JOIN heme_memberships m ON m.user_id = t.user_id AND m.tenant_id = t.tenant_id WHERE t.prefix = $prefix AND t.tenant_id = $tid LIMIT 1".query_opt<ApiTokenRow>() catch {
+        e => { fail .Sql(e) }
+    }
+    let row = match row_opt { .Some(r) => r, .None => { fail .InvalidToken } }
+    if !std.crypto.ct_eq(sha256_hex(secret), row.secret_hash) { fail .InvalidToken }
+    if row.revoked_at is .Some(_) || row.expires_at <= now_secs { fail .TokenExpiredOrUsed }
+    if row.disabled_at is .Some(_) { fail .UserDisabled }
+    if !scope_list_contains(row.scopes, required_scope) { fail .PermissionDenied }
+    let tok_id = row.id
+    let updated = sql"UPDATE heme_api_tokens SET last_used_at = CASE WHEN last_used_at IS NULL OR last_used_at < $now_secs THEN $now_secs ELSE last_used_at END WHERE id = $tok_id AND tenant_id = $tid AND revoked_at IS NULL AND expires_at > $now_secs AND EXISTS (SELECT 1 FROM heme_users u JOIN heme_memberships m ON m.user_id = u.id AND m.tenant_id = u.tenant_id WHERE u.id = heme_api_tokens.user_id AND u.tenant_id = heme_api_tokens.tenant_id AND u.disabled_at IS NULL)".exec() catch {
+        e => { fail .Sql(e) }
+    }
+    if updated != 1 { fail .TokenExpiredOrUsed }
+    ApiTokenPrincipal { token_id: tok_id, user_id: row.user_id, tenant_id: row.tenant_id, scopes: row.scopes }
+}
+
+/// Revokes an API token belonging to `user_id` under `TenantScope`.
+pub fn revoke_api_token(token_id: i64, user_id: i64, now_secs: i64) needs { sql.Db, heme_data.TenantScope } fails { AuthError } {
+    let tid = require_tenant_id()?
+    let changed = sql"UPDATE heme_api_tokens SET revoked_at = $now_secs WHERE id = $token_id AND user_id = $user_id AND tenant_id = $tid AND revoked_at IS NULL".exec() catch {
+        e => { fail .Sql(e) }
+    }
+    if changed != 1 { fail .InvalidToken }
+    let _ = write_audit(tid, .Some(user_id), "token.revoked", "${token_id}", now_secs) catch { e => { fail .Sql(e) } }
+}
+
+fn is_safe_claim_str(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() == 0u64 || raw.len() > 200u64 { return false }
+    for b in raw {
+        if b < 0x20u8 || b == 0x7Fu8 || b == '"' || b == '\\' { return false }
+    }
+    true
+}
+
+/// Signs an HS256 JWT access token (pure Blood `std.crypto.hmac_sha256`, verified by Blood `jwt`).
+pub fn issue_access_jwt(
+    secret: [u8],
+    user_id: i64,
+    issuer: str,
+    audience: str,
+    ttl_secs: i64,
+    now_secs: i64,
+) -> str needs { heme_data.TenantScope, std.sys.Random } fails { AuthError } {
+    let tid = require_tenant_id()?
+    if secret.len() < 32u64 { fail .InvalidSecret }
+    if user_id <= 0 { fail .UserNotFound }
+    if ttl_secs <= 0 { fail .InvalidTtl }
+    if !is_safe_claim_str(issuer) || !is_safe_claim_str(audience) { fail .InvalidClaim }
+    let exp = checked_add_i64(now_secs, ttl_secs)?
+    let jti = random_hex(16u64)?
+    let hdr_b64 = std.enc.base64_str("{\"alg\":\"HS256\",\"typ\":\"JWT\"}", std.enc.Base64.UrlNoPad)
+    let pay_json = "{\"iss\":\"${issuer}\",\"aud\":\"${audience}\",\"sub\":\"${tid}:${user_id}\",\"iat\":${now_secs},\"exp\":${exp},\"jti\":\"${jti}\"}"
+    let pay_b64 = std.enc.base64_str(pay_json, std.enc.Base64.UrlNoPad)
+    let signing_in = "${hdr_b64}.${pay_b64}"
+    let mac = std.crypto.hmac_sha256(secret, signing_in)
+    let sig_b64 = std.enc.base64_str(mac, std.enc.Base64.UrlNoPad)
+    "${signing_in}.${sig_b64}"
+}
+
+fn parse_pos_i64(s: str) -> Option<i64> {
+    let raw: [u8] = s
+    if raw.len() == 0u64 { return .None }
+    let v: u64 = 0u64
+    let max_u = std.i64.MAX.to_u64()
+    for b in raw {
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if v > (max_u - d) / 10u64 { return .None }
+        v = v * 10u64 + d
+    }
+    if v == 0u64 { return .None }
+    .Some(v.to_i64())
+}
+
+/// Verifies an HS256 JWT via Blood's first-party `jwt.verify_with` (pure-Blood HMAC + `ct_eq`)
+/// and confirms the `sub` tenant matches the active `TenantScope`.
+pub fn verify_access_jwt(
+    secret: [u8],
+    token: str,
+    issuer: str,
+    audience: str,
+    now_secs: i64,
+) -> JwtPrincipal needs { heme_data.TenantScope } fails { AuthError } {
+    let tid = require_tenant_id()?
+    if secret.len() < 32u64 { fail .InvalidSecret }
+    let val = jwt.Validation {
+        allowed_algorithms: jwt.AlgorithmSet.only(.HS256),
+        now: now_secs,
+        leeway: 0u64,
+        require_exp: true,
+        require_nbf: false,
+        require_iat: true,
+        require_iss: true,
+        require_sub: true,
+        require_jti: true,
+        reject_future_iat: true,
+        issuer: .Some(issuer.clone()),
+        audience: .Contains(audience.clone()),
+        subject: .None,
+        required_typ: .Some("JWT"),
+        limits: jwt.Limits.default(),
+    }
+    let parsed = jwt.verify_with(
+        token,
+        ["HS256"],
+        val,
+        32u64,
+        |_hdr, signing_input, sig_bytes| {
+            let expected = std.crypto.hmac_sha256(secret, signing_input)
+            std.crypto.ct_eq(expected, sig_bytes)
+        },
+    ) catch { e => { fail .Jwt(e) } }
+    let sub = match parsed.claims.sub { .Some(s) => s, .None => { fail .InvalidToken } }
+    let sb: [u8] = sub
+    let colon = for i in 0u64..sb.len() {
+        if sb[i] == ':' { break i }
+    } else {
+        fail .InvalidToken
+    }
+    let tok_tid = match parse_pos_i64(sub[0u64..colon]) { .Some(v) => v, .None => { fail .InvalidToken } }
+    let tok_uid = match parse_pos_i64(sub[(colon + 1u64)..sb.len()]) { .Some(v) => v, .None => { fail .InvalidToken } }
+    if tok_tid != tid { fail .PermissionDenied }
+    let jti = match parsed.claims.jti { .Some(s) => s, .None => { fail .InvalidToken } }
+    let exp = match parsed.claims.exp { .Some(v) => v, .None => { fail .InvalidToken } }
+    JwtPrincipal { user_id: tok_uid, tenant_id: tok_tid, jti, exp }
+}
+
+fn oa_hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+fn oa_is_reg_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-' || b == '.' || b == '_' || b == '~'
+}
+
+fn oa_valid_port(raw: [u8], start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    let p: u64 = 0u64
+    for i in start..end {
+        let b = raw[i]
+        if b < '0' || b > '9' { return false }
+        p = p * 10u64 + (b - '0').to_u64()
+        if p > 65535u64 { return false }
+    }
+    p > 0u64
+}
+
+fn oa_eq_ci(raw: [u8], start: u64, end: u64, lower: [u8]) -> bool {
+    if end - start != lower.len() { return false }
+    for i in 0u64..lower.len() {
+        let c = raw[start + i]
+        let lc = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lc != lower[i] { return false }
+    }
+    true
+}
+
+fn oa_valid_ipv4(raw: [u8], start: u64, end: u64) -> bool {
+    let i = start
+    let octets: u64 = 0u64
+    while i < end {
+        if octets >= 4u64 { return false }
+        let d_start = i
+        let val: u64 = 0u64
+        while i < end && raw[i] >= '0' && raw[i] <= '9' {
+            val = val * 10u64 + (raw[i] - '0').to_u64()
+            if val > 255u64 { return false }
+            i += 1u64
+        }
+        if i == d_start || (i - d_start > 1u64 && raw[d_start] == '0') { return false }
+        octets += 1u64
+        if i < end {
+            if raw[i] != '.' || i + 1u64 == end { return false }
+            i += 1u64
+        }
+    }
+    octets == 4u64
+}
+
+fn oa_valid_ipv6(raw: [u8], start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    let i = start
+    let groups: u64 = 0u64
+    let seen_compress = false
+    if raw[i] == ':' {
+        if i + 1u64 >= end || raw[i + 1u64] != ':' { return false }
+        seen_compress = true
+        i += 2u64
+        if i == end { return true }
+    }
+    while i < end {
+        if groups >= 8u64 { return false }
+        let g_start = i
+        while i < end && !(oa_hex(raw[i]) is .None) { i += 1u64 }
+        if i < end && raw[i] == '.' {
+            if groups > 6u64 || !oa_valid_ipv4(raw, g_start, end) { return false }
+            groups += 2u64
+            i = end
+            break
+        }
+        let g_len = i - g_start
+        if g_len == 0u64 || g_len > 4u64 { return false }
+        groups += 1u64
+        if i == end { break }
+        if raw[i] != ':' { return false }
+        i += 1u64
+        if i == end { return false }
+        if raw[i] == ':' {
+            if seen_compress { return false }
+            seen_compress = true
+            i += 1u64
+            if i == end { break }
+        }
+    }
+    if seen_compress { groups < 8u64 } else { groups == 8u64 }
+}
+
+fn oa_auth_ep_has_reserved_query(u: str) -> bool fails { AuthError } {
+    let raw: [u8] = u
+    let n = raw.len()
+    let q = for i in 0u64..n {
+        if raw[i] == '?' { break i }
+    } else {
+        return false
+    }
+    let i = q + 1u64
+    // Reject extra '?' (e.g. "??state=fixed") inside query string
+    for k in i..n {
+        if raw[k] == '?' { return true }
+    }
+    while i < n {
+        let st = i
+        while i < n && raw[i] != '=' && raw[i] != '&' { i += 1u64 }
+        let dec = strict_percent_decode(u[st..i]) catch {
+            AuthError.InvalidToken => { return true }
+            e => { fail e }
+        }
+        let db: [u8] = dec
+        let dl = db.len()
+        if oa_eq_ci(db, 0u64, dl, "state")
+            || oa_eq_ci(db, 0u64, dl, "redirect_uri")
+            || oa_eq_ci(db, 0u64, dl, "client_id")
+            || oa_eq_ci(db, 0u64, dl, "code_challenge")
+            || oa_eq_ci(db, 0u64, dl, "code_challenge_method")
+            || oa_eq_ci(db, 0u64, dl, "response_type")
+            || oa_eq_ci(db, 0u64, dl, "nonce")
+            || oa_eq_ci(db, 0u64, dl, "scope")
+        {
+            return true
+        }
+        while i < n && raw[i] != '&' { i += 1u64 }
+        if i < n && raw[i] == '&' { i += 1u64 }
+    }
+    false
+}
+
+fn is_safe_oauth_endpoint(u: str) -> bool {
+    let raw: [u8] = u
+    let n = raw.len()
+    if n < 10u64 || n > 1024u64 { return false }
+    for i in 0u64..n {
+        let b = raw[i]
+        if b <= 0x20u8 || b >= 0x7Fu8 || b == '#' || b == '<' || b == '>' || b == '"' || b == '\'' || b == '\\' {
+            return false
+        }
+        if b == '%' && (i + 2u64 >= n || oa_hex(raw[i + 1u64]) is .None || oa_hex(raw[i + 2u64]) is .None) {
+            return false
+        }
+    }
+    let is_https = n > 8u64 && oa_eq_ci(raw, 0u64, 5u64, "https") && raw[5] == ':' && raw[6] == '/' && raw[7] == '/'
+    let is_http = n > 7u64 && oa_eq_ci(raw, 0u64, 4u64, "http") && raw[4] == ':' && raw[5] == '/' && raw[6] == '/'
+    if !is_https && !is_http { return false }
+    let h_start: u64 = if is_https { 8u64 } else { 7u64 }
+    let h_end = for i in h_start..n {
+        if raw[i] == '/' || raw[i] == '?' { break i }
+    } else {
+        n
+    }
+    if h_start >= h_end { return false }
+    // Parse host[:port], rejecting userinfo `@` and invalid IPv6/host/port.
+    if raw[h_start] == '[' {
+        let close = for i in (h_start + 1u64)..h_end {
+            if raw[i] == ']' { break i }
+        } else {
+            return false
+        }
+        if !oa_valid_ipv6(raw, h_start + 1u64, close) { return false }
+        if close + 1u64 < h_end {
+            if raw[close + 1u64] != ':' || !oa_valid_port(raw, close + 2u64, h_end) { return false }
+        }
+        if is_http {
+            return oa_eq_ci(raw, h_start, close + 1u64, "[::1]")
+        }
+        return true
+    }
+    let colon = for i in h_start..h_end {
+        if raw[i] == ':' { break i }
+    } else {
+        h_end
+    }
+    if colon == h_start { return false }
+    for i in h_start..colon {
+        if !oa_is_reg_byte(raw[i]) { return false }
+    }
+    if colon < h_end && !oa_valid_port(raw, colon + 1u64, h_end) { return false }
+    if is_http {
+        return oa_eq_ci(raw, h_start, colon, "127.0.0.1") || oa_eq_ci(raw, h_start, colon, "localhost")
+    }
+    true
+}
+
+/// Builds an OAuth 2.1 + PKCE S256 authorization start payload using `heme/oauth`.
+pub fn oauth_start_pkce(
+    preset: OAuthProviderPreset,
+    client_id: str,
+    redirect_uri: str,
+    scopes: str,
+) -> OAuthStart needs { std.sys.Random } fails { AuthError } {
+    if client_id.trim().len() == 0u64 || client_id.len() > 256u64 || has_ctrl_or_bidi(client_id) {
+        fail .InvalidOAuthClient
+    }
+    if scopes.len() > 512u64 || has_ctrl_or_bidi(scopes) {
+        fail .InvalidScope
+    }
+    let (auth_ep, token_ep) = match preset {
+        .GitHub => ("https://github.com/login/oauth/authorize", "https://github.com/login/oauth/access_token"),
+        .Google => ("https://accounts.google.com/o/oauth2/v2/auth", "https://oauth2.googleapis.com/token"),
+        .Oidc { auth_endpoint, token_endpoint } => (auth_endpoint.clone(), token_endpoint.clone()),
+    }
+    if !is_safe_oauth_endpoint(auth_ep) || !is_safe_oauth_endpoint(token_ep) || !is_safe_oauth_endpoint(redirect_uri) || oa_auth_ep_has_reserved_query(auth_ep)? {
+        fail .InvalidOAuthUrl
+    }
+    let pkce_rand = std.sys.Random.bytes(32u64) catch { e => { fail .Os(e) } }
+    let pkce = PkceChallenge.from_random_bytes(pkce_rand) catch { e => { fail .OAuth(e) } }
+    let verifier = pkce.verifier.clone()
+    let state = random_hex(16u64)?
+    let nonce = random_hex(16u64)?
+    let req = AuthRequest {
+        auth_endpoint: auth_ep.clone(),
+        client_id: client_id.clone(),
+        redirect_uri: redirect_uri.clone(),
+        scope: scopes.clone(),
+        state: state.clone(),
+        nonce: nonce.clone(),
+        pkce: .Some(pkce),
+    }
+    OAuthStart {
+        auth_url: req.build_url(),
+        state,
+        nonce,
+        code_verifier: verifier,
+        token_endpoint: token_ep.clone(),
+    }
+}
+
+fn strict_percent_decode(s: str) -> str fails { AuthError } {
+    let raw: [u8] = s
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if b == '+' {
+            out.push_byte(' ')
+            i += 1u64
+        } else if b == '%' {
+            if i + 2u64 >= n { fail .InvalidToken }
+            let hi = match oa_hex(raw[i + 1u64]) { .Some(v) => v, .None => { fail .InvalidToken } }
+            let lo = match oa_hex(raw[i + 2u64]) { .Some(v) => v, .None => { fail .InvalidToken } }
+            out.push_byte((hi << 4u8) | lo)
+            i += 3u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => { fail .InvalidToken } }
+}
+
+/// Strictly verifies an OAuth 2.1 callback query string:
+/// - Requires `expected_state.len() >= 16` (never skips CSRF check)
+/// - Rejects malformed `%XX` escapes and invalid UTF-8 bytes
+/// - Rejects duplicate `code`, `state`, `error`, or `error_description` params
+/// - Validates `state` in constant time **before** checking `error=...` (blocks error CSRF)
+pub fn oauth_verify_callback(query_in: str, expected_state: str) -> CallbackResult fails { AuthError } {
+    if expected_state.len() < 16u64 { fail .OAuth(.InvalidState) }
+    let query = if query_in.starts_with("?") { query_in[1u64..query_in.len()].clone() } else { query_in.clone() }
+    let saw_code = false
+    let saw_state = false
+    let saw_err = false
+    let saw_desc = false
+    let got_state = ""
+    if query.len() > 0u64 {
+        let pairs = query.split("&")
+        for pair in pairs {
+            if pair.len() == 0u64 { continue }
+            if pair.contains("=") {
+                let eq = pair.find("=") catch { std.NotFound => pair.len() }
+                let k = strict_percent_decode(pair[0u64..eq])?
+                let v = strict_percent_decode(pair[(eq + 1u64)..pair.len()])?
+                if k == "code" {
+                    if saw_code { fail .InvalidToken }
+                    saw_code = true
+                } else if k == "state" {
+                    if saw_state { fail .InvalidToken }
+                    saw_state = true
+                    got_state = v
+                } else if k == "error" {
+                    if saw_err { fail .InvalidToken }
+                    saw_err = true
+                } else if k == "error_description" {
+                    if saw_desc { fail .InvalidToken }
+                    saw_desc = true
+                }
+            } else {
+                let _ = strict_percent_decode(pair)?
+            }
+        }
+    }
+    if !saw_state || !std.crypto.ct_eq(got_state, expected_state) {
+        fail .OAuth(.StateMismatch)
+    }
+    parse_callback(query_in, expected_state) catch { e => { fail .OAuth(e) } }
+}
+
+/// Lists immutable tenant-scoped security audit events (newest first, `1..=200`).
+pub fn list_audit_events(limit: u64) -> Vec<AuditEvent> needs { sql.Db, heme_data.TenantScope } fails { AuthError } {
+    let tid = require_tenant_id()?
+    if limit == 0u64 || limit > 200u64 { fail .InvalidLimit }
+    let lim = limit.to_i64()
+    sql"SELECT id, actor_user_id, action, subject, created_at FROM heme_audit_log WHERE tenant_id = $tid ORDER BY id DESC LIMIT $lim".query_as<AuditEvent>() catch {
+        e => { fail .Sql(e) }
+    }
+}

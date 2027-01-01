@@ -1,0 +1,447 @@
+// Real SQLite 3 end-to-end & security regression tests for heme v1.3.0 `heme_auth`.
+namespace heme_auth
+
+test "heme_auth full flow: org, register, login, email verify, sessions, TOTP AES-GCM, RBAC, PAT, JWT, invite, reset, OAuth, audit" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let migs = auth_migrations(.Sqlite)?
+        assert(heme_data.migrate_up(migs)? == 3)
+        // Reversible all the way down (1003 -> 1002 -> 1001) and back up
+        assert(heme_data.rollback_last(migs)? is .Some(1003))
+        assert(heme_data.rollback_last(migs)? is .Some(1002))
+        assert(heme_data.rollback_last(migs)? is .Some(1001))
+        assert(heme_data.migrate_up(migs)? == 3)
+
+        let pg_migs = auth_migrations(.Postgres)?
+        assert(pg_migs.len() == 3u64)
+
+        let now: i64 = 1750000000
+        let kdf_cfg = Argon2idConfig.insecure_test_only()
+        let policy = PasswordPolicy.nist()
+        let cookie_sec: [u8] = "heme-auth-cookie-secret-key-32b!"
+        let jwt_sec: [u8] = "heme-auth-jwt-hs256-secret-32by!"
+        let totp_key: [u8] = "heme-auth-totp-aes256gcm-key-32!"
+        let wrong_totp_key: [u8] = "other-auth-totp-aes256gcm-key32!"
+
+        let org1 = create_org("acme-co", "Acme Corp", now)?
+        let org2 = create_org("beta-co", "Beta Corp", now)?
+        assert(org1 > 0 && org2 > org1)
+
+        // Duplicate slug rejected
+        let dup_slug = false
+        let _ = create_org("ACME-CO", "Dup", now) catch {
+            AuthError.SlugTaken => { dup_slug = true; 0i64 }
+            e => { fail e }
+        }
+        assert(dup_slug)
+
+        provide { heme_data.FixedTenant(org1) } {
+            // Weak password (contains org slug / email local part) rejected
+            let weak_ctx = false
+            let _ = register_user(RegisterArgs {
+                email: "alice@acme.test",
+                password: "super-alice-passphrase-99!",
+                role: "owner",
+                policy,
+                kdf_cfg,
+                now_secs: now,
+            }) catch {
+                AuthError.WeakPassword => {
+                    weak_ctx = true
+                    AuthUser { id: 0, tenant_id: 0, email: "", role: "", email_verified: false, disabled: false }
+                }
+                e => { fail e }
+            }
+            assert(weak_ctx)
+
+            let alice = register_user(RegisterArgs {
+                email: "  Alice@Acme.Test ",
+                password: "correct-horse-battery-staple-91!",
+                role: "owner",
+                policy,
+                kdf_cfg,
+                now_secs: now,
+            })?
+            assert(alice.email == "alice@acme.test" && alice.role == "owner" && !alice.email_verified)
+
+            // Unknown email & wrong password both return InvalidCredentials
+            let unk_login = false
+            let _ = authenticate_password("nobody@acme.test", "correct-horse-battery-staple-91!", kdf_cfg, now) catch {
+                AuthError.InvalidCredentials => {
+                    unk_login = true
+                    LoginOutcome { user: alice.clone(), needs_rehash: false, totp_required: false }
+                }
+                e => { fail e }
+            }
+            assert(unk_login)
+
+            let ok_login = authenticate_password("ALICE@acme.test", "correct-horse-battery-staple-91!", kdf_cfg, now)?
+            assert(ok_login.user.id == alice.id && !ok_login.totp_required && !ok_login.needs_rehash)
+
+            // Higher target_kdf triggers needs_rehash == true
+            let stronger = authenticate_password("alice@acme.test", "correct-horse-battery-staple-91!", Argon2idConfig { mem_kib: 128, iterations: 2, parallelism: 1, out_len: 32 }, now)?
+            assert(stronger.needs_rehash)
+
+            // Sibling email_verify invalidation: issuing v2 invalidates v1
+            let v1 = issue_email_verify_token(alice.id, 3600, now)?
+            let v2 = issue_email_verify_token(alice.id, 3600, now + 1)?
+            let v1_gone = false
+            let _ = consume_email_verify_token(v1, now + 2) catch {
+                AuthError.TokenExpiredOrUsed => { v1_gone = true; 0i64 }
+                e => { fail e }
+            }
+            assert(v1_gone)
+            assert(consume_email_verify_token(v2, now + 2)? == alice.id)
+
+            // Session create -> verify (incl. backward clock skew!) -> rotate -> revoke -> revoke_all
+            let s1 = create_session(alice.id, cookie_sec, 3600, "Agent/1.0", now)?
+            let si = verify_session(s1.cookie_value, cookie_sec, 600, now + 60)?
+            assert(si.user_id == alice.id && si.role == "owner")
+            // Backward skew (5s behind last_seen_at) MUST NOT delete session
+            let _ = verify_session(s1.cookie_value, cookie_sec, 600, now + 55)?
+            // Idle expiry in list_sessions
+            assert(list_sessions(alice.id, 600, now + 60)?.len() == 1u64)
+            assert(list_sessions(alice.id, 600, now + 700)?.len() == 0u64)
+            // rotate_session rejects abs_ttl <= 0
+            let bad_ttl = false
+            let _ = rotate_session(s1.cookie_value, cookie_sec, 600, 0, "Agent/2", now + 61) catch {
+                AuthError.InvalidTtl => { bad_ttl = true; s1 }
+                e => { fail e }
+            }
+            assert(bad_ttl)
+            let s2 = rotate_session(s1.cookie_value, cookie_sec, 600, 3600, "Agent/2", now + 61)?
+            revoke_session(s2.cookie_value, cookie_sec, now + 62)?
+            let s2_rev = false
+            let _ = revoke_session(s2.cookie_value, cookie_sec, now + 63) catch {
+                AuthError.SessionExpired => { s2_rev = true }
+                e => { fail e }
+            }
+            assert(s2_rev)
+            let s3 = create_session(alice.id, cookie_sec, 3600, "Agent/3", now + 64)?
+            assert(revoke_all_sessions(alice.id, now + 65)? == 1)
+            let s3_gone = false
+            let _ = verify_session(s3.cookie_value, cookie_sec, 600, now + 66) catch {
+                AuthError.SessionExpired => { s3_gone = true; si.clone() }
+                e => { fail e }
+            }
+            assert(s3_gone)
+
+            // TOTP AES-256-GCM at rest + wrong key rejected + enable + replay blocked + recovery code
+            let enr = enroll_totp(alice.id, totp_key, "heme", "alice@acme.test", now)?
+            let aid = alice.id
+            let stored_enc = sql"SELECT secret_enc FROM heme_totp WHERE tenant_id = $org1 AND user_id = $aid".scalar<str>()?
+            assert(stored_enc.starts_with("v1:") && !stored_enc.contains(enr.secret_base32))
+            let sec_bytes = decode_secret_base32(enr.secret_base32)?
+            let code_now = totp_str(sec_bytes, now.to_u64(), 30u64, .Sha1, 6u8)?
+            let bad_key = false
+            let _ = enable_totp(alice.id, wrong_totp_key, code_now, now.to_u64()) catch {
+                AuthError.CryptoError => { bad_key = true }
+                e => { fail e }
+            }
+            assert(bad_key)
+            // Recovery code rejected before TOTP is enabled
+            let early_rc = false
+            let _ = consume_recovery_code(alice.id, enr.recovery_codes[0], now) catch {
+                AuthError.TotpNotEnrolled => { early_rc = true }
+                e => { fail e }
+            }
+            assert(early_rc)
+            enable_totp(alice.id, totp_key, code_now, now.to_u64())?
+            let totp_rep = false
+            let _ = verify_totp_step(alice.id, totp_key, code_now, now.to_u64()) catch {
+                AuthError.TotpReplay => { totp_rep = true }
+                e => { fail e }
+            }
+            assert(totp_rep)
+            let next_ts = (now + 30).to_u64()
+            let code_next = totp_str(sec_bytes, next_ts, 30u64, .Sha1, 6u8)?
+            verify_totp_step(alice.id, totp_key, code_next, next_ts)?
+            consume_recovery_code(alice.id, enr.recovery_codes[0], now + 40)?
+            let rc_rep = false
+            let _ = consume_recovery_code(alice.id, enr.recovery_codes[0], now + 41) catch {
+                AuthError.InvalidRecoveryCode => { rc_rep = true }
+                e => { fail e }
+            }
+            assert(rc_rep)
+
+            // RBAC + API token (strict scope validation, empty required_scope fails closed)
+            let rbac = RbacPolicy.new()
+            rbac.grant("owner", "*")
+            rbac.grant("viewer", "projects:read")
+            require_member_permission(rbac, alice.id, "billing:write")?
+
+            let bad_sc = false
+            let _ = issue_api_token(alice.id, "bad", ",,,", 3600, now) catch {
+                AuthError.InvalidScope => {
+                    bad_sc = true
+                    ApiTokenIssued { id: 0, token: "", prefix: "", expires_at: 0 }
+                }
+                e => { fail e }
+            }
+            assert(bad_sc)
+            let pat = issue_api_token(alice.id, "  ci-bot  ", "projects:read, metrics:read, projects:read", 3600, now)?
+            let empty_req = false
+            let _ = verify_api_token(pat.token, "", now + 10) catch {
+                AuthError.InvalidScope => {
+                    empty_req = true
+                    ApiTokenPrincipal { token_id: 0, user_id: 0, tenant_id: 0, scopes: "" }
+                }
+                e => { fail e }
+            }
+            assert(empty_req)
+            let pp = verify_api_token(pat.token, "projects:read", now + 10)?
+            assert(pp.user_id == alice.id && pp.scopes == "projects:read,metrics:read")
+
+            // JWT cross-tenant isolation
+            let tok_jwt = issue_access_jwt(jwt_sec, alice.id, "https://auth.heme.dev", "heme-api", 900, now)?
+            let jp = verify_access_jwt(jwt_sec, tok_jwt, "https://auth.heme.dev", "heme-api", now + 60)?
+            assert(jp.user_id == alice.id)
+            provide { heme_data.FixedTenant(org2) } {
+                let x_jwt = false
+                let _ = verify_access_jwt(jwt_sec, tok_jwt, "https://auth.heme.dev", "heme-api", now + 60) catch {
+                    AuthError.PermissionDenied => { x_jwt = true; jp.clone() }
+                    e => { fail e }
+                }
+                assert(x_jwt)
+            }
+
+            // Org invite -> accept_org_invite_register -> bob logs in as verified viewer
+            let inv = create_org_invite("bob@acme.test", "viewer", 3600, alice.id, now + 70)?
+            let bob = accept_org_invite_register(inv, "violet-meadow-river-88!", policy, kdf_cfg, now + 75)?
+            assert(bob.email == "bob@acme.test" && bob.role == "viewer" && bob.email_verified)
+            let bob_deny = false
+            let _ = require_member_permission(rbac, bob.id, "billing:write") catch {
+                AuthError.PermissionDenied => { bob_deny = true }
+                e => { fail e }
+            }
+            assert(bob_deny)
+
+            // Password reset invalidates both sessions AND API tokens!
+            let s_alice = create_session(alice.id, cookie_sec, 3600, "Agent/Reset", now + 80)?
+            let rtok = issue_password_reset_token("alice@acme.test", 600, now + 80)?
+            let rraw = match rtok { .Some(s) => s, .None => { assert(false); "" } }
+            assert(consume_password_reset_token(rraw, "brand-new-secure-passphrase-42!", policy, kdf_cfg, now + 85)? == alice.id)
+            let pat_rev = false
+            let _ = verify_api_token(pat.token, "projects:read", now + 86) catch {
+                AuthError.TokenExpiredOrUsed => { pat_rev = true; pp.clone() }
+                e => { fail e }
+            }
+            assert(pat_rev)
+            let s_gone = false
+            let _ = verify_session(s_alice.cookie_value, cookie_sec, 600, now + 86) catch {
+                AuthError.SessionExpired => { s_gone = true; si.clone() }
+                e => { fail e }
+            }
+            assert(s_gone)
+            let re_login = authenticate_password("alice@acme.test", "brand-new-secure-passphrase-42!", kdf_cfg, now + 90)?
+            assert(re_login.totp_required)
+
+            // Deleted membership blocks login, PAT, session, and create_org_invite;
+            // re-inviting revokes pre-removal session and wildcard PAT.
+            let bob_pre_sess = create_session(bob.id, cookie_sec, 3600, "Bob/Pre", now + 89)?
+            let bob_pat = issue_api_token(bob.id, "bob-bot", "*", 3600, now + 90)?
+            let bob_id = bob.id
+            let _ = sql"DELETE FROM heme_memberships WHERE tenant_id = $org1 AND user_id = $bob_id".exec()?
+            let bob_login_block = false
+            let _ = authenticate_password("bob@acme.test", "violet-meadow-river-88!", kdf_cfg, now + 91) catch {
+                AuthError.InvalidCredentials => { bob_login_block = true; ok_login.clone() }
+                e => { fail e }
+            }
+            assert(bob_login_block)
+            let bob_pat_block = false
+            let _ = verify_api_token(bob_pat.token, "projects:read", now + 91) catch {
+                AuthError.InvalidToken => { bob_pat_block = true; pp.clone() }
+                e => { fail e }
+            }
+            assert(bob_pat_block)
+            let bob_inv_block = false
+            let _ = create_org_invite("x@acme.test", "owner", 3600, bob.id, now + 91) catch {
+                AuthError.PermissionDenied => { bob_inv_block = true; "" }
+                e => { fail e }
+            }
+            assert(bob_inv_block)
+
+            // Re-accept org invite for previously removed active verified user:
+            // OLD pre-removal session and wildcard API token MUST stay dead!
+            let bob_pre_pat = issue_api_token(bob.id, "bob-pre", "*", 3600, now + 90) catch {
+                AuthError.PermissionDenied => ApiTokenIssued { id: 0, token: "", prefix: "", expires_at: 0 }
+                e => { fail e }
+            }
+            assert(bob_pre_pat.id == 0)
+            let inv2 = create_org_invite("bob@acme.test", "viewer", 3600, alice.id, now + 95)?
+            assert(accept_org_invite(inv2, bob.id, now + 96)? == "viewer")
+            let bob_pat_still_rev = false
+            let _ = verify_api_token(bob_pat.token, "projects:read", now + 97) catch {
+                AuthError.TokenExpiredOrUsed => { bob_pat_still_rev = true; pp.clone() }
+                e => { fail e }
+            }
+            assert(bob_pat_still_rev)
+            let bob_sess_still_dead = false
+            let _ = verify_session(bob_pre_sess.cookie_value, cookie_sec, 600, now + 97) catch {
+                AuthError.SessionExpired => { bob_sess_still_dead = true; si.clone() }
+                e => { fail e }
+            }
+            assert(bob_sess_still_dead)
+
+            // Disabled user blocked from login, RBAC, rotate_session (deletes row!), and verify_session
+            let bob_sess = create_session(bob.id, cookie_sec, 3600, "Bob/1", now + 98)?
+            let bob_id2 = bob.id
+            let _ = sql"UPDATE heme_users SET disabled_at = $now WHERE id = $bob_id2 AND tenant_id = $org1".exec()?
+            let bob_dis_login = false
+            let _ = authenticate_password("bob@acme.test", "violet-meadow-river-88!", kdf_cfg, now + 99) catch {
+                AuthError.InvalidCredentials => { bob_dis_login = true; ok_login.clone() }
+                e => { fail e }
+            }
+            assert(bob_dis_login)
+            let bob_dis_rot = false
+            let _ = rotate_session(bob_sess.cookie_value, cookie_sec, 600, 3600, "Bob/2", now + 99) catch {
+                AuthError.UserDisabled => { bob_dis_rot = true; bob_sess }
+                e => { fail e }
+            }
+            assert(bob_dis_rot)
+            let bob_dis_rbac = false
+            let _ = require_member_permission(rbac, bob.id, "projects:read") catch {
+                AuthError.PermissionDenied => { bob_dis_rbac = true }
+                e => { fail e }
+            }
+            assert(bob_dis_rbac)
+            let _ = sql"UPDATE heme_users SET disabled_at = NULL WHERE id = $bob_id2 AND tenant_id = $org1".exec()?
+            // Pre-disable session MUST NOT resurrect after re-enable!
+            let bob_resurrect = false
+            let _ = verify_session(bob_sess.cookie_value, cookie_sec, 600, now + 100) catch {
+                AuthError.SessionExpired => { bob_resurrect = true; si.clone() }
+                e => { fail e }
+            }
+            assert(bob_resurrect)
+
+            // Wildcard PAT rejects whitespace/invalid required_scope
+            let star_pat = issue_api_token(alice.id, "star", "*", 3600, now + 100)?
+            let ws_scope_bad = false
+            let _ = verify_api_token(star_pat.token, "   ", now + 101) catch {
+                AuthError.InvalidScope => { ws_scope_bad = true; pp.clone() }
+                e => { fail e }
+            }
+            assert(ws_scope_bad)
+
+            // Cross-tenant TOTP hijack blocked (org2 cannot enroll alice's user_id)
+            provide { heme_data.FixedTenant(org2) } {
+                let x_totp = false
+                let _ = enroll_totp(alice.id, totp_key, "evil", "alice@acme.test", now + 97) catch {
+                    AuthError.UserNotFound => {
+                        x_totp = true
+                        TotpEnrollment { otpauth_uri: "", secret_base32: "", recovery_codes: Vec.new() }
+                    }
+                    e => { fail e }
+                }
+                assert(x_totp)
+                assert(list_audit_events(50u64)?.len() == 0u64)
+            }
+
+            // Audit log populated for org1
+            assert(list_audit_events(50u64)?.len() >= 10u64)
+        }
+    }
+}
+
+test "heme_auth strict email and OAuth 2.1 URL/CSRF validation" {
+    provide { std.sys.Random.Live } {
+        let bad_emails: Vec<str> = Vec.new()
+        bad_emails.push("a@..b")
+        bad_emails.push("a@.b.c")
+        bad_emails.push("a@b.c.")
+        bad_emails.push("a@b..c")
+        bad_emails.push("a@b/c.d")
+        bad_emails.push("a@-b.com")
+        for em in bad_emails {
+            let bad = false
+            let _ = normalize_email(em) catch {
+                AuthError.InvalidEmail => { bad = true; "" }
+                e => { fail e }
+            }
+            assert(bad)
+        }
+
+        // OAuth loopback prefix bypass & userinfo & backslash blocked
+        let bad_ep: Vec<str> = Vec.new()
+        bad_ep.push("http://localhostevil.com/auth")
+        bad_ep.push("http://127.0.0.1.evil.com/auth")
+        bad_ep.push("http://localhost@evil.com/auth")
+        bad_ep.push("https:///x")
+        bad_ep.push("https://[bad-ipv6]/auth")
+        bad_ep.push("https://[user@evil.com]/auth")
+        bad_ep.push("http://[::1]evil/auth")
+        bad_ep.push("https://idp.example.com/auth?state=fixed")
+        bad_ep.push("https://idp.example.com/auth?stat%65=fixed")
+        bad_ep.push("https://idp.example.com/auth??state=fixed")
+        bad_ep.push("https://user:pass@evil.com/auth")
+        bad_ep.push("https://good.com\\@evil.com/auth")
+        for ep in bad_ep {
+            let rej = false
+            let _ = oauth_start_pkce(
+                .Oidc { auth_endpoint: ep.clone(), token_endpoint: "https://idp.example.com/token" },
+                "cid-1",
+                "https://app.example.com/cb",
+                "openid",
+            ) catch {
+                AuthError.InvalidOAuthUrl => {
+                    rej = true
+                    OAuthStart { auth_url: "", state: "", nonce: "", code_verifier: "", token_endpoint: "" }
+                }
+                e => { fail e }
+            }
+            assert(rej)
+        }
+
+        // Valid loopback allowed
+        let ok_loop = oauth_start_pkce(
+            .Oidc { auth_endpoint: "http://127.0.0.1:8080/auth", token_endpoint: "http://localhost:8080/token" },
+            "cid-1",
+            "http://[::1]:3000/cb",
+            "openid",
+        )?
+        assert(ok_loop.state.len() == 32u64)
+
+        // Empty expected_state rejected; error CSRF blocked; duplicate state rejected
+        let emp_st = false
+        let _ = oauth_verify_callback("code=abc&state=1234567890abcdef", "") catch {
+            AuthError.OAuth(OAuthError.InvalidState) => { emp_st = true; CallbackResult { code: "", state: "" } }
+            e => { fail e }
+        }
+        assert(emp_st)
+
+        let err_csrf = false
+        let _ = oauth_verify_callback("error=access_denied&state=wrong_state_12345", "right_state_12345") catch {
+            AuthError.OAuth(OAuthError.StateMismatch) => { err_csrf = true; CallbackResult { code: "", state: "" } }
+            e => { fail e }
+        }
+        assert(err_csrf)
+
+        let dup_st = false
+        let _ = oauth_verify_callback("code=x&state=bad_123456789012&state=good_12345678901", "good_12345678901") catch {
+            AuthError.InvalidToken => { dup_st = true; CallbackResult { code: "", state: "" } }
+            e => { fail e }
+        }
+        assert(dup_st)
+
+        // Malformed %XX & percent-encoded duplicate stat%65 rejected
+        let bad_pct = false
+        let _ = oauth_verify_callback("code=abc%ZZ&state=good_12345678901", "good_12345678901") catch {
+            AuthError.InvalidToken => { bad_pct = true; CallbackResult { code: "", state: "" } }
+            e => { fail e }
+        }
+        assert(bad_pct)
+
+        let pct_dup = false
+        let _ = oauth_verify_callback("code=x&stat%65=good_12345678901&state=good_12345678901", "good_12345678901") catch {
+            AuthError.InvalidToken => { pct_dup = true; CallbackResult { code: "", state: "" } }
+            e => { fail e }
+        }
+        assert(pct_dup)
+
+        let bare_pct = false
+        let _ = oauth_verify_callback("code=abc&state=good_12345678901&bad%ZZ", "good_12345678901") catch {
+            AuthError.InvalidToken => { bare_pct = true; CallbackResult { code: "", state: "" } }
+            e => { fail e }
+        }
+        assert(bare_pct)
+    }
+}

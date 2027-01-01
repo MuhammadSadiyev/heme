@@ -2,6 +2,23 @@
 
 All notable changes to `heme` are documented here.
 
+## `v1.3.0` — 2027-01-01
+
+Third milestone on the flagship full-stack path (`v1.1` → `v2.0`): adds **`v2/auth` (`heme_auth`)** built directly on top of Blood `0.0.30`'s `sql`, `jwt` (pure), and `std.crypto.aes_gcm_*`, plus `heme` `kdf`, `password`, `totp`, `oauth`, `session`, and `heme_data` — zero C/C++/Rust FFI (`caps: [Clock, Random]`, `sql.sqlite` isolated to `test_deps`).
+
+### Added
+- **`v2/auth` (`heme_auth`):**
+  - **Reversible migrations (`1001..=1003`, SQLite + PostgreSQL):** composite tenant foreign keys `(tenant_id, user_id)` referencing `heme_users(tenant_id, id)` across all child tables, `CHECK (kind IN ('email_verify','password_reset','org_invite'))`, and FK/expiry cleanup indexes.
+  - **Orgs & password auth:** `create_org`, `register_user` (strict DNS-label email normalization, `PasswordPolicy` with real `org_slug` + email + local part, Argon2id PHC, atomic membership + audit), `authenticate_password` (`1024 B` cap, timing-equalized unknown-email Argon2id, denies disabled accounts and deleted memberships without oracle, `needs_rehash`, `totp_required`).
+  - **DB-backed signed sessions:** `create_session`, `verify_session` (HMAC cookie, overflow/skew-safe idle+abs TTL, all-device wipe on disabled user, orphan cleanup on missing membership), atomic `rotate_session` (`RotateOutcome` commits DELETE on disabled/expired/orphaned rows), `revoke_session` (`RETURNING user_id` audit), `revoke_all_sessions`, `list_sessions` (idle-filtered).
+  - **Single-use hashed tokens & org invites:** `issue_email_verify_token`/`consume_email_verify_token`, `issue_password_reset_token`/`consume_password_reset_token` (token-before-Argon2id DoS guard, `context_words`, revokes ALL sessions & API tokens, `target_email` binding), `create_org_invite` (`ensure_active_member_tx`), `accept_org_invite_register`, and `accept_org_invite` (blocks unverified pre-takeover, wipes pre-removal sessions & API tokens).
+  - **TOTP 2FA (AES-256-GCM at rest):** `enroll_totp` (AAD bound to `(tenant_id, user_id)`, 8 hashed recovery codes, `DELETE ... WHERE enabled = 0`), `enable_totp` (`secret_enc` CAS + active-user check), `verify_totp_step` (`last_step < $step` CAS + active-user check), `consume_recovery_code` (requires `enabled = 1` + active user).
+  - **RBAC, PATs, JWT & OAuth 2.1 PKCE:** `require_member_permission`, scoped PATs (`heme_<16hex>.<64hex>`, 64-bit prefix collision retry, strict comma-only scope parsing, fail-closed `required_scope`, monotonic `last_used_at` CAS), pure-Blood HS256 JWTs verified via Blood `jwt.verify_with`, strict OAuth 2.1 PKCE presets (`GitHub`/`Google`/`Oidc`, RFC 3986 IPv4/IPv6 + loopback host validation, percent-decoded reserved query blocking, strict `state`-before-`error` CSRF + `%XX` callback validation), and tenant-scoped `list_audit_events`.
+
+### Security Verification
+- **4 independent Devil's Advocate rounds**, final verdict: **`yaxshi`** (0 genuine bugs remaining).
+- Local (`blood 0.0.30`, LLVM 23): `blood check v2/auth` ✅, `blood lint v2/auth` (`0 lint findings`) ✅, `blood test v2/auth` (`2/2 passed`) ✅.
+
 ## `v1.2.0` — 2027-01-01
 
 Second milestone on the flagship full-stack path (`v1.1` → `v2.0`): adds **`v2/data` (`heme_data`)** directly on top of Blood `0.0.30`'s first-party `sql` (plus `sql.sqlite` in `test_deps` only) and `heme/paginate` — zero reinvention of pooling, parameter binding, or `sql.load_many_with_key`.
