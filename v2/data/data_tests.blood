@@ -1,0 +1,710 @@
+// Real SQLite 3 integration tests for heme v1.2.0 `heme_data` via `sql.sqlite.Memory`.
+namespace heme_data
+
+@derive(sql.Row, Eq, Show)
+struct ProjectRow {
+    pub id: i64
+    pub tenant_id: i64
+    pub name: str
+    pub version: i64
+    pub deleted_at: Option<i64>
+}
+
+@derive(sql.Row, Eq, Show)
+struct TaskRow {
+    pub id: i64
+    pub project_id: i64
+    pub title: str
+}
+
+fn demo_migrations() -> Vec<ReversibleMigration> {
+    let m: Vec<ReversibleMigration> = Vec.new()
+    m.push(ReversibleMigration {
+        version: 1,
+        name: "create_projects",
+        up: "CREATE TABLE projects (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER NOT NULL, name TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER)",
+        down: "DROP TABLE projects",
+    })
+    m.push(ReversibleMigration {
+        version: 2,
+        name: "create_tasks_and_notes",
+        up: "CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, title TEXT NOT NULL); CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL)",
+        down: "DROP TABLE notes; DROP TABLE tasks;",
+    })
+    m
+}
+
+test "heme_data reversible multi-stmt migrations, read-only status, txn-control guard, checksum drift" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let migs = demo_migrations()
+        // Read-only status inside sql.ReadOnly BEFORE any migration table exists returns all Pending
+        provide { sql.ReadOnly } {
+            let s0 = migration_status(migs)?
+            assert(s0.len() == 2 && s0[0].state is .Pending && s0[1].state is .Pending)
+        }
+
+        // Empty DB rollback returns None and leaves ZERO tables created
+        let empty_rb = rollback_last(migs)?
+        assert(empty_rb is .None)
+        let tbl_cnt = sql"SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'".scalar<i64>()?
+        assert(tbl_cnt == 0)
+
+        // Forward apply multi-statement v2
+        assert(migrate_up(migs)? == 2)
+        assert(migrate_up(migs)? == 0)
+        let s1 = migration_status(migs)?
+        assert(s1[0].state is .Applied && s1[1].state is .Applied)
+
+        // Checksum mismatch rejected on rollback
+        let tampered: Vec<ReversibleMigration> = Vec.new()
+        tampered.push(migs[0].clone())
+        tampered.push(ReversibleMigration {
+            version: 2,
+            name: "create_tasks_and_notes",
+            up: "CREATE TABLE tasks (id INTEGER PRIMARY KEY)",
+            down: "DROP TABLE tasks",
+        })
+        let drift_hit = false
+        let _ = rollback_last(tampered) catch {
+            DataError.ChecksumMismatch { version } => {
+                assert(version == 2)
+                drift_hit = true
+                .None
+            }
+            err => { fail err }
+        }
+        assert(drift_hit)
+
+        // Comment-only down script rejected with IrreversibleMigration
+        let comment_down: Vec<ReversibleMigration> = Vec.new()
+        comment_down.push(migs[0].clone())
+        comment_down.push(ReversibleMigration {
+            version: 2,
+            name: "create_tasks_and_notes",
+            up: migs[1].up.clone(),
+            down: "-- nothing here",
+        })
+        let irrev = false
+        let _ = rollback_last(comment_down) catch {
+            DataError.IrreversibleMigration { .. } => { irrev = true; .None }
+            err => { fail err }
+        }
+        assert(irrev)
+
+        // Transaction-control in down script rejected with InvalidScript
+        let bad_txn: Vec<ReversibleMigration> = Vec.new()
+        bad_txn.push(migs[0].clone())
+        bad_txn.push(ReversibleMigration {
+            version: 2,
+            name: "create_tasks_and_notes",
+            up: migs[1].up.clone(),
+            down: "COMMIT; DROP TABLE tasks",
+        })
+        let txn_err = false
+        let _ = rollback_last(bad_txn) catch {
+            DataError.InvalidScript => { txn_err = true; .None }
+            err => { fail err }
+        }
+        assert(txn_err)
+
+        // validate_plan rejects comment-only up and BOM-only name
+        let bad_up: Vec<ReversibleMigration> = Vec.new()
+        bad_up.push(ReversibleMigration { version: 1, name: "empty", up: "-- only comment", down: "DROP TABLE x" })
+        let up_err = false
+        let _ = migration_status(bad_up) catch {
+            DataError.InvalidMigrationPlan => { up_err = true; Vec<MigrationStatusEntry>.new() }
+            err => { fail err }
+        }
+        assert(up_err)
+
+        let bom_name: Vec<ReversibleMigration> = Vec.new()
+        bom_name.push(ReversibleMigration { version: 1, name: "\u{FEFF}  ", up: "CREATE TABLE x (id INT)", down: "DROP TABLE x" })
+        let bn_err = false
+        let _ = migration_status(bom_name) catch {
+            DataError.InvalidMigrationPlan => { bn_err = true; Vec<MigrationStatusEntry>.new() }
+            err => { fail err }
+        }
+        assert(bn_err)
+
+        // migration_status reports ChecksumMismatch (not just rollback_last)
+        let smm = migration_status(tampered)?
+        assert(smm.len() == 2 && smm[0].state is .Applied && smm[1].state is .ChecksumMismatch)
+
+        // rollback_last rejects UnknownMigrationVersion when DB has version not in plan
+        let only_v1: Vec<ReversibleMigration> = Vec.new()
+        only_v1.push(migs[0].clone())
+        let su = migration_status(only_v1)?
+        assert(su.len() == 2 && su[1].state is .UnknownApplied)
+        let unk_err = false
+        let _ = rollback_last(only_v1) catch {
+            DataError.UnknownMigrationVersion { version } => {
+                assert(version == 2)
+                unk_err = true
+                .None
+            }
+            err => { fail err }
+        }
+        assert(unk_err)
+
+        // Real multi-statement rollback (DROP TABLE notes; DROP TABLE tasks;)
+        let rb = rollback_last(migs)?
+        assert(rb is .Some(2))
+        let s2 = migration_status(migs)?
+        assert(s2[0].state is .Applied && s2[1].state is .Pending)
+        assert(migrate_up(migs)? == 1)
+
+        // SQLite PRAGMA foreign_keys = OFF; ...; PRAGMA foreign_keys = ON; rollback via begin_with_foreign_keys
+        let fk_migs: Vec<ReversibleMigration> = Vec.new()
+        fk_migs.push(migs[0].clone())
+        fk_migs.push(migs[1].clone())
+        fk_migs.push(ReversibleMigration {
+            version: 3,
+            name: "fk_table_rebuild",
+            up: "CREATE TABLE fk_parent (id INTEGER PRIMARY KEY); CREATE TABLE fk_child (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES fk_parent(id));",
+            down: "PRAGMA foreign_keys = OFF; DROP TABLE fk_parent; DROP TABLE fk_child; PRAGMA foreign_keys = ON;",
+        })
+        assert(migrate_up(fk_migs)? == 1)
+        assert(rollback_last(fk_migs)? is .Some(3))
+
+        // PRAGMA foreign_key_check violation rolls back atomically and leaves v3 applied
+        let fk_fail_migs: Vec<ReversibleMigration> = Vec.new()
+        fk_fail_migs.push(migs[0].clone())
+        fk_fail_migs.push(migs[1].clone())
+        fk_fail_migs.push(ReversibleMigration {
+            version: 3,
+            name: "fk_orphan_rollback",
+            up: "CREATE TABLE fk_p2 (id INTEGER PRIMARY KEY); CREATE TABLE fk_c2 (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES fk_p2(id));",
+            down: "PRAGMA foreign_keys = OFF; INSERT INTO fk_c2 (id, pid) VALUES (1, 999); PRAGMA foreign_keys = ON;",
+        })
+        assert(migrate_up(fk_fail_migs)? == 1)
+        let fk_viol = false
+        let _ = rollback_last(fk_fail_migs) catch {
+            DataError.Sql(sql.Error.ForeignKeyViolation) => { fk_viol = true; .None }
+            err => { fail err }
+        }
+        assert(fk_viol)
+        let s_after_fk = migration_status(fk_fail_migs)?
+        assert(s_after_fk[2].state is .Applied)
+        assert(sql"SELECT count(*) FROM fk_c2".scalar<i64>()? == 0)
+    }
+}
+
+test "heme_data atomic multi-stmt seeds, tenant isolation, CAS bounds, bound cursor, SipKey load_many" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let migs = demo_migrations()
+        let _ = migrate_up(migs)?
+
+        // Empty seeds returns 0 without creating heme_seeds
+        assert(run_seeds([], 1700000000)? == 0u64)
+        let seeds_tbl = sql"SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'heme_seeds'".scalar<i64>()?
+        assert(seeds_tbl == 0)
+
+        // Multi-statement seed runs atomically
+        let seeds: Vec<Seed> = Vec.new()
+        seeds.push(Seed {
+            name: "001_projects",
+            sql_script: "INSERT INTO projects (tenant_id, name) VALUES (1, 'Alpha'), (1, 'Beta'), (1, 'Gamma'); INSERT INTO projects (tenant_id, name) VALUES (2, 'Other');",
+        })
+        seeds.push(Seed {
+            name: "002_tasks",
+            sql_script: "INSERT INTO tasks (project_id, title) VALUES (1, 'Spec'), (1, 'Build'), (3, 'Ship')",
+        })
+        assert(run_seeds(seeds, 1700000000)? == 2u64)
+        assert(run_seeds(seeds, 1700000001)? == 0u64)
+
+        // Duplicate seed name rejected
+        let dup_seeds: Vec<Seed> = Vec.new()
+        dup_seeds.push(Seed { name: "dup", sql_script: "INSERT INTO notes (body) VALUES ('a')" })
+        dup_seeds.push(Seed { name: "dup", sql_script: "INSERT INTO notes (body) VALUES ('b')" })
+        let dup_err = false
+        let _ = run_seeds(dup_seeds, 1700000002) catch {
+            DataError.DuplicateSeedName => { dup_err = true; 0u64 }
+            err => { fail err }
+        }
+        assert(dup_err)
+
+        // Preflight atomicity: new seed before mismatched seed does NOT commit!
+        let mixed: Vec<Seed> = Vec.new()
+        mixed.push(Seed { name: "003_should_not_commit", sql_script: "INSERT INTO notes (body) VALUES ('leak')" })
+        mixed.push(Seed { name: "001_projects", sql_script: "INSERT INTO notes (body) VALUES ('tampered')" })
+        let mismatch = false
+        let _ = run_seeds(mixed, 1700000003) catch {
+            DataError.SeedMismatch => { mismatch = true; 0u64 }
+            err => { fail err }
+        }
+        assert(mismatch)
+        let notes_count = sql"SELECT count(*) FROM notes".scalar<i64>()?
+        assert(notes_count == 0)
+
+        // BOM-only seed name & comment-only seed script rejected; mid-seed SQL failure rolls back atomically
+        let bom_seed: Vec<Seed> = Vec.new()
+        bom_seed.push(Seed { name: "\u{FEFF}\t", sql_script: "INSERT INTO notes (body) VALUES ('x')" })
+        let bs_err = false
+        let _ = run_seeds(bom_seed, 1700000004) catch {
+            DataError.InvalidSeedName => { bs_err = true; 0u64 }
+            err => { fail err }
+        }
+        assert(bs_err)
+
+        let cmt_seed: Vec<Seed> = Vec.new()
+        cmt_seed.push(Seed { name: "cmt_only", sql_script: "-- nothing" })
+        let cs_err = false
+        let _ = run_seeds(cmt_seed, 1700000004) catch {
+            DataError.InvalidScript => { cs_err = true; 0u64 }
+            err => { fail err }
+        }
+        assert(cs_err)
+
+        let partial_fail: Vec<Seed> = Vec.new()
+        partial_fail.push(Seed { name: "004_mid_fail", sql_script: "INSERT INTO notes (body) VALUES ('rolled_back'); INSERT INTO nonexistent_tbl (x) VALUES (1);" })
+        let pf_err = false
+        let _ = run_seeds(partial_fail, 1700000005) catch {
+            DataError.Sql(_) => { pf_err = true; 0u64 }
+            err => { fail err }
+        }
+        assert(pf_err)
+        assert(sql"SELECT count(*) FROM notes".scalar<i64>()? == 0)
+
+        let fk_seed: Vec<Seed> = Vec.new()
+        fk_seed.push(Seed { name: "005_fk_pragma", sql_script: "PRAGMA foreign_keys = OFF; INSERT INTO notes (body) VALUES ('x');" })
+        let fk_s_err = false
+        let _ = run_seeds(fk_seed, 1700000006) catch {
+            DataError.InvalidScript => { fk_s_err = true; 0u64 }
+            err => { fail err }
+        }
+        assert(fk_s_err)
+
+        let secret: [u8] = "heme-v12-cursor-signing-key-32b!"
+
+        // Invalid tenant ID rejected
+        provide { FixedTenant(0) } {
+            let bad_t = false
+            let _ = soft_delete("projects", 1, 100) catch {
+                DataError.InvalidTenantId => { bad_t = true }
+                err => { fail err }
+            }
+            assert(bad_t)
+        }
+
+        provide { FixedTenant(1) } {
+            // Paginate with `?status=active` in base_url -> uses `&cursor=` (not double `?`)
+            let p1 = paginate_ids(secret, KeysetArgs {
+                table: "projects",
+                base_url: "/api/projects?status=active",
+                after_cursor: .None,
+                limit: 2u64,
+                max_limit: 50u64,
+                include_deleted: false,
+            })?
+            assert(p1.ids.len() == 2 && p1.ids[0] == 1 && p1.ids[1] == 2)
+            assert(p1.has_more)
+            assert(p1.link_header.contains("?status=active&cursor="))
+
+            // Real Page-2 cursor continuation on same (table, tenant_id) + valid IPv6 base_url
+            let p_v6 = paginate_ids(secret, KeysetArgs {
+                table: "projects",
+                base_url: "http://[::1]:8080/projects",
+                after_cursor: .None,
+                limit: 2u64,
+                max_limit: 50u64,
+                include_deleted: false,
+            })?
+            assert(p_v6.link_header.contains("<http://[::1]:8080/projects?cursor="))
+            let p2 = paginate_ids(secret, KeysetArgs {
+                table: "projects",
+                base_url: "https://api.example.com/projects",
+                after_cursor: p1.next_cursor.clone(),
+                limit: 2u64,
+                max_limit: 50u64,
+                include_deleted: false,
+            })?
+            assert(p2.ids.len() == 1 && p2.ids[0] == 3 && !p2.has_more && p2.next_cursor is .None && p2.link_header.len() == 0u64)
+
+            // Short secret rejected upfront even when has_more == false
+            let short_sec = false
+            let _ = paginate_ids("too-short", KeysetArgs {
+                table: "projects", base_url: "/api/projects", after_cursor: .None,
+                limit: 10u64, max_limit: 50u64, include_deleted: false,
+            }) catch {
+                DataError.Pagination(PaginateError.InvalidSecret) => {
+                    short_sec = true
+                    KeysetPage { ids: Vec.new(), has_more: false, next_cursor: .None, link_header: "" }
+                }
+                err => { fail err }
+            }
+            assert(short_sec)
+
+            // Tampered cursor rejected with CursorTampered
+            let tampered_tok = "${p1.next_cursor.clone() ?? ""}x"
+            let bad_mac = false
+            let _ = paginate_ids(secret, KeysetArgs {
+                table: "projects", base_url: "/api/projects", after_cursor: .Some(tampered_tok),
+                limit: 2u64, max_limit: 50u64, include_deleted: false,
+            }) catch {
+                DataError.Pagination(PaginateError.InvalidCursor) | DataError.Pagination(PaginateError.CursorTampered) => {
+                    bad_mac = true
+                    KeysetPage { ids: Vec.new(), has_more: false, next_cursor: .None, link_header: "" }
+                }
+                err => { fail err }
+            }
+            assert(bad_mac)
+
+            // Wrong secret rejected with CursorTampered
+            let wrong_sec = false
+            let _ = paginate_ids("other-v12-cursor-signing-key-32!", KeysetArgs {
+                table: "projects", base_url: "/api/projects", after_cursor: p1.next_cursor.clone(),
+                limit: 2u64, max_limit: 50u64, include_deleted: false,
+            }) catch {
+                DataError.Pagination(PaginateError.CursorTampered) => {
+                    wrong_sec = true
+                    KeysetPage { ids: Vec.new(), has_more: false, next_cursor: .None, link_header: "" }
+                }
+                err => { fail err }
+            }
+            assert(wrong_sec)
+
+            // Invalid base_url cases: #fragment, //evil, javascript:, trailing ?, duplicate cursor=
+            let bad_urls: Vec<str> = Vec.new()
+            bad_urls.push("/api/projects>")
+            bad_urls.push("/api/projects#top")
+            bad_urls.push("//evil.com/x")
+            bad_urls.push("javascript:alert(1)")
+            bad_urls.push("/api/projects?")
+            bad_urls.push("/api/projects?cursor=old&status=1")
+            bad_urls.push("/api/projects?limit=5")
+            bad_urls.push("/api/projects?status=active&cursor")
+            bad_urls.push("/api/projects?%63ursor=old")
+            bad_urls.push("/api/projects?lim%69t=5")
+            bad_urls.push("http://:80/api")
+            bad_urls.push("https://:443/api")
+            bad_urls.push("http://@evil.com/api")
+            bad_urls.push("http://user:pass@example.com/api")
+            bad_urls.push("http://evil@good.com/api")
+            bad_urls.push("http://host:abc/api")
+            bad_urls.push("http://host:99999/api")
+            bad_urls.push("http://host:0/api")
+            bad_urls.push("http://[::1]:0/projects")
+            bad_urls.push("http://host:1:2/api")
+            bad_urls.push("http://[::1]junk/api")
+            bad_urls.push("http://[::1]:abc/api")
+            bad_urls.push("http://[1234]/api")
+            bad_urls.push("http://[not-ipv6]/api")
+            bad_urls.push("http://a^b/api")
+            bad_urls.push("http://a|b/api")
+            bad_urls.push("http://a[b/api")
+            bad_urls.push("http://a]b/api")
+            bad_urls.push("http://%zz/api")
+            bad_urls.push("http://a%20b/api")
+            bad_urls.push("http://evil.com%40good.com/api")
+            bad_urls.push("http://a%0d%0ab/api")
+            bad_urls.push("/api/projects%ZZ")
+            bad_urls.push("/api/projects%")
+            bad_urls.push("/api/projects%2")
+            bad_urls.push("/api/projects?status=%ZZ")
+            bad_urls.push("/api/projects?status=%")
+            bad_urls.push("/api/café")
+            bad_urls.push("/api\\projects")
+            for u in bad_urls {
+                let rej = false
+                let _ = paginate_ids(secret, KeysetArgs {
+                    table: "projects", base_url: u.clone(), after_cursor: .None,
+                    limit: 2u64, max_limit: 50u64, include_deleted: false,
+                }) catch {
+                    DataError.InvalidBaseUrl => {
+                        rej = true
+                        KeysetPage { ids: Vec.new(), has_more: false, next_cursor: .None, link_header: "" }
+                    }
+                    err => { fail err }
+                }
+                assert(rej)
+            }
+
+            // Invalid limits: 0, > max_limit, max_limit == 0
+            let lim0 = false
+            let _ = paginate_ids(secret, KeysetArgs {
+                table: "projects", base_url: "/api/projects", after_cursor: .None,
+                limit: 0u64, max_limit: 50u64, include_deleted: false,
+            }) catch {
+                DataError.InvalidLimit => {
+                    lim0 = true
+                    KeysetPage { ids: Vec.new(), has_more: false, next_cursor: .None, link_header: "" }
+                }
+                err => { fail err }
+            }
+            assert(lim0)
+
+            let lim_over = false
+            let _ = paginate_ids(secret, KeysetArgs {
+                table: "projects", base_url: "/api/projects", after_cursor: .None,
+                limit: 10u64, max_limit: 5u64, include_deleted: false,
+            }) catch {
+                DataError.InvalidLimit => {
+                    lim_over = true
+                    KeysetPage { ids: Vec.new(), has_more: false, next_cursor: .None, link_header: "" }
+                }
+                err => { fail err }
+            }
+            assert(lim_over)
+
+            // Cross-table cursor replay MUST fail!
+            let wrong_table = false
+            let _ = paginate_ids(secret, KeysetArgs {
+                table: "tasks",
+                base_url: "/api/tasks",
+                after_cursor: p1.next_cursor.clone(),
+                limit: 2u64,
+                max_limit: 50u64,
+                include_deleted: false,
+            }) catch {
+                DataError.InvalidCursor => {
+                    wrong_table = true
+                    KeysetPage { ids: Vec.new(), has_more: false, next_cursor: .None, link_header: "" }
+                }
+                err => { fail err }
+            }
+            assert(wrong_table)
+
+            // Cross-tenant cursor replay MUST fail!
+            provide { FixedTenant(2) } {
+                let wrong_tenant = false
+                let _ = paginate_ids(secret, KeysetArgs {
+                    table: "projects",
+                    base_url: "/api/projects",
+                    after_cursor: p1.next_cursor.clone(),
+                    limit: 2u64,
+                    max_limit: 50u64,
+                    include_deleted: false,
+                }) catch {
+                    DataError.InvalidCursor => {
+                        wrong_tenant = true
+                        KeysetPage { ids: Vec.new(), has_more: false, next_cursor: .None, link_header: "" }
+                    }
+                    err => { fail err }
+                }
+                assert(wrong_tenant)
+            }
+
+            // Empty cursor `.Some("")` rejected; limit == u64.MAX rejected; base_url `>` rejected
+            let empty_cur = false
+            let _ = paginate_ids(secret, KeysetArgs {
+                table: "projects", base_url: "/api/projects", after_cursor: .Some(""),
+                limit: 2u64, max_limit: 50u64, include_deleted: false,
+            }) catch {
+                DataError.InvalidCursor => {
+                    empty_cur = true
+                    KeysetPage { ids: Vec.new(), has_more: false, next_cursor: .None, link_header: "" }
+                }
+                err => { fail err }
+            }
+            assert(empty_cur)
+
+            let lim_max = false
+            let _ = paginate_ids(secret, KeysetArgs {
+                table: "projects", base_url: "/api/projects", after_cursor: .None,
+                limit: std.u64.MAX, max_limit: std.u64.MAX, include_deleted: false,
+            }) catch {
+                DataError.InvalidLimit => {
+                    lim_max = true
+                    KeysetPage { ids: Vec.new(), has_more: false, next_cursor: .None, link_header: "" }
+                }
+                err => { fail err }
+            }
+            assert(lim_max)
+
+            let bad_url = false
+            let _ = paginate_ids(secret, KeysetArgs {
+                table: "projects", base_url: "/api/projects>", after_cursor: .None,
+                limit: 2u64, max_limit: 50u64, include_deleted: false,
+            }) catch {
+                DataError.InvalidBaseUrl => {
+                    bad_url = true
+                    KeysetPage { ids: Vec.new(), has_more: false, next_cursor: .None, link_header: "" }
+                }
+                err => { fail err }
+            }
+            assert(bad_url)
+
+            // CAS version overflow check (`expected_version == i64.MAX`)
+            let ver_ovf = false
+            let _ = cas_update_str(CasUpdateArgs {
+                table: "projects", column: "name", value: "X",
+                id: 1, expected_version: std.i64.MAX, updated_at: 100,
+            }) catch {
+                DataError.InvalidVersion => { ver_ovf = true; 0i64 }
+                err => { fail err }
+            }
+            assert(ver_ovf)
+
+            // CAS optimistic lock: v1 -> v2 ok, stale v1 -> StaleVersion
+            assert(cas_update_str(CasUpdateArgs {
+                table: "projects", column: "name", value: "Alpha v2",
+                id: 1, expected_version: 1, updated_at: 1700000050,
+            })? == 2)
+            let stale = false
+            let _ = cas_update_str(CasUpdateArgs {
+                table: "projects", column: "name", value: "Lose",
+                id: 1, expected_version: 1, updated_at: 1700000051,
+            }) catch {
+                DataError.StaleVersion => { stale = true; 0i64 }
+                err => { fail err }
+            }
+            assert(stale)
+
+            // Soft-delete, include_deleted, restore, hard_delete + verify ProjectRow decoding
+            let row_after_cas = sql"SELECT id, tenant_id, name, version, deleted_at FROM projects WHERE id = 1".query_one<ProjectRow>()?
+            assert(row_after_cas.name == "Alpha v2" && row_after_cas.version == 2 && row_after_cas.deleted_at is .None)
+            soft_delete("projects", 2, 1700000100)?
+            let row_del = sql"SELECT id, tenant_id, name, version, deleted_at FROM projects WHERE id = 2".query_one<ProjectRow>()?
+            assert(row_del.deleted_at is .Some(1700000100))
+            let act = paginate_ids(secret, KeysetArgs {
+                table: "projects", base_url: "/api/projects", after_cursor: .None,
+                limit: 10u64, max_limit: 50u64, include_deleted: false,
+            })?
+            assert(act.ids.len() == 2)
+            let inc = paginate_ids(secret, KeysetArgs {
+                table: "projects", base_url: "/api/projects", after_cursor: .None,
+                limit: 10u64, max_limit: 50u64, include_deleted: true,
+            })?
+            assert(inc.ids.len() == 3)
+            restore("projects", 2)?
+            let row_res = sql"SELECT id, tenant_id, name, version, deleted_at FROM projects WHERE id = 2".query_one<ProjectRow>()?
+            assert(row_res.deleted_at is .None)
+            hard_delete("projects", 2)?
+            let after_hd = paginate_ids(secret, KeysetArgs {
+                table: "projects", base_url: "/api/projects", after_cursor: .None,
+                limit: 10u64, max_limit: 50u64, include_deleted: true,
+            })?
+            assert(after_hd.ids.len() == 2)
+
+            // CAS reserved column rejected; NotFound vs StaleVersion distinguished
+            let res_col = false
+            let _ = cas_update_str(CasUpdateArgs {
+                table: "projects", column: "tenant_id", value: "2",
+                id: 1, expected_version: 1, updated_at: 100,
+            }) catch {
+                DataError.ReservedColumn => { res_col = true; 0i64 }
+                err => { fail err }
+            }
+            assert(res_col)
+
+            let cas_nf = false
+            let _ = cas_update_str(CasUpdateArgs {
+                table: "projects", column: "name", value: "Ghost",
+                id: 999, expected_version: 1, updated_at: 100,
+            }) catch {
+                DataError.NotFound => { cas_nf = true; 0i64 }
+                err => { fail err }
+            }
+            assert(cas_nf)
+
+            // Cross-tenant soft_delete returns NotFound
+            let x_del = false
+            let _ = soft_delete("projects", 4, 1700000099) catch {
+                DataError.NotFound => { x_del = true }
+                err => { fail err }
+            }
+            assert(x_del)
+
+            // soft_delete version == i64.MAX rejected with InvalidVersion
+            let max_v = std.i64.MAX
+            let _ = sql"UPDATE projects SET version = $max_v WHERE id = 3".exec()?
+            let sd_ovf = false
+            let _ = soft_delete("projects", 3, 1700000101) catch {
+                DataError.InvalidVersion => { sd_ovf = true }
+                err => { fail err }
+            }
+            assert(sd_ovf)
+            let _ = sql"UPDATE projects SET version = 1 WHERE id = 3".exec()?
+
+            // Real N+1-free HashDoS-safe child eager loading via Blood `sql.load_many_with_key`
+            let key = std.crypto.SipKey.random()?
+            let grouped = sql.load_many_with_key<TaskRow, i64>("tasks", "project_id", after_hd.ids.view_of(), key, |t| t.project_id)?
+            let t1 = grouped.get(1)?
+            let t3 = grouped.get(3)?
+            assert(t1.len() == 2 && t1[0].title == "Spec" && t1[1].title == "Build")
+            assert(t3.len() == 1 && t3[0].title == "Ship")
+            assert(!grouped.contains(999))
+            let empty_ids: [i64] = []
+            let empty_g = sql.load_many_with_key<TaskRow, i64>("tasks", "project_id", empty_ids, key, |t| t.project_id)?
+            assert(!empty_g.contains(1))
+        }
+    }
+}
+
+test "heme_data dialect-aware SQL splitter handles CRLF, VT/FF, triggers, PG continuations/rules/routines, non-ASCII idents" {
+    // Valid Windows CRLF line comment
+    let crlf = split_sql_statements("-- header\r\nDROP TABLE tasks;\r\nDROP TABLE notes;\r\n", .Sqlite)?
+    assert(crlf.len() == 2u64)
+
+    // SQLite TEMP TRIGGER with WHEN CASE ... END, schema-qualified ON main.t, backticks, brackets
+    let trig = split_sql_statements("CREATE TEMP TRIGGER `tr` AFTER INSERT ON main.[notes] WHEN CASE WHEN 1 = 1 THEN 1 ELSE 0 END BEGIN UPDATE projects SET version = version + 1 WHERE id = 1; INSERT INTO notes (body) VALUES ('x'); END; DROP TABLE notes;", .Sqlite)?
+    assert(trig.len() == 2u64)
+
+    // PG dollar tags, nested comments, E'...' newline continuation, RULE ... DO ALSO (...), BEGIN ATOMIC ... END
+    let pg = split_sql_statements(r"SELECT $fn$a; b;$fn$; /* outer /* inner */ still */ SELECT E'line1\n'
+'it\'s; fine';", .Postgres)?
+    assert(pg.len() == 2u64)
+
+    let rule = split_sql_statements("CREATE OR REPLACE RULE r AS ON INSERT TO notes DO ALSO (INSERT INTO a VALUES (1); INSERT INTO b VALUES (2)); SELECT 1;", .Postgres)?
+    assert(rule.len() == 2u64)
+
+    let fn_atomic = split_sql_statements("CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1; SELECT 2; END; SELECT 3;", .Postgres)?
+    assert(fn_atomic.len() == 2u64)
+
+    // Leading UTF-8 BOM stripped; non-ASCII identifier BEGINé NOT falsely treated as txn-control
+    let bom_ok = split_sql_statements("\u{FEFF}SELECT BEGINé FROM t;", .Postgres)?
+    assert(bom_ok.len() == 1u64)
+
+    // VT / FF before COMMIT rejected (must NOT bypass check_no_txn_control)
+    let ff_txn = false
+    let _ = split_sql_statements("\x0CCOMMIT; DROP TABLE tasks", .Postgres) catch {
+        DataError.InvalidScript => { ff_txn = true; Vec<str>.new() }
+        err => { fail err }
+    }
+    assert(ff_txn)
+
+    let vt_txn = false
+    let _ = split_sql_statements("\x0BPREPARE /*c*/ TRANSACTION 'x'", .Postgres) catch {
+        DataError.InvalidScript => { vt_txn = true; Vec<str>.new() }
+        err => { fail err }
+    }
+    assert(vt_txn)
+
+    // Bare CR in -- comment rejected
+    let bad_cr = false
+    let _ = split_sql_statements("-- bare\rcomment\nSELECT 1", .Postgres) catch {
+        DataError.InvalidScript => { bad_cr = true; Vec<str>.new() }
+        err => { fail err }
+    }
+    assert(bad_cr)
+
+    // Mid-statement UTF-8 BOM rejected
+    let mid_bom = false
+    let _ = split_sql_statements("SELECT \u{FEFF} 1", .Sqlite) catch {
+        DataError.InvalidScript => { mid_bom = true; Vec<str>.new() }
+        err => { fail err }
+    }
+    assert(mid_bom)
+
+    let bad_quote = false
+    let _ = split_sql_statements("SELECT 'unterminated", .Sqlite) catch {
+        DataError.InvalidScript => { bad_quote = true; Vec<str>.new() }
+        err => { fail err }
+    }
+    assert(bad_quote)
+
+    let bad_cmt = false
+    let _ = split_sql_statements("/* outer /* inner */", .Postgres) catch {
+        DataError.InvalidScript => { bad_cmt = true; Vec<str>.new() }
+        err => { fail err }
+    }
+    assert(bad_cmt)
+
+    // Valid IPv6 base_url check via splitter independence + SQLite :case inside TriggerHeader
+    let bind_trig = split_sql_statements("CREATE TRIGGER tr AFTER INSERT ON t WHEN :case = 1 BEGIN SELECT 1; SELECT 2; END; SELECT 3;", .Sqlite)?
+    assert(bind_trig.len() == 2u64)
+
+    // DuckDB nested comment + dollar quote
+    let duck = split_sql_statements(r"/* a /* b */ c */ SELECT $d$x;y$d$; SELECT 2;", .Duckdb)?
+    assert(duck.len() == 2u64)
+}

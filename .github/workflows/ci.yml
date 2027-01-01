@@ -27,7 +27,7 @@ jobs:
           "$BLOOD_BIN" --version
       - name: Workspace check
         run: blood check
-      - name: Lint core HTTP, Wasm showcase, and v2/core
-        run: blood lint packages/adapter_http packages/http_core packages/middleware packages/router examples/uptime_kuma examples/uptime_kuma_wasm v2/core v2/core_live
+      - name: Lint core HTTP, Wasm showcase, v2/core, and v2/data
+        run: blood lint packages/adapter_http packages/http_core packages/middleware packages/router examples/uptime_kuma examples/uptime_kuma_wasm v2/core v2/core_live v2/data
       - name: Workspace tests
         run: blood test

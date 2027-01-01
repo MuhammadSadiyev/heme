@@ -1,0 +1,1574 @@
+// heme v1.2.0 `heme_data` — framework data layer built directly ON TOP of Blood's `sql` +
+// `sql.sqlite` (and compatible with `sql.pg`) plus `heme/paginate`.
+// Does NOT reinvent query execution, pooling, parameter binding, or `sql.load_many_with_key`.
+// Adds what Blood `sql` intentionally leaves to frameworks:
+// - Reversible migrations (`rollback_last`, `migration_status`) delegating forward apply to `sql.migrate`
+// - Idempotent checksum-verified seed runner (`heme_seeds`)
+// - Multi-tenant scoping service (`TenantScope`)
+// - Soft-delete / restore lifecycle (`deleted_at IS NULL`)
+// - Optimistic-locking CAS updates (`version`, fails with `StaleVersion`)
+// - Signed HMAC keyset cursor pagination bound to `(table, tenant_id)` over real SQL rows
+namespace heme_data
+
+/// Errors returned by `heme_data` operations.
+@derive(Copy, Eq, Show)
+pub enum DataError {
+    Sql(sql.Error)
+    Pagination(PaginateError)
+    UnsupportedDialect
+    InvalidMigrationPlan
+    IrreversibleMigration { version: i64 }
+    UnknownMigrationVersion { version: i64 }
+    ChecksumMismatch { version: i64 }
+    ConcurrentMigration
+    InvalidScript
+    SeedMismatch
+    InvalidSeedName
+    DuplicateSeedName
+    InvalidTenantId
+    InvalidId
+    InvalidVersion
+    InvalidLimit
+    InvalidCursor
+    InvalidBaseUrl
+    ReservedColumn
+    StaleVersion
+    NotFound
+}
+
+/// A reversible schema migration pairing Blood's forward `up` SQL with an explicit `down` rollback.
+@derive(Eq, Show)
+pub struct ReversibleMigration {
+    pub version: i64
+    pub name: str
+    pub up: str
+    pub down: str
+}
+
+/// Migration drift/apply state reported by `migration_status`.
+@derive(Copy, Eq, Show)
+pub enum MigrationState {
+    Applied
+    Pending
+    ChecksumMismatch
+    UnknownApplied
+}
+
+/// Status row for a single migration version.
+@derive(Eq, Show)
+pub struct MigrationStatusEntry {
+    pub version: i64
+    pub name: str
+    pub state: MigrationState
+}
+
+/// Internal row decoded from Blood's `schema_migrations` table.
+@derive(sql.Row, Eq, Show)
+pub struct SchemaMigrationRow {
+    pub version: i64
+    pub name: str
+    pub checksum: str
+}
+
+/// Idempotent seed definition tracked by SHA-256 checksum in `heme_seeds`.
+@derive(Eq, Show)
+pub struct Seed {
+    pub name: str
+    pub sql_script: str
+}
+
+@derive(sql.Row, Eq, Show)
+struct SeedRow {
+    pub name: str
+    pub checksum: str
+}
+
+@derive(sql.Row, Copy, Eq, Show)
+struct IdRow {
+    pub id: i64
+}
+
+@derive(sql.Row, Copy, Eq, Show)
+struct FkViolationRow {
+    pub fkid: i64
+}
+
+/// Signed keyset cursor page returned by `paginate_ids`.
+pub struct KeysetPage {
+    pub ids: Vec<i64>
+    pub has_more: bool
+    pub next_cursor: Option<str>
+    pub link_header: str
+}
+
+/// Parameters for `paginate_ids` (named struct avoids transposed arguments).
+/// Requires strictly positive `id` primary keys (`id > 0`).
+pub struct KeysetArgs {
+    pub table: str
+    pub base_url: str
+    pub after_cursor: Option<str>
+    pub limit: u64
+    pub max_limit: u64
+    pub include_deleted: bool
+}
+
+/// Parameters for optimistic-locking string column updates.
+pub struct CasUpdateArgs {
+    pub table: str
+    pub column: str
+    pub value: str
+    pub id: i64
+    pub expected_version: i64
+    pub updated_at: i64
+}
+
+/// Ambient multi-tenant boundary service preventing accidental cross-tenant queries.
+pub service TenantScope {
+    fn tenant_id() -> i64
+}
+
+/// Fixed tenant scope layer (for requests authenticated to a single organization/tenant).
+pub layer FixedTenant(tid: i64): TenantScope {
+    fn tenant_id() -> i64 { tid }
+}
+
+fn require_tenant() -> i64 needs { TenantScope } fails { DataError } {
+    let tid = TenantScope.tenant_id()
+    if tid <= 0 {
+        fail .InvalidTenantId
+    }
+    tid
+}
+
+fn check_supported_dialect() -> sql.Dialect needs { sql.Db } fails { DataError } {
+    let d = sql.Db.dialect()
+    match d {
+        .Sqlite | .Postgres | .Duckdb => d
+        .Mysql => { fail .UnsupportedDialect }
+    }
+}
+
+fn seeds_table_ddl(d: sql.Dialect) -> str {
+    match d {
+        .Sqlite => "CREATE TABLE IF NOT EXISTS heme_seeds (name TEXT PRIMARY KEY, checksum TEXT NOT NULL, applied_at INTEGER NOT NULL)",
+        .Postgres | .Duckdb => "CREATE TABLE IF NOT EXISTS heme_seeds (name TEXT PRIMARY KEY, checksum TEXT NOT NULL, applied_at BIGINT NOT NULL)",
+        .Mysql => "",
+    }
+}
+
+fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 11u8 || b == 12u8
+}
+
+fn is_ident_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b >= 0x80u8
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+fn is_ascii_blank(s: str) -> bool {
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        if is_ascii_ws(raw[i]) {
+            i += 1u64
+        } else if is_utf8_bom_at(raw, i) {
+            i += 3u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+fn slice_utf8(raw: [u8], start: u64, end: u64) -> str fails { DataError } {
+    let s = start
+    let e = end
+    while s < e && is_ascii_ws(raw[s]) { s += 1u64 }
+    while e > s && is_ascii_ws(raw[e - 1u64]) { e -= 1u64 }
+    if s >= e {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(e - s)
+    for i in s..e {
+        out.push_byte(raw[i])
+    }
+    out.to_str() catch { std.Malformed { .. } => { fail .InvalidScript } }
+}
+
+fn is_utf8_bom_at(raw: [u8], i: u64) -> bool {
+    i + 2u64 < raw.len() && raw[i] == 0xEFu8 && raw[i + 1u64] == 0xBBu8 && raw[i + 2u64] == 0xBFu8
+}
+
+fn is_valid_dollar_tag_start(b: u8) -> bool {
+    is_ident_start(b) || b >= 0x80u8
+}
+
+fn is_valid_dollar_tag_cont(b: u8) -> bool {
+    is_ident_cont(b) || b >= 0x80u8
+}
+
+fn match_dollar_tag(raw: [u8], start: u64) -> Option<u64> {
+    let n = raw.len()
+    if start >= n || raw[start] != '$' { return .None }
+    if start + 1u64 < n && raw[start + 1u64] == '$' {
+        return .Some(start + 2u64)
+    }
+    if start + 1u64 < n && is_valid_dollar_tag_start(raw[start + 1u64]) {
+        let j = start + 2u64
+        while j < n && is_valid_dollar_tag_cont(raw[j]) {
+            j += 1u64
+        }
+        if j < n && raw[j] == '$' {
+            return .Some(j + 1u64)
+        }
+    }
+    .None
+}
+
+fn bytes_eq_slice(raw: [u8], a_lo: u64, a_hi: u64, b_lo: u64) -> bool {
+    let len = a_hi - a_lo
+    if b_lo + len > raw.len() { return false }
+    for k in 0u64..len {
+        if raw[a_lo + k] != raw[b_lo + k] { return false }
+    }
+    true
+}
+
+fn line_comment_has_bare_cr(raw: [u8], body_start: u64, end: u64) -> bool {
+    let n = raw.len()
+    let k = body_start
+    while k < end {
+        if raw[k] == '\r' && (k + 1u64 >= n || raw[k + 1u64] != '\n') {
+            return true
+        }
+        k += 1u64
+    }
+    false
+}
+
+fn skip_line_comment(raw: [u8], start: u64) -> u64 fails { DataError } {
+    let i = start + 2u64
+    let n = raw.len()
+    while i < n && raw[i] != '\n' {
+        if raw[i] == '\r' && (i + 1u64 >= n || raw[i + 1u64] != '\n') {
+            fail .InvalidScript
+        }
+        i += 1u64
+    }
+    if i < n && raw[i] == '\n' { i + 1u64 } else { i }
+}
+
+/// Advances past PG/DuckDB `E'...'` newline-separated continuations (`quotecontinue`),
+/// stopping before a `--` comment holding a bare `\r` so the caller rejects it.
+fn skip_estring_continuations(raw: [u8], start_end: u64) -> u64 fails { DataError } {
+    let n = raw.len()
+    let end = start_end
+    let j = end
+    let saw_nl = false
+    while j < n {
+        let b = raw[j]
+        if is_ascii_ws(b) {
+            if b == '\n' || b == '\r' { saw_nl = true }
+            j += 1u64
+        } else if b == '-' && j + 1u64 < n && raw[j + 1u64] == '-' {
+            let cend = j + 2u64
+            while cend < n && raw[cend] != '\n' { cend += 1u64 }
+            if line_comment_has_bare_cr(raw, j + 2u64, cend) { return end }
+            j = if cend < n { cend + 1u64 } else { cend }
+            saw_nl = true
+        } else if saw_nl && b == '\'' {
+            end = skip_quoted_span(raw, j, '\'', true)?
+            j = end
+            saw_nl = false
+        } else {
+            return end
+        }
+    }
+    end
+}
+
+fn skip_block_comment(raw: [u8], start: u64, allow_nested: bool) -> u64 fails { DataError } {
+    let i = start + 2u64
+    let n = raw.len()
+    let depth: u64 = 1u64
+    while i < n {
+        if allow_nested && raw[i] == '/' && i + 1u64 < n && raw[i + 1u64] == '*' {
+            depth += 1u64
+            i += 2u64
+        } else if raw[i] == '*' && i + 1u64 < n && raw[i + 1u64] == '/' {
+            depth -= 1u64
+            i += 2u64
+            if depth == 0u64 { return i }
+        } else {
+            i += 1u64
+        }
+    }
+    fail .InvalidScript
+}
+
+fn skip_quoted_span(raw: [u8], start: u64, q: u8, backslash_escape: bool) -> u64 fails { DataError } {
+    let i = start + 1u64
+    let n = raw.len()
+    while i < n {
+        let b = raw[i]
+        if backslash_escape && b == '\\' {
+            if i + 1u64 >= n { fail .InvalidScript }
+            i += 2u64
+        } else if b == q {
+            if i + 1u64 < n && raw[i + 1u64] == q {
+                i += 2u64
+            } else {
+                return i + 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    fail .InvalidScript
+}
+
+fn skip_bracket_ident(raw: [u8], start: u64) -> u64 fails { DataError } {
+    let i = start + 1u64
+    let n = raw.len()
+    while i < n {
+        if raw[i] == ']' { return i + 1u64 }
+        i += 1u64
+    }
+    fail .InvalidScript
+}
+
+fn is_sqlite_word_cont(raw: [u8], i: u64) -> bool {
+    (is_ident_cont(raw[i]) || raw[i] == '$') && !is_utf8_bom_at(raw, i)
+}
+
+fn has_meaningful_sql(stmt: str, dialect: sql.Dialect) -> bool fails { DataError } {
+    let raw: [u8] = stmt
+    let i: u64 = 0u64
+    let n = raw.len()
+    let nested = dialect is .Postgres | .Duckdb
+    while i < n {
+        let b = raw[i]
+        if is_ascii_ws(b) {
+            i += 1u64
+        } else if is_utf8_bom_at(raw, i) {
+            i += 3u64
+        } else if b == '-' && i + 1u64 < n && raw[i + 1u64] == '-' {
+            i = skip_line_comment(raw, i)?
+        } else if b == '/' && i + 1u64 < n && raw[i + 1u64] == '*' {
+            i = skip_block_comment(raw, i, nested)?
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+fn is_eq_ci_word(raw: [u8], start: u64, end: u64, word_lower: [u8]) -> bool {
+    if end - start != word_lower.len() {
+        return false
+    }
+    for i in 0..word_lower.len() {
+        let c = raw[start + i]
+        let lc = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lc != word_lower[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn check_no_txn_control(stmt: str, dialect: sql.Dialect) fails { DataError } {
+    let raw: [u8] = stmt
+    let i: u64 = 0u64
+    let n = raw.len()
+    let nested = dialect is .Postgres | .Duckdb
+    let after_prepare = false
+    while i < n {
+        let b = raw[i]
+        if is_ascii_ws(b) {
+            i += 1u64
+        } else if is_utf8_bom_at(raw, i) {
+            i += 3u64
+        } else if b == '-' && i + 1u64 < n && raw[i + 1u64] == '-' {
+            i = skip_line_comment(raw, i)?
+        } else if b == '/' && i + 1u64 < n && raw[i + 1u64] == '*' {
+            i = skip_block_comment(raw, i, nested)?
+        } else if is_ident_start(b) && !is_utf8_bom_at(raw, i) {
+            let st = i
+            i += 1u64
+            while i < n && is_ident_cont(raw[i]) && !is_utf8_bom_at(raw, i) { i += 1u64 }
+            if after_prepare {
+                if is_eq_ci_word(raw, st, i, "transaction") {
+                    fail .InvalidScript
+                }
+                return
+            }
+            if is_eq_ci_word(raw, st, i, "begin")
+                || is_eq_ci_word(raw, st, i, "start")
+                || is_eq_ci_word(raw, st, i, "commit")
+                || is_eq_ci_word(raw, st, i, "end")
+                || is_eq_ci_word(raw, st, i, "rollback")
+                || is_eq_ci_word(raw, st, i, "abort")
+                || is_eq_ci_word(raw, st, i, "savepoint")
+                || is_eq_ci_word(raw, st, i, "release")
+            {
+                fail .InvalidScript
+            }
+            if is_eq_ci_word(raw, st, i, "prepare") {
+                after_prepare = true
+                continue
+            }
+            return
+        } else {
+            return
+        }
+    }
+}
+
+@derive(Copy)
+enum SplitMode {
+    Normal
+    StmtStart
+    AfterCreate
+    AfterCreateTemp
+    AfterCreateOr
+    AfterCreateOrReplace
+    TriggerHeader { saw_on: bool, saw_on_target: bool, paren: u64, case_depth: u64, after_dot: bool }
+    TriggerBody { stmt_boundary: bool }
+    PgRoutineHeader { paren: u64, in_params: bool, after_begin: bool, after_dot: bool }
+    RuleHeader { paren: u64, after_dot: bool }
+    RuleAfterDo
+    RuleAfterDoQual
+    RuleBody { depth: u64 }
+}
+
+fn step_paren(paren: u64, b: u8) -> u64 {
+    if b == '(' { paren + 1u64 }
+    else if b == ')' && paren > 0u64 { paren - 1u64 }
+    else { paren }
+}
+
+fn init_split_mode(dialect: sql.Dialect) -> SplitMode {
+    match dialect {
+        .Sqlite | .Postgres => .StmtStart,
+        .Mysql | .Duckdb => .Normal,
+    }
+}
+
+fn adv_split_word(mode: SplitMode, raw: [u8], lo: u64, hi: u64, dialect: sql.Dialect) -> SplitMode {
+    match mode {
+        .Normal => .Normal,
+        .StmtStart => if is_eq_ci_word(raw, lo, hi, "create") { .AfterCreate } else { .Normal },
+        .AfterCreate => match dialect {
+            .Sqlite => if is_eq_ci_word(raw, lo, hi, "trigger") {
+                .TriggerHeader { saw_on: false, saw_on_target: false, paren: 0u64, case_depth: 0u64, after_dot: false }
+            } else if is_eq_ci_word(raw, lo, hi, "temp") || is_eq_ci_word(raw, lo, hi, "temporary") {
+                .AfterCreateTemp
+            } else { .Normal },
+            .Postgres => if is_eq_ci_word(raw, lo, hi, "or") {
+                .AfterCreateOr
+            } else if is_eq_ci_word(raw, lo, hi, "rule") {
+                .RuleHeader { paren: 0u64, after_dot: false }
+            } else if is_eq_ci_word(raw, lo, hi, "function") || is_eq_ci_word(raw, lo, hi, "procedure") {
+                .PgRoutineHeader { paren: 0u64, in_params: true, after_begin: false, after_dot: false }
+            } else { .Normal },
+            .Mysql | .Duckdb => .Normal,
+        },
+        .AfterCreateTemp => if is_eq_ci_word(raw, lo, hi, "trigger") {
+            .TriggerHeader { saw_on: false, saw_on_target: false, paren: 0u64, case_depth: 0u64, after_dot: false }
+        } else { .Normal },
+        .AfterCreateOr => if is_eq_ci_word(raw, lo, hi, "replace") { .AfterCreateOrReplace } else { .Normal },
+        .AfterCreateOrReplace => if is_eq_ci_word(raw, lo, hi, "rule") {
+            .RuleHeader { paren: 0u64, after_dot: false }
+        } else if is_eq_ci_word(raw, lo, hi, "function") || is_eq_ci_word(raw, lo, hi, "procedure") {
+            .PgRoutineHeader { paren: 0u64, in_params: true, after_begin: false, after_dot: false }
+        } else { .Normal },
+        .TriggerHeader { saw_on, saw_on_target, paren, case_depth, after_dot } => {
+            if after_dot {
+                .TriggerHeader { saw_on, saw_on_target, paren, case_depth, after_dot: false }
+            } else if !saw_on {
+                .TriggerHeader { saw_on: paren == 0u64 && is_eq_ci_word(raw, lo, hi, "on"), saw_on_target: false, paren, case_depth, after_dot: false }
+            } else if !saw_on_target {
+                .TriggerHeader { saw_on: true, saw_on_target: true, paren, case_depth, after_dot: false }
+            } else if is_eq_ci_word(raw, lo, hi, "case") {
+                .TriggerHeader { saw_on, saw_on_target, paren, case_depth: case_depth + 1u64, after_dot: false }
+            } else if is_eq_ci_word(raw, lo, hi, "end") && case_depth > 0u64 {
+                .TriggerHeader { saw_on, saw_on_target, paren, case_depth: case_depth - 1u64, after_dot: false }
+            } else if paren == 0u64 && case_depth == 0u64 && is_eq_ci_word(raw, lo, hi, "begin") {
+                .TriggerBody { stmt_boundary: true }
+            } else {
+                .TriggerHeader { saw_on, saw_on_target, paren, case_depth, after_dot: false }
+            }
+        },
+        .TriggerBody { stmt_boundary } => {
+            if stmt_boundary && is_eq_ci_word(raw, lo, hi, "end") { .Normal }
+            else { .TriggerBody { stmt_boundary: false } }
+        },
+        .PgRoutineHeader { paren, in_params, after_begin, after_dot } => {
+            if in_params {
+                .PgRoutineHeader { paren, in_params: true, after_begin: false, after_dot: false }
+            } else if after_begin {
+                if is_eq_ci_word(raw, lo, hi, "atomic") { .TriggerBody { stmt_boundary: true } }
+                else if is_eq_ci_word(raw, lo, hi, "begin") { .PgRoutineHeader { paren, in_params: false, after_begin: true, after_dot: false } }
+                else { .PgRoutineHeader { paren, in_params: false, after_begin: false, after_dot: false } }
+            } else {
+                let nb = !after_dot && paren == 0u64 && is_eq_ci_word(raw, lo, hi, "begin")
+                .PgRoutineHeader { paren, in_params: false, after_begin: nb, after_dot: false }
+            }
+        },
+        .RuleHeader { paren, after_dot } => {
+            if !after_dot && paren == 0u64 && is_eq_ci_word(raw, lo, hi, "do") { .RuleAfterDo }
+            else { .RuleHeader { paren, after_dot: false } }
+        },
+        .RuleAfterDo => {
+            if is_eq_ci_word(raw, lo, hi, "also") || is_eq_ci_word(raw, lo, hi, "instead") { .RuleAfterDoQual }
+            else { .Normal }
+        },
+        .RuleAfterDoQual => .Normal,
+        .RuleBody { depth } => .RuleBody { depth },
+    }
+}
+
+fn adv_split_quote(mode: SplitMode) -> SplitMode {
+    match mode {
+        .TriggerHeader { saw_on, saw_on_target, paren, case_depth, .. } => {
+            .TriggerHeader { saw_on, saw_on_target: saw_on_target || saw_on, paren, case_depth, after_dot: false }
+        },
+        .TriggerBody => .TriggerBody { stmt_boundary: false },
+        .PgRoutineHeader { paren, in_params, .. } => .PgRoutineHeader { paren, in_params, after_begin: false, after_dot: false },
+        .RuleHeader { paren, .. } => .RuleHeader { paren, after_dot: false },
+        .RuleBody { depth } => .RuleBody { depth },
+        .Normal | .StmtStart | .AfterCreate | .AfterCreateTemp | .AfterCreateOr
+            | .AfterCreateOrReplace | .RuleAfterDo | .RuleAfterDoQual => .Normal,
+    }
+}
+
+fn adv_split_punct(mode: SplitMode, b: u8) -> SplitMode {
+    match mode {
+        .TriggerHeader { saw_on, saw_on_target, paren, case_depth, .. } => {
+            .TriggerHeader { saw_on, saw_on_target, paren: step_paren(paren, b), case_depth, after_dot: b == '.' }
+        },
+        .TriggerBody => .TriggerBody { stmt_boundary: false },
+        .PgRoutineHeader { paren, in_params, .. } => {
+            let still_p = in_params && !(b == ')' && paren == 1u64)
+            .PgRoutineHeader { paren: step_paren(paren, b), in_params: still_p, after_begin: false, after_dot: b == '.' }
+        },
+        .RuleHeader { paren, .. } => .RuleHeader { paren: step_paren(paren, b), after_dot: b == '.' },
+        .RuleAfterDo | .RuleAfterDoQual => if b == '(' { .RuleBody { depth: 1u64 } } else { .Normal },
+        .RuleBody { depth } => {
+            let next = step_paren(depth, b)
+            if next == 0u64 { .Normal } else { .RuleBody { depth: next } }
+        },
+        .Normal | .StmtStart | .AfterCreate | .AfterCreateTemp | .AfterCreateOr
+            | .AfterCreateOrReplace => .Normal,
+    }
+}
+
+/// Dialect-aware SQL splitter matching Blood `sql.migrate` semantics: handles quotes,
+/// PG/DuckDB `E'...'` and `$tag$...$tag$`, nested block comments, SQLite triggers/backticks/`[...]`,
+/// PG rules/`BEGIN ATOMIC` routines, BOMs, bare `\r` in `--` comments, and rejects txn-control.
+fn split_sql_statements(script: str, dialect: sql.Dialect) -> Vec<str> fails { DataError } {
+    let raw: [u8] = script
+    let stmts: Vec<str> = Vec.new()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let n = raw.len()
+    let has_code = false
+    let pg_like = dialect is .Postgres | .Duckdb
+    let is_sqlite = dialect is .Sqlite
+    let mode = init_split_mode(dialect)
+    while i < n {
+        let b = raw[i]
+        if is_ascii_ws(b) {
+            i += 1u64
+        } else if is_utf8_bom_at(raw, i) {
+            if !has_code {
+                i += 3u64
+                start = i
+            } else {
+                fail .InvalidScript
+            }
+        } else if b == '-' && i + 1u64 < n && raw[i + 1u64] == '-' {
+            i = skip_line_comment(raw, i)?
+        } else if b == '/' && i + 1u64 < n && raw[i + 1u64] == '*' {
+            i = skip_block_comment(raw, i, pg_like)?
+        } else if pg_like && (b == 'E' || b == 'e') && i + 1u64 < n && raw[i + 1u64] == '\'' {
+            let e_end = skip_quoted_span(raw, i + 1u64, '\'', true)?
+            i = skip_estring_continuations(raw, e_end)?
+            has_code = true
+            mode = adv_split_quote(mode)
+        } else if b == '\'' || b == '"' || (is_sqlite && b == '`') {
+            i = skip_quoted_span(raw, i, b, false)?
+            has_code = true
+            mode = adv_split_quote(mode)
+        } else if is_sqlite && b == '[' {
+            i = skip_bracket_ident(raw, i)?
+            has_code = true
+            mode = adv_split_quote(mode)
+        } else if pg_like && b == '$' {
+            match match_dollar_tag(raw, i) {
+                .Some(tag_end) => {
+                    let j = tag_end
+                    let closed = false
+                    let tlen = tag_end - i
+                    while j + tlen <= n {
+                        if raw[j] == '$' && bytes_eq_slice(raw, i, tag_end, j) {
+                            i = j + tlen
+                            closed = true
+                            break
+                        }
+                        j += 1u64
+                    }
+                    if !closed { fail .InvalidScript }
+                    has_code = true
+                    mode = adv_split_quote(mode)
+                },
+                .None => {
+                    has_code = true
+                    mode = adv_split_punct(mode, b)
+                    i += 1u64
+                },
+            }
+        } else if b == ';' {
+            if mode is .TriggerBody {
+                mode = .TriggerBody { stmt_boundary: true }
+                i += 1u64
+            } else if mode is .RuleBody {
+                i += 1u64
+            } else {
+                if has_code {
+                    let piece = slice_utf8(raw, start, i)?
+                    if has_meaningful_sql(piece, dialect)? {
+                        check_no_txn_control(piece, dialect)?
+                        stmts.push(piece)
+                    }
+                }
+                i += 1u64
+                start = i
+                has_code = false
+                mode = init_split_mode(dialect)
+            }
+        } else if is_sqlite && (b == ':' || b == '@' || b == '$') && i + 1u64 < n && is_sqlite_word_cont(raw, i + 1u64) {
+            has_code = true
+            i += 2u64
+            while i < n && is_sqlite_word_cont(raw, i) { i += 1u64 }
+            mode = adv_split_punct(mode, 0u8)
+        } else if is_ident_start(b) {
+            has_code = true
+            let lo = i
+            i += 1u64
+            while i < n && is_sqlite_word_cont(raw, i) { i += 1u64 }
+            mode = adv_split_word(mode, raw, lo, i, dialect)
+        } else {
+            has_code = true
+            mode = adv_split_punct(mode, b)
+            i += 1u64
+        }
+    }
+    if has_code {
+        let tail = slice_utf8(raw, start, n)?
+        if has_meaningful_sql(tail, dialect)? {
+            check_no_txn_control(tail, dialect)?
+            stmts.push(tail)
+        }
+    }
+    stmts
+}
+
+fn skip_ws_cmt_sqlite(raw: [u8], start: u64) -> u64 fails { DataError } {
+    let i = start
+    let n = raw.len()
+    while i < n {
+        if is_ascii_ws(raw[i]) {
+            i += 1u64
+        } else if is_utf8_bom_at(raw, i) {
+            i += 3u64
+        } else if raw[i] == '-' && i + 1u64 < n && raw[i + 1u64] == '-' {
+            i = skip_line_comment(raw, i)?
+        } else if raw[i] == '/' && i + 1u64 < n && raw[i + 1u64] == '*' {
+            i = skip_block_comment(raw, i, false)?
+        } else {
+            return i
+        }
+    }
+    n
+}
+
+fn read_pragma_word(raw: [u8], start: u64) -> (u64, u64, bool) fails { DataError } {
+    let n = raw.len()
+    let i = skip_ws_cmt_sqlite(raw, start)?
+    if i >= n { return (i, i, false) }
+    let b = raw[i]
+    if b == '\'' || b == '"' || b == '`' {
+        let end = skip_quoted_span(raw, i, b, false)?
+        return (i, end, b == '\'')
+    }
+    if b == '[' {
+        let end = skip_bracket_ident(raw, i)?
+        return (i, end, false)
+    }
+    if is_ident_start(b) {
+        let lo = i
+        i += 1u64
+        while i < n && is_sqlite_word_cont(raw, i) { i += 1u64 }
+        return (lo, i, false)
+    }
+    if b >= '0' && b <= '9' {
+        let lo = i
+        i += 1u64
+        while i < n && raw[i] >= '0' && raw[i] <= '9' { i += 1u64 }
+        return (lo, i, false)
+    }
+    (i, i, false)
+}
+
+fn unquoted_span(raw: [u8], lo: u64, hi: u64) -> (u64, u64) {
+    if hi - lo >= 2u64 {
+        let f = raw[lo]
+        let l = raw[hi - 1u64]
+        if (f == '"' && l == '"') || (f == '\'' && l == '\'') || (f == '`' && l == '`') || (f == '[' && l == ']') {
+            return (lo + 1u64, hi - 1u64)
+        }
+    }
+    (lo, hi)
+}
+
+fn has_plain_vtab_sqlite(raw: [u8]) -> bool fails { DataError } {
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw[i]
+        if b == '-' && i + 1u64 < n && raw[i + 1u64] == '-' {
+            i = skip_line_comment(raw, i)?
+        } else if b == '/' && i + 1u64 < n && raw[i + 1u64] == '*' {
+            i = skip_block_comment(raw, i, false)?
+        } else if b == '\'' || b == '"' || b == '`' {
+            i = skip_quoted_span(raw, i, b, false)?
+        } else if b == '[' {
+            i = skip_bracket_ident(raw, i)?
+        } else if b == 11u8 {
+            return true
+        } else {
+            i += 1u64
+        }
+    }
+    false
+}
+
+/// Parses a SQLite `PRAGMA [main.]foreign_keys = <bool>` or `(<bool>)` setter statement.
+/// Mirrors Blood `sql.migrate`'s strict validation (NUL, VT, non-`main`, single-quoted names,
+/// trailing tokens, non-canonical values).
+fn parse_sqlite_fk_pragma(stmt: str) -> Option<sql.ForeignKeysMode> fails { DataError } {
+    let raw: [u8] = stmt
+    let n = raw.len()
+    let (kw_lo, kw_hi, _) = read_pragma_word(raw, 0u64)?
+    if !is_eq_ci_word(raw, kw_lo, kw_hi, "pragma") { return .None }
+    let (n_lo, n_hi, n_sq) = read_pragma_word(raw, kw_hi)?
+    let pos = skip_ws_cmt_sqlite(raw, n_hi)?
+    let has_schema = false
+    let s_lo: u64 = 0u64
+    let s_hi: u64 = 0u64
+    let s_sq = false
+    if pos < n && raw[pos] == '.' {
+        has_schema = true
+        s_lo = n_lo
+        s_hi = n_hi
+        s_sq = n_sq
+        let (n2_lo, n2_hi, n2_sq) = read_pragma_word(raw, pos + 1u64)?
+        n_lo = n2_lo
+        n_hi = n2_hi
+        n_sq = n2_sq
+        pos = skip_ws_cmt_sqlite(raw, n_hi)?
+    }
+    let (nu_lo, nu_hi) = unquoted_span(raw, n_lo, n_hi)
+    if !is_eq_ci_word(raw, nu_lo, nu_hi, "foreign_keys") { return .None }
+    for b in raw {
+        if b == 0u8 { fail .InvalidScript }
+    }
+    if pos >= n || (raw[pos] != '=' && raw[pos] != '(') { return .None }
+    if has_plain_vtab_sqlite(raw)? || n_sq { fail .InvalidScript }
+    if has_schema {
+        let (su_lo, su_hi) = unquoted_span(raw, s_lo, s_hi)
+        if s_sq || !is_eq_ci_word(raw, su_lo, su_hi, "main") { fail .InvalidScript }
+    }
+    let paren = raw[pos] == '('
+    let (v_lo, v_hi, _) = read_pragma_word(raw, pos + 1u64)?
+    let (vu_lo, vu_hi) = unquoted_span(raw, v_lo, v_hi)
+    let mode: sql.ForeignKeysMode = if is_eq_ci_word(raw, vu_lo, vu_hi, "off")
+        || is_eq_ci_word(raw, vu_lo, vu_hi, "false")
+        || is_eq_ci_word(raw, vu_lo, vu_hi, "no")
+        || is_eq_ci_word(raw, vu_lo, vu_hi, "0")
+    {
+        .Off
+    } else if is_eq_ci_word(raw, vu_lo, vu_hi, "on")
+        || is_eq_ci_word(raw, vu_lo, vu_hi, "true")
+        || is_eq_ci_word(raw, vu_lo, vu_hi, "yes")
+        || is_eq_ci_word(raw, vu_lo, vu_hi, "1")
+    {
+        .On
+    } else {
+        fail .InvalidScript
+    }
+    let after = skip_ws_cmt_sqlite(raw, v_hi)?
+    if paren {
+        if after >= n || raw[after] != ')' { fail .InvalidScript }
+        after = skip_ws_cmt_sqlite(raw, after + 1u64)?
+    }
+    if after != n { fail .InvalidScript }
+    .Some(mode)
+}
+
+fn extract_sqlite_fk_pragma(mut stmts: Vec<str>) -> Option<sql.ForeignKeysMode> fails { DataError } {
+    if stmts.len() == 0u64 { return .None }
+    let mode = parse_sqlite_fk_pragma(stmts[0])?
+    let start: u64 = if mode is .Some(_) { 1u64 } else { 0u64 }
+    let end = stmts.len()
+    if mode is .Some(.Off) && end > start {
+        if parse_sqlite_fk_pragma(stmts[end - 1u64])? is .Some(.On) {
+            end -= 1u64
+        }
+    }
+    if start >= end { fail .InvalidScript }
+    for j in 1u64..end {
+        if parse_sqlite_fk_pragma(stmts[j])? is .Some(_) {
+            fail .InvalidScript
+        }
+    }
+    stmts.truncate(end)
+    if start == 1u64 {
+        let _ = stmts.remove(0u64) ?? ""
+    }
+    mode
+}
+
+fn validate_plan(migrations: [ReversibleMigration], dialect: sql.Dialect) fails { DataError } {
+    let prev: i64 = 0
+    for i in 0..migrations.len() {
+        let m = migrations[i]
+        if m.version <= 0 || m.version <= prev || is_ascii_blank(m.name) || is_ascii_blank(m.up) {
+            fail .InvalidMigrationPlan
+        }
+        let up_stmts = split_sql_statements(m.up, dialect)?
+        if up_stmts.len() == 0u64 {
+            fail .InvalidMigrationPlan
+        }
+        prev = m.version
+    }
+}
+
+/// Applies all pending forward migrations by delegating directly to Blood's `sql.migrate`.
+pub fn migrate_up(migrations: [ReversibleMigration]) -> i64 needs { sql.Db } fails { DataError } {
+    let d = check_supported_dialect()?
+    validate_plan(migrations, d)?
+    let list: Vec<sql.Migration> = Vec.with_capacity(migrations.len())
+    for i in 0..migrations.len() {
+        let m = migrations[i]
+        list.push(sql.Migration { version: m.version, name: m.name.clone(), up: m.up.clone() })
+    }
+    let applied = sql.migrate(list) catch {
+        err => { fail .Sql(err) }
+    }
+    applied.to_i64()
+}
+
+fn schema_table_exists_tx(tx: sql.Tx, d: sql.Dialect) -> bool needs { sql.Db } fails { sql.Error } {
+    let q = match d {
+        .Sqlite => sql"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations' LIMIT 1",
+        .Postgres => sql"SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relname = 'schema_migrations' AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND pg_catalog.pg_table_is_visible(c.oid) LIMIT 1",
+        .Duckdb => sql"SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'schema_migrations' LIMIT 1",
+        .Mysql => { fail .Usage }
+    }
+    let found = tx.scalar_opt<i64>(q)?
+    found is .Some(_)
+}
+
+/// Read-only status check across `migrations` and `schema_migrations` inside a single
+/// `TxMode.ReadOnly` transaction (zero DDL side-effects, zero TOCTOU window, zero swallowed SQL errors).
+pub fn migration_status(migrations: [ReversibleMigration]) -> Vec<MigrationStatusEntry> needs { sql.Db } fails { DataError } {
+    let d = check_supported_dialect()?
+    validate_plan(migrations, d)?
+    let (exists, applied) = sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> (bool, Vec<SchemaMigrationRow>) {
+        if !schema_table_exists_tx(tx, d)? {
+            return (false, Vec<SchemaMigrationRow>.new())
+        }
+        let rows = tx.query_as<SchemaMigrationRow>(sql"SELECT version, name, checksum FROM schema_migrations ORDER BY version ASC")?
+        (true, rows)
+    }) catch {
+        err => { fail .Sql(err) }
+    }
+    let out: Vec<MigrationStatusEntry> = Vec.new()
+    if !exists {
+        for i in 0..migrations.len() {
+            let m = migrations[i]
+            out.push(MigrationStatusEntry { version: m.version, name: m.name.clone(), state: MigrationState.Pending })
+        }
+        return out
+    }
+    for i in 0..migrations.len() {
+        let m = migrations[i]
+        let found_opt: Option<SchemaMigrationRow> = for j in 0..applied.len() {
+            if applied[j].version == m.version {
+                break .Some(applied[j].clone())
+            }
+        } else {
+            .None
+        }
+        match found_opt {
+            .None => out.push(MigrationStatusEntry { version: m.version, name: m.name.clone(), state: MigrationState.Pending })
+            .Some(row) => {
+                let want = sql.Migration.checksum(m.up)
+                let st = if std.crypto.ct_eq(want, row.checksum) { MigrationState.Applied } else { MigrationState.ChecksumMismatch }
+                out.push(MigrationStatusEntry { version: m.version, name: m.name.clone(), state: st })
+            }
+        }
+    }
+    for j in 0..applied.len() {
+        let row = applied[j]
+        let known = for i in 0..migrations.len() {
+            if migrations[i].version == row.version {
+                break true
+            }
+        } else {
+            false
+        }
+        if !known {
+            out.push(MigrationStatusEntry { version: row.version, name: row.name.clone(), state: MigrationState.UnknownApplied })
+        }
+    }
+    out
+}
+
+@derive(Copy)
+enum RollbackTxOutcome {
+    RolledBack
+    Empty
+    Err(DataError)
+}
+
+fn rollback_apply_in_tx(
+    d: sql.Dialect,
+    tx_id: u64,
+    expected_ver: i64,
+    expected_sum: str,
+    stmts: [str],
+    verify_fk: bool,
+) -> RollbackTxOutcome needs { sql.Db } fails { sql.Error } {
+    provide { sql.InTx(tx_id) } {
+        let q = match d {
+            .Sqlite => sql"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations' LIMIT 1",
+            .Postgres => sql"SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relname = 'schema_migrations' AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND pg_catalog.pg_table_is_visible(c.oid) LIMIT 1",
+            .Duckdb => sql"SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'schema_migrations' LIMIT 1",
+            .Mysql => { fail .Usage }
+        }
+        if !(q.scalar_opt<i64>()? is .Some(_)) {
+            return .Empty
+        }
+        let latest_opt = sql"SELECT version, name, checksum FROM schema_migrations ORDER BY version DESC LIMIT 1".query_opt<SchemaMigrationRow>()?
+        let latest = match latest_opt {
+            .Some(r) => r
+            .None => { return .Empty }
+        }
+        if latest.version != expected_ver {
+            return .Err(.ConcurrentMigration)
+        }
+        if !std.crypto.ct_eq(latest.checksum, expected_sum) {
+            return .Err(.ChecksumMismatch { version: expected_ver })
+        }
+        for k in 0..stmts.len() {
+            let _ = sql.unsafe_raw(stmts[k]).with_prepare(.Never).exec()?
+        }
+        let deleted = sql"DELETE FROM schema_migrations WHERE version = $expected_ver".exec()?
+        if deleted != 1 {
+            return .Err(.UnknownMigrationVersion { version: expected_ver })
+        }
+        if verify_fk {
+            let bad = sql"PRAGMA foreign_key_check".query_as<FkViolationRow>()?
+            if bad.len() > 0u64 {
+                fail sql.Error.ForeignKeyViolation
+            }
+        }
+        .RolledBack
+    }
+}
+
+/// Rolls back the highest applied migration atomically.
+/// Does NOT create `schema_migrations` if absent. On SQLite, supports leading
+/// `PRAGMA [main.]foreign_keys = <bool>` (and optional paired trailing `ON`) via
+/// `sql.Db.begin_with_foreign_keys` plus `PRAGMA foreign_key_check` when flipping `ON` -> `OFF`.
+pub fn rollback_last(migrations: [ReversibleMigration]) -> Option<i64> needs { sql.Db } fails { DataError } {
+    let d = check_supported_dialect()?
+    validate_plan(migrations, d)?
+    let peek_opt = sql.tx_with(.ReadOnly, |mut tx: sql.Tx| -> Option<SchemaMigrationRow> {
+        if !schema_table_exists_tx(tx, d)? {
+            return .None
+        }
+        tx.query_opt<SchemaMigrationRow>(sql"SELECT version, name, checksum FROM schema_migrations ORDER BY version DESC LIMIT 1")?
+    }) catch {
+        err => { fail .Sql(err) }
+    }
+    let peek = match peek_opt {
+        .Some(r) => r
+        .None => { return .None }
+    }
+    let target_opt: Option<ReversibleMigration> = for i in 0..migrations.len() {
+        if migrations[i].version == peek.version {
+            break .Some(migrations[i].clone())
+        }
+    } else {
+        .None
+    }
+    let target = match target_opt {
+        .Some(m) => m
+        .None => { fail .UnknownMigrationVersion { version: peek.version } }
+    }
+    let want = sql.Migration.checksum(target.up)
+    if !std.crypto.ct_eq(want, peek.checksum) {
+        fail .ChecksumMismatch { version: peek.version }
+    }
+    let stmts = split_sql_statements(target.down, d)?
+    if stmts.len() == 0u64 {
+        fail .IrreversibleMigration { version: peek.version }
+    }
+    let fk_mode: Option<sql.ForeignKeysMode> = if d is .Sqlite {
+        extract_sqlite_fk_pragma(mut stmts)?
+    } else {
+        .None
+    }
+    let ver = peek.version
+    match fk_mode {
+        .Some(target_fk) => {
+            let (tx_id, prior) = sql.Db.begin_with_foreign_keys(target_fk) catch {
+                err => { fail .Sql(err) }
+            }
+            let committed = false
+            defer {
+                if !committed { let _ = (try sql.Db.rollback(tx_id)).ok() }
+            }
+            let verify_fk = prior is .On && target_fk is .Off
+            let outcome = rollback_apply_in_tx(d, tx_id, ver, want, stmts.view_of(), verify_fk) catch {
+                err => { fail .Sql(err) }
+            }
+            match outcome {
+                .Err(de) => { fail de }
+                .Empty => {
+                    sql.Db.commit(tx_id) catch { err => { fail .Sql(err) } }
+                    committed = true
+                    return .None
+                }
+                .RolledBack => {
+                    sql.Db.commit(tx_id) catch { err => { fail .Sql(err) } }
+                    committed = true
+                    return .Some(ver)
+                }
+            }
+        }
+        .None => {
+            let biz_err: Option<DataError> = .None
+            sql.tx_write(|mut tx: sql.Tx| -> Option<i64> {
+                if !schema_table_exists_tx(tx, d)? {
+                    return .None
+                }
+                let latest_opt = tx.query_opt<SchemaMigrationRow>(sql"SELECT version, name, checksum FROM schema_migrations ORDER BY version DESC LIMIT 1")?
+                let latest = match latest_opt {
+                    .Some(r) => r
+                    .None => { return .None }
+                }
+                if latest.version != ver {
+                    biz_err = .Some(DataError.ConcurrentMigration)
+                    fail sql.Error.Transaction
+                }
+                if !std.crypto.ct_eq(latest.checksum, want) {
+                    biz_err = .Some(DataError.ChecksumMismatch { version: ver })
+                    fail sql.Error.Transaction
+                }
+                for k in 0..stmts.len() {
+                    let _ = tx.exec(sql.unsafe_raw(stmts[k]).with_prepare(.Never))?
+                }
+                let deleted = tx.exec(sql"DELETE FROM schema_migrations WHERE version = $ver")?
+                if deleted != 1 {
+                    biz_err = .Some(DataError.UnknownMigrationVersion { version: ver })
+                    fail sql.Error.Transaction
+                }
+                .Some(ver)
+            }) catch {
+                err => {
+                    match biz_err {
+                        .Some(de) => { fail de }
+                        .None => { fail DataError.Sql(err) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Runs idempotent seeds atomically inside a single `sql.tx_write`.
+/// Returns `0` immediately without creating `heme_seeds` when `seeds` is empty.
+/// Rejects duplicate/BOM-blank names, comment-only/empty/txn-control scripts, and (on SQLite)
+/// `PRAGMA [schema.]foreign_keys` setters (use a migration for FK-off table rebuilds).
+pub fn run_seeds(seeds: [Seed], now_secs: i64) -> u64 needs { sql.Db } fails { DataError } {
+    let d = check_supported_dialect()?
+    if seeds.len() == 0u64 {
+        return 0u64
+    }
+    let ddl = seeds_table_ddl(d)
+    // Preflight: unique non-empty names and valid non-empty scripts
+    let seen: Vec<str> = Vec.with_capacity(seeds.len())
+    let split_all: Vec<Vec<str>> = Vec.with_capacity(seeds.len())
+    for i in 0..seeds.len() {
+        let s = seeds[i]
+        if is_ascii_blank(s.name) {
+            fail .InvalidSeedName
+        }
+        for k in 0..seen.len() {
+            if seen[k] == s.name {
+                fail .DuplicateSeedName
+            }
+        }
+        seen.push(s.name.clone())
+        let stmts = split_sql_statements(s.sql_script, d)?
+        if stmts.len() == 0u64 {
+            fail .InvalidScript
+        }
+        if d is .Sqlite {
+            for j in 0..stmts.len() {
+                if parse_sqlite_fk_pragma(stmts[j])? is .Some(_) {
+                    fail .InvalidScript
+                }
+            }
+        }
+        split_all.push(move stmts)
+    }
+    let biz_err: Option<DataError> = .None
+    sql.tx_write(|mut tx: sql.Tx| -> u64 {
+        let _ = tx.exec(sql.unsafe_raw(ddl).with_prepare(.Never))?
+        let pending_idx: Vec<u64> = Vec.new()
+        for i in 0..seeds.len() {
+            let sname = seeds[i].name
+            let sum = sql.Migration.checksum(seeds[i].sql_script)
+            let existing = tx.query_opt<SeedRow>(sql"SELECT name, checksum FROM heme_seeds WHERE name = $sname")?
+            match existing {
+                .Some(row) => {
+                    if !std.crypto.ct_eq(row.checksum, sum) {
+                        biz_err = .Some(DataError.SeedMismatch)
+                        fail sql.Error.Transaction
+                    }
+                }
+                .None => pending_idx.push(i),
+            }
+        }
+        for p in 0..pending_idx.len() {
+            let idx = pending_idx[p]
+            let sname = seeds[idx].name
+            let sum = sql.Migration.checksum(seeds[idx].sql_script)
+            for k in 0..split_all[idx].len() {
+                let _ = tx.exec(sql.unsafe_raw(split_all[idx][k]).with_prepare(.Never))?
+            }
+            let _ = tx.exec(sql"INSERT INTO heme_seeds (name, checksum, applied_at) VALUES ($sname, $sum, $now_secs)")?
+        }
+        pending_idx.len()
+    }) catch {
+        err => {
+            match biz_err {
+                .Some(de) => { fail de }
+                .None => { fail DataError.Sql(err) }
+            }
+        }
+    }
+}
+
+/// Soft-deletes a tenant-owned row (`deleted_at = deleted_at`, `version = version + 1`).
+/// Guards `version < i64.MAX` against overflow (`InvalidVersion`).
+pub fn soft_delete(table: str, id: i64, deleted_at: i64) needs { sql.Db, TenantScope } fails { DataError } {
+    let tid = require_tenant()?
+    if id <= 0 { fail .InvalidId }
+    let tbl = sql.ident(table)
+    let max_v = std.i64.MAX
+    let changed = sql"UPDATE $tbl SET deleted_at = $deleted_at, version = version + 1 WHERE id = $id AND tenant_id = $tid AND deleted_at IS NULL AND version < $max_v".exec() catch {
+        err => { fail .Sql(err) }
+    }
+    if changed == 0 {
+        let hit = sql"SELECT id FROM $tbl WHERE id = $id AND tenant_id = $tid AND deleted_at IS NULL AND version = $max_v LIMIT 1".scalar_opt<i64>() catch {
+            err => { fail .Sql(err) }
+        }
+        if hit is .Some(_) { fail .InvalidVersion }
+        fail .NotFound
+    }
+}
+
+/// Restores a previously soft-deleted tenant-owned row (`deleted_at = NULL`, `version = version + 1`).
+/// Guards `version < i64.MAX` against overflow (`InvalidVersion`).
+pub fn restore(table: str, id: i64) needs { sql.Db, TenantScope } fails { DataError } {
+    let tid = require_tenant()?
+    if id <= 0 { fail .InvalidId }
+    let tbl = sql.ident(table)
+    let max_v = std.i64.MAX
+    let changed = sql"UPDATE $tbl SET deleted_at = NULL, version = version + 1 WHERE id = $id AND tenant_id = $tid AND deleted_at IS NOT NULL AND version < $max_v".exec() catch {
+        err => { fail .Sql(err) }
+    }
+    if changed == 0 {
+        let hit = sql"SELECT id FROM $tbl WHERE id = $id AND tenant_id = $tid AND deleted_at IS NOT NULL AND version = $max_v LIMIT 1".scalar_opt<i64>() catch {
+            err => { fail .Sql(err) }
+        }
+        if hit is .Some(_) { fail .InvalidVersion }
+        fail .NotFound
+    }
+}
+
+/// Permanently deletes a tenant-owned row from `table`.
+pub fn hard_delete(table: str, id: i64) needs { sql.Db, TenantScope } fails { DataError } {
+    let tid = require_tenant()?
+    if id <= 0 { fail .InvalidId }
+    let tbl = sql.ident(table)
+    let changed = sql"DELETE FROM $tbl WHERE id = $id AND tenant_id = $tid".exec() catch {
+        err => { fail .Sql(err) }
+    }
+    if changed == 0 {
+        fail .NotFound
+    }
+}
+
+fn is_reserved_column(col: str) -> bool {
+    let raw: [u8] = col
+    let n = raw.len()
+    is_eq_ci_word(raw, 0u64, n, "id")
+        || is_eq_ci_word(raw, 0u64, n, "tenant_id")
+        || is_eq_ci_word(raw, 0u64, n, "version")
+        || is_eq_ci_word(raw, 0u64, n, "deleted_at")
+        || is_eq_ci_word(raw, 0u64, n, "updated_at")
+}
+
+/// Optimistic-locking CAS string column update scoped to `TenantScope` and active (`deleted_at IS NULL`) rows.
+/// Rejects reserved framework columns (`id`, `tenant_id`, `version`, `deleted_at`, `updated_at`),
+/// distinguishes `NotFound` from `StaleVersion`, and returns `expected_version + 1`.
+pub fn cas_update_str(args: CasUpdateArgs) -> i64 needs { sql.Db, TenantScope } fails { DataError } {
+    let tid = require_tenant()?
+    if args.id <= 0 { fail .InvalidId }
+    if args.expected_version <= 0 || args.expected_version == std.i64.MAX {
+        fail .InvalidVersion
+    }
+    if is_reserved_column(args.column) {
+        fail .ReservedColumn
+    }
+    let tbl = sql.ident(args.table)
+    let col = sql.ident(args.column)
+    let val = args.value
+    let id = args.id
+    let ev = args.expected_version
+    let upd = args.updated_at
+    let changed = sql"UPDATE $tbl SET $col = $val, version = version + 1, updated_at = $upd WHERE id = $id AND tenant_id = $tid AND version = $ev AND deleted_at IS NULL".exec() catch {
+        err => { fail .Sql(err) }
+    }
+    if changed == 0 {
+        let hit = sql"SELECT id FROM $tbl WHERE id = $id AND tenant_id = $tid AND deleted_at IS NULL LIMIT 1".scalar_opt<i64>() catch {
+            err => { fail .Sql(err) }
+        }
+        if hit is .None { fail .NotFound }
+        fail .StaleVersion
+    }
+    ev + 1
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+fn is_reserved_or_bad_query_param(raw: [u8], q_pos: u64) -> bool {
+    let n = raw.len()
+    let i = q_pos + 1u64
+    while i < n {
+        let key: Vec<u8> = Vec.new()
+        while i < n && raw[i] != '=' && raw[i] != '&' {
+            if raw[i] == '%' {
+                if i + 2u64 >= n { return true }
+                let hi = match hex_val(raw[i + 1u64]) { .Some(v) => v, .None => { return true } }
+                let lo = match hex_val(raw[i + 2u64]) { .Some(v) => v, .None => { return true } }
+                key.push((hi << 4u8) | lo)
+                i += 3u64
+            } else {
+                key.push(raw[i])
+                i += 1u64
+            }
+        }
+        let kv = key.view_of()
+        if is_eq_ci_word(kv, 0u64, kv.len(), "cursor") || is_eq_ci_word(kv, 0u64, kv.len(), "limit") {
+            return true
+        }
+        if i < n && raw[i] == '=' {
+            i += 1u64
+            while i < n && raw[i] != '&' {
+                if raw[i] == '%' {
+                    if i + 2u64 >= n { return true }
+                    if hex_val(raw[i + 1u64]) is .None || hex_val(raw[i + 2u64]) is .None {
+                        return true
+                    }
+                    i += 3u64
+                } else {
+                    i += 1u64
+                }
+            }
+        }
+        if i < n && raw[i] == '&' { i += 1u64 }
+    }
+    false
+}
+
+fn is_valid_port(raw: [u8], start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    let port: u64 = 0u64
+    for i in start..end {
+        let b = raw[i]
+        if b < '0' || b > '9' { return false }
+        port = port * 10u64 + (b - '0').to_u64()
+        if port > 65535u64 { return false }
+    }
+    port > 0u64
+}
+
+fn is_valid_ipv4_quad(raw: [u8], start: u64, end: u64) -> bool {
+    let i = start
+    let octets: u64 = 0u64
+    while i < end {
+        if octets >= 4u64 { return false }
+        let d_start = i
+        let val: u64 = 0u64
+        while i < end && raw[i] >= '0' && raw[i] <= '9' {
+            val = val * 10u64 + (raw[i] - '0').to_u64()
+            if val > 255u64 { return false }
+            i += 1u64
+        }
+        if i == d_start || (i - d_start > 1u64 && raw[d_start] == '0') { return false }
+        octets += 1u64
+        if i < end {
+            if raw[i] != '.' || i + 1u64 == end { return false }
+            i += 1u64
+        }
+    }
+    octets == 4u64
+}
+
+fn is_valid_ipv6_literal(raw: [u8], start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    let i = start
+    let groups: u64 = 0u64
+    let seen_compress = false
+    if raw[i] == ':' {
+        if i + 1u64 >= end || raw[i + 1u64] != ':' { return false }
+        seen_compress = true
+        i += 2u64
+        if i == end { return true }
+    }
+    while i < end {
+        if groups >= 8u64 { return false }
+        let g_start = i
+        while i < end && !(hex_val(raw[i]) is .None) {
+            i += 1u64
+        }
+        if i < end && raw[i] == '.' {
+            if groups > 6u64 || !is_valid_ipv4_quad(raw, g_start, end) { return false }
+            groups += 2u64
+            i = end
+            break
+        }
+        let g_len = i - g_start
+        if g_len == 0u64 || g_len > 4u64 { return false }
+        groups += 1u64
+        if i == end { break }
+        if raw[i] != ':' { return false }
+        i += 1u64
+        if i == end { return false }
+        if raw[i] == ':' {
+            if seen_compress { return false }
+            seen_compress = true
+            i += 1u64
+            if i == end { break }
+        }
+    }
+    if seen_compress { groups < 8u64 } else { groups == 8u64 }
+}
+
+fn is_reg_name_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-' || b == '.' || b == '_' || b == '~'
+        || b == '!' || b == '$' || b == '&' || b == '(' || b == ')'
+        || b == '*' || b == '+' || b == ',' || b == ';' || b == '='
+}
+
+fn is_safe_authority(raw: [u8], start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    if raw[start] == '[' {
+        let close = for i in (start + 1u64)..end {
+            if raw[i] == ']' { break i }
+        } else {
+            return false
+        }
+        if !is_valid_ipv6_literal(raw, start + 1u64, close) {
+            return false
+        }
+        if close + 1u64 == end {
+            return true
+        }
+        if raw[close + 1u64] != ':' {
+            return false
+        }
+        return is_valid_port(raw, close + 2u64, end)
+    }
+    let colon = end
+    let i = start
+    while i < end {
+        let b = raw[i]
+        if b == ':' {
+            colon = i
+            break
+        }
+        if b == '%' {
+            if i + 2u64 >= end { return false }
+            let hi = match hex_val(raw[i + 1u64]) { .Some(v) => v, .None => { return false } }
+            let lo = match hex_val(raw[i + 2u64]) { .Some(v) => v, .None => { return false } }
+            let dec = (hi << 4u8) | lo
+            if !is_reg_name_byte(dec) { return false }
+            i += 3u64
+        } else if is_reg_name_byte(b) {
+            i += 1u64
+        } else {
+            return false
+        }
+    }
+    if colon == start { return false }
+    if colon < end {
+        return is_valid_port(raw, colon + 1u64, end)
+    }
+    true
+}
+
+fn is_safe_base_url(u: str) -> bool {
+    let raw: [u8] = u
+    let n = raw.len()
+    if n == 0u64 {
+        return false
+    }
+    let q_pos = n
+    for i in 0u64..n {
+        let b = raw[i]
+        if b <= 0x20u8 || b >= 0x7Fu8 || b == '<' || b == '>' || b == '"' || b == '\'' || b == '\\' || b == '#' {
+            return false
+        }
+        if b == '%' && (i + 2u64 >= n || hex_val(raw[i + 1u64]) is .None || hex_val(raw[i + 2u64]) is .None) {
+            return false
+        }
+        if b == '?' && q_pos == n {
+            q_pos = i
+        }
+    }
+    // Allow origin-relative path (not `//` or `/\`) or `http://` / `https://` with valid host and no userinfo.
+    if raw[0] == '/' {
+        if n >= 2u64 && raw[1] == '/' { return false }
+    } else if (n > 7u64 && is_eq_ci_word(raw, 0u64, 4u64, "http") && raw[4] == ':' && raw[5] == '/' && raw[6] == '/')
+        || (n > 8u64 && is_eq_ci_word(raw, 0u64, 5u64, "https") && raw[5] == ':' && raw[6] == '/' && raw[7] == '/')
+    {
+        let h_start = if raw[4] == ':' { 7u64 } else { 8u64 }
+        let h_end = for i in h_start..n {
+            if raw[i] == '/' || raw[i] == '?' { break i }
+        } else {
+            n
+        }
+        if !is_safe_authority(raw, h_start, h_end) {
+            return false
+        }
+    } else {
+        return false
+    }
+    if raw[n - 1u64] == '?' || raw[n - 1u64] == '&' {
+        return false
+    }
+    if q_pos < n && is_reserved_or_bad_query_param(raw, q_pos) {
+        return false
+    }
+    true
+}
+
+/// Signed HMAC keyset cursor pagination over a tenant-scoped table (`id > 0`, `id ASC`).
+/// Validates `secret.len() >= 16` upfront, binds cursor `sort_value` to
+/// `"id:${table.len()}:${table}:${tenant_id}"`, fetches `limit + 1` rows without `COUNT(*)`,
+/// and emits an RFC 8288 `Link` header. For N+1-free child loading, use `sql.load_many_with_key`.
+pub fn paginate_ids(secret: [u8], args: KeysetArgs) -> KeysetPage needs { sql.Db, TenantScope } fails { DataError } {
+    let tid = require_tenant()?
+    if secret.len() < 16u64 {
+        fail .Pagination(.InvalidSecret)
+    }
+    if args.max_limit == 0u64 || args.limit == 0u64 || args.limit > args.max_limit || args.limit >= std.i64.MAX.to_u64() {
+        fail .InvalidLimit
+    }
+    if !is_safe_base_url(args.base_url) {
+        fail .InvalidBaseUrl
+    }
+    let expected_scope = "id:${args.table.len()}:${args.table}:${tid}"
+    let after_id: i64 = match args.after_cursor {
+        .None => 0
+        .Some(tok) => {
+            if tok.len() == 0u64 {
+                fail .InvalidCursor
+            }
+            let decoded = decode_cursor(secret, tok) catch {
+                err => { fail .Pagination(err) }
+            }
+            if !std.crypto.ct_eq(decoded.sort_value, expected_scope) {
+                fail .InvalidCursor
+            }
+            if decoded.tie_id == 0u64 || decoded.tie_id > std.i64.MAX.to_u64() {
+                fail .InvalidCursor
+            }
+            decoded.tie_id.to_i64()
+        }
+    }
+    let fetch_limit = (args.limit + 1u64).to_i64()
+    let tbl = sql.ident(args.table)
+    let rows = if args.include_deleted {
+        sql"SELECT id FROM $tbl WHERE tenant_id = $tid AND id > $after_id ORDER BY id ASC LIMIT $fetch_limit".query_as<IdRow>() catch {
+            err => { fail .Sql(err) }
+        }
+    } else {
+        sql"SELECT id FROM $tbl WHERE tenant_id = $tid AND deleted_at IS NULL AND id > $after_id ORDER BY id ASC LIMIT $fetch_limit".query_as<IdRow>() catch {
+            err => { fail .Sql(err) }
+        }
+    }
+    let has_more = rows.len() > args.limit
+    let take_n = if has_more { args.limit } else { rows.len() }
+    let ids: Vec<i64> = Vec.with_capacity(take_n)
+    for i in 0..take_n {
+        let row_id = rows[i].id
+        if row_id <= 0 {
+            fail .InvalidId
+        }
+        ids.push(row_id)
+    }
+    let next_cursor: Option<str> = if has_more && take_n > 0u64 {
+        let last_id = ids[take_n - 1u64]
+        let tok = encode_cursor(secret, CursorToken { sort_value: expected_scope, tie_id: last_id.to_u64() }) catch {
+            err => { fail .Pagination(err) }
+        }
+        .Some(tok)
+    } else {
+        .None
+    }
+    let sep = if args.base_url.contains("?") { "&" } else { "?" }
+    let link_header = match next_cursor {
+        .Some(c) => build_link_header("${args.base_url}${sep}cursor=${c}&limit=${args.limit}", "")
+        .None => ""
+    }
+    KeysetPage {
+        ids,
+        has_more,
+        next_cursor,
+        link_header,
+    }
+}

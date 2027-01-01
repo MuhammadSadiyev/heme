@@ -2,6 +2,26 @@
 
 All notable changes to `heme` are documented here.
 
+## `v1.2.0` — 2027-01-01
+
+Second milestone on the flagship full-stack path (`v1.1` → `v2.0`): adds **`v2/data` (`heme_data`)** directly on top of Blood `0.0.30`'s first-party `sql` (plus `sql.sqlite` in `test_deps` only) and `heme/paginate` — zero reinvention of pooling, parameter binding, or `sql.load_many_with_key`.
+
+### Added
+- **`v2/data` (`heme_data`):**
+  - Minimal runtime capability footprint: `caps: [Clock]` (`sql.sqlite` isolated to `test_deps` + `test_caps: [Fs, Random, Stdio]`).
+  - **Reversible migrations:** `migrate_up` (delegates directly to `sql.migrate`), read-only `migration_status` inside a single `TxMode.ReadOnly` transaction (catalog existence check via `sqlite_master` / PG `pg_catalog.pg_class` + `pg_table_is_visible` / DuckDB `information_schema.tables`, reports `Applied`/`Pending`/`ChecksumMismatch`/`UnknownApplied`), and atomic `rollback_last` (multi-statement splitter, SHA-256 `ct_eq`, `DELETE == 1`, `ConcurrentMigration` TOCTOU guard, SQLite `PRAGMA [main.]foreign_keys` via `sql.Db.begin_with_foreign_keys` + `PRAGMA foreign_key_check` rollback on orphan rows).
+  - **Idempotent checksum-verified seeds (`run_seeds`):** atomic single `sql.tx_write`, empty-slice no-op without creating `heme_seeds`, duplicate/BOM-blank name rejection, comment-only/empty/txn-control/SQLite-FK-pragma rejection, preflight checksum check before any write.
+  - **Multi-tenant scoping & lifecycle:** `TenantScope` service + `FixedTenant` layer, `soft_delete` / `restore` (with `version < i64.MAX` overflow guard and linearizable `InvalidVersion` vs `NotFound`), `hard_delete`, and optimistic-locking `cas_update_str` (blocks reserved framework columns `id`, `tenant_id`, `version`, `deleted_at`, `updated_at`, distinguishes `NotFound` vs `StaleVersion`).
+  - **Bound keyset cursor pagination (`paginate_ids`):** upfront `secret.len() >= 16`, length-prefixed scope binding `"id:${table.len()}:${table}:${tenant_id}"` blocking cross-table/cross-tenant replay, RFC 8288 `Link` header with strict URL/authority/IPv6/IPv4/port/`%XX`/query-param validation, plus real `sql.load_many_with_key` (`SipKey.random()`) eager-loading integration test.
+
+### Security & Spec Hardening (6 independent Devil's Advocate rounds, final verdict: `"yaxshi"`)
+- Dialect-aware SQL splitter matching Blood `sql.migrate`: accepts Windows CRLF `--` comments, rejects bare `\r`, includes `\x0B`/`\x0C` in `is_ascii_ws` (closing txn-control bypasses), handles UTF-8 BOMs (`is_ascii_blank` and mid-statement rejection), non-ASCII identifier bytes, PG/DuckDB `E'...'` newline continuations, `$tag$...$tag$`, nested block comments, `RULE ... DO [ALSO|INSTEAD] (...)`, `BEGIN ATOMIC ... END`, and SQLite `TEMP TRIGGER` / `WHEN CASE ... END` / backticks / `[...]` / `:ident` bind-param prefixes.
+- Strict `is_safe_base_url` validation: blocks `#fragment`, `//host`, `/\host`, non-`http(s)` schemes, userinfo `@`, port `0` / `> 65535` / non-digits, malformed IPv6/IPv4-mapped literals, trailing junk after `]`, forbidden host bytes (raw and percent-decoded), trailing `?`/`&`, valueless or `%XX`-encoded duplicate `cursor`/`limit` params, and malformed `%XX` across authority/path/query keys/query values.
+- `rollback_last` TOCTOU parity: both FK and non-FK write paths consistently return `.None` when `schema_migrations` disappears, `ConcurrentMigration` on version drift, and `ChecksumMismatch { version }` only on matching-version checksum drift.
+
+### Verification Summary
+- Local (`blood 0.0.30`, LLVM 23): `blood check v2/data` (`ok: check`), `blood lint v2/data` (`ok: 0 lint findings`), `blood test v2/data` (`3/3 passed`, `0 failed`, `0 skipped`, `0 refused`).
+
 ## `v1.1.0` — 2027-01-01
 
 First milestone on the flagship full-stack path (`v1.1` → `v2.0`): built directly on top of **`blood 0.0.30`**'s first-party `http`, `ratelimit`, and `metrics` packages without duplicating runtime bricks, while keeping all 30 `packages/*` strictly `caps: []`.
