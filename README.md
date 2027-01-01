@@ -24,6 +24,8 @@
   <strong>2.67 MiB RAM</strong> &nbsp;&middot;&nbsp;
   <strong>0.66 MiB binary</strong>
   <br>
+  <sub><code>v2/core_live</code> <code>GET /healthz</code> on Linux (4 vCPU, c=64)</sub>
+  <br>
   <a href="https://muhammadsadiyev.github.io/heme/kuma.html"><strong>Live Wasm Demo &rarr;</strong></a> &nbsp;&middot;&nbsp;
   <a href="https://muhammadsadiyev.github.io/heme/"><strong>Benchmarks &rarr;</strong></a>
 </p>
@@ -32,8 +34,8 @@
 
 <table>
 <tr>
-<td width="50%"><img src="assets/screenshots/heme_saas.png" alt="heme SaaS Starter running live"><br><sub><a href="examples/heme_saas"><code>heme_saas</code></a> &mdash; auth, admin, XLSX/CSV, jobs &amp; mailbox (7.87 MiB)</sub></td>
-<td width="50%"><img src="assets/screenshots/heme_uptime.png" alt="heme Uptime Monitor running live"><br><sub><a href="examples/heme_uptime"><code>heme_uptime</code></a> &mdash; monitors, alerts, webhooks &amp; SSE (7.32 MiB)</sub></td>
+<td width="50%"><img src="assets/screenshots/heme_saas.png" alt="heme SaaS Starter running live"><br><sub><a href="examples/heme_saas"><code>heme_saas</code></a> &mdash; auth, admin, XLSX/CSV, jobs &amp; mailbox (7.87 MiB Win)</sub></td>
+<td width="50%"><img src="assets/screenshots/heme_uptime.png" alt="heme Uptime Monitor running live"><br><sub><a href="examples/heme_uptime"><code>heme_uptime</code></a> &mdash; monitors, alerts, webhooks &amp; SSE (7.32 MiB Win)</sub></td>
 </tr>
 </table>
 
@@ -75,13 +77,14 @@ provide { heme_core.LiveHemeRuntime(move app), LiveApi } {
 }
 ```
 
-Use the CLI (`heme.exe`, `5.26 MiB` with embedded SQLite) to scaffold projects, generate code, run migrations, and watch files:
+Use the CLI (`target/heme`, `5.26 MiB` Windows binary with embedded SQLite) to scaffold a project, lock deps, run built-in `heme_auth`/`heme_ops` SQLite migrations, or watch files with `blood check`:
 
 ```bash
 blood build --release v2/cli -o target/heme
 ./target/heme new myapp
-./target/heme migrate up --db app.db
-./target/heme dev --dir myapp
+cd myapp && blood pkg lock && ../target/heme dev
+# Separate helper: applies built-in heme_auth + heme_ops tables (not myapp/migrations/*.sql)
+../target/heme migrate up --db app.db
 ```
 
 ## Benchmarks
@@ -109,13 +112,13 @@ Ubuntu Linux (`4` vCPUs), `oha -z 10s -c 64 --json`, `GET /healthz` ([workflow](
 | **Core** | [`v2/core`](v2/core) | HTTP spine, `/healthz`, `/readyz`, `/metrics`, OpenAPI 3.1, cache, `.env` config, W3C tracing, CSP3 |
 | **Data** | [`v2/data`](v2/data) | Reversible migrations, seeds, multi-tenant scoping, soft delete, optimistic locking, keyset pagination |
 | **Auth** | [`v2/auth`](v2/auth) | Orgs, Argon2id, sessions, email verify/reset, invites, TOTP 2FA, RBAC, PATs, JWT, OAuth 2.1 PKCE |
-| **Admin** | [`v2/admin`](v2/admin) | `ModelAdmin` UI, RBAC/CSRF, CSV, and DEFLATE `.xlsx` exports (`caps: []`, Wasm-ready) |
-| **Live** | [`v2/live`](v2/live) | Typed HTML SSE patches, zero-CDN shell, and authenticated channels (`caps: []`, Wasm-ready) |
-| **Ops** | [`v2/ops`](v2/ops) | SQL job queue + DLQ, cron schedules, queue UI, dev mailbox, SSRF-safe webhooks, PNG thumbnails |
-| **CLI** | [`v2/cli`](v2/cli) | `heme new`, `generate`, SQLite `migrate`, `dev` watcher, `doctor`, `routes`, `openapi export` |
+| **Admin** | [`v2/admin`](v2/admin) | `ModelAdmin` UI, RBAC/CSRF, CSV, and DEFLATE `.xlsx` exports (pure, no OS access, Wasm-ready) |
+| **Live** | [`v2/live`](v2/live) | Typed HTML SSE patches, zero-CDN shell, and authenticated channels (pure, no OS access, Wasm-ready) |
+| **Ops** | [`v2/ops`](v2/ops) | SQL job queue + DLQ, cron schedules, queue UI, dev mailbox, SSRF-guarded webhooks, PNG thumbnails |
+| **CLI** | [`v2/cli`](v2/cli) | `heme new`, `generate`, SQLite `migrate` (auth/ops tables), `dev` watcher, `doctor`, `routes`, `openapi export` |
 
 <details>
-<summary><strong>Browse all 30 standalone packages (100% pure Blood, <code>caps: []</code>, Wasm-ready)</strong></summary>
+<summary><strong>Browse all 30 standalone packages (100% pure Blood, <code>caps: []</code> = no OS access, Wasm-ready)</strong></summary>
 
 - **Foundation (9):** [`hash`](packages/hash), [`id`](packages/id), [`glob`](packages/glob), [`validate`](packages/validate), [`template`](packages/template), [`oauth`](packages/oauth), [`storage`](packages/storage), [`xlsx`](packages/xlsx), [`i18n`](packages/i18n)
 - **Security (4):** [`totp`](packages/totp), [`password`](packages/password), [`kdf`](packages/kdf), [`webhook`](packages/webhook)
@@ -128,8 +131,8 @@ Ubuntu Linux (`4` vCPUs), `oha -z 10s -c 64 --json`, `GET /healthz` ([workflow](
 
 ## Examples
 
-- [`examples/heme_saas`](examples/heme_saas) — Interactive multi-tenant SaaS starter (`7.87 MiB`, persistent SQLite)
-- [`examples/heme_uptime`](examples/heme_uptime) — Interactive self-hosted Uptime Monitor (`7.32 MiB`, persistent SQLite)
+- [`examples/heme_saas`](examples/heme_saas) — Interactive multi-tenant SaaS starter (`7.87 MiB` Win, persistent SQLite)
+- [`examples/heme_uptime`](examples/heme_uptime) — Interactive self-hosted Uptime Monitor (`7.32 MiB` Win, persistent SQLite)
 - [`examples/uptime_kuma_wasm`](examples/uptime_kuma_wasm) — `48.3 KiB` zero-import Wasm demo ([try live](https://muhammadsadiyev.github.io/heme/kuma.html))
 - [`examples/lms`](examples/lms), [`examples/saas_api`](examples/saas_api), [`examples/clinic_booking`](examples/clinic_booking), [`examples/inventory_xlsx`](examples/inventory_xlsx) — domain examples
 
