@@ -28,6 +28,6 @@ jobs:
       - name: Workspace check
         run: blood check
       - name: Lint core HTTP, Wasm showcase, and v2 modules
-        run: blood lint packages/adapter_http packages/http_core packages/middleware packages/router examples/uptime_kuma examples/uptime_kuma_wasm v2/core v2/core_live v2/data v2/auth v2/admin v2/live
+        run: blood lint packages/adapter_http packages/http_core packages/middleware packages/router examples/uptime_kuma examples/uptime_kuma_wasm v2/core v2/core_live v2/data v2/auth v2/admin v2/live v2/ops
       - name: Workspace tests
         run: blood test

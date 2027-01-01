@@ -1,0 +1,918 @@
+// heme v1.5.0 `heme_ops` — persistent SQL job queue, Blood `schedule` 5-field cron,
+// safe storage key validator, transactional dev mailbox, and signed outbound/inbound webhooks.
+// 100% pure Blood (`caps: [Clock]`, `sql.sqlite` in `test_deps`, zero C/C++/Rust FFI).
+// Notes:
+// - S3/R2/MinIO SigV4 presigning delegates directly to Blood's `s3.sigv4` when an app
+//   supplies a `crypto.Crypto` layer (not linked here to keep `heme_ops` zero-FFI).
+// - Outbound webhook URL validation rejects private/loopback/link-local/IMDS literals; HTTP
+//   dispatchers MUST additionally validate DNS-resolved IPs at connect time (DNS rebinding)
+//   and reject or re-validate HTTP redirects.
+namespace heme_ops
+
+const MAX_PAYLOAD_BYTES: u64 = 65536u64
+const MAX_MAIL_BODY_BYTES: u64 = 131072u64
+const MAX_SUBJECT_BYTES: u64 = 200u64
+
+/// Errors returned by `heme_ops`.
+@derive(Eq, Show)
+pub enum OpsError {
+    Sql(sql.Error)
+    Data(heme_data.DataError)
+    Cron(schedule.CronError)
+    Webhook(WebhookError)
+    Template(TemplateError)
+    Html(html.Error)
+    InvalidQueueName
+    InvalidPayload
+    InvalidAttempts
+    InvalidTtl
+    InvalidKey
+    InvalidEmail
+    InvalidSubject
+    InvalidUrl
+    InvalidLimit
+    InvalidEventType
+    InvalidStatusCode
+    JobNotFound
+    WebhookNotFound
+    Overflow
+    UnsupportedDialect
+}
+
+/// Persistent SQL job record.
+@derive(sql.Row, Eq, Show)
+pub struct JobRecord {
+    pub id: i64
+    pub queue_name: str
+    pub payload: str
+    pub status: str
+    pub priority: i64
+    pub attempts: i64
+    pub max_attempts: i64
+    pub run_at: i64
+    pub lease_until: Option<i64>
+    pub last_error: Option<str>
+}
+
+/// Queue counts by status.
+@derive(Copy, Eq, Show)
+pub struct QueueStats {
+    pub pending: i64
+    pub leased: i64
+    pub done: i64
+    pub dlq: i64
+}
+
+/// Job enqueue options.
+pub struct EnqueueArgs {
+    pub queue_name: str
+    pub payload: str
+    pub priority: i64
+    pub max_attempts: i64
+    pub idempotency_key: Option<str>
+    pub run_at: i64
+    pub now_secs: i64
+}
+
+/// Dev mailbox outbox entry.
+@derive(sql.Row, Eq, Show)
+pub struct MailEntry {
+    pub id: i64
+    pub to_addr: str
+    pub subject: str
+    pub html_body: str
+    pub text_body: str
+    pub status: str
+    pub created_at: i64
+}
+
+/// Options for `enqueue_mail` (named struct prevents transposed string args).
+pub struct MailArgs {
+    pub to_addr: str
+    pub subject: str
+    pub html_tpl: str
+    pub text_tpl: str
+    pub now_secs: i64
+}
+
+/// Supported inbound webhook providers (delegating directly to `heme/webhook`).
+@derive(Copy, Eq, Show)
+pub enum InboundProvider {
+    GitHub
+    Stripe
+    Slack
+    Shopify
+}
+
+/// Options for `enqueue_outbound_webhook` (named struct prevents transposed string args).
+pub struct WebhookEnqueueArgs {
+    pub endpoint_url: str
+    pub event_type: str
+    pub payload: str
+    pub idempotency_key: str
+    pub max_attempts: i64
+    pub allow_loopback_http: bool
+    pub now_secs: i64
+}
+
+/// Outbound webhook delivery row (`signature_header` holds bare 64-char hex matching `verify_generic`).
+@derive(sql.Row, Eq, Show)
+pub struct WebhookDelivery {
+    pub id: i64
+    pub endpoint_url: str
+    pub event_type: str
+    pub payload: str
+    pub idempotency_key: str
+    pub signature_header: str
+    pub timestamp_secs: i64
+    pub status: str
+    pub attempts: i64
+    pub max_attempts: i64
+    pub next_attempt_at: i64
+    pub last_status_code: Option<i64>
+}
+
+@derive(sql.Row, Eq, Show)
+struct StatusCountRow {
+    pub status: str
+    pub cnt: i64
+}
+
+@derive(sql.Row, Copy, Eq, Show)
+struct AttemptRow {
+    pub attempts: i64
+    pub max_attempts: i64
+}
+
+fn require_tenant_id() -> i64 needs { heme_data.TenantScope } fails { OpsError } {
+    let tid = heme_data.TenantScope.tenant_id()
+    if tid <= 0 { fail .Data(.InvalidTenantId) }
+    tid
+}
+
+fn checked_add_i64(a: i64, b: i64) -> i64 fails { OpsError } {
+    if b > 0 && a > std.i64.MAX - b { fail .Overflow }
+    if b < 0 && a < std.i64.MIN - b { fail .Overflow }
+    a + b
+}
+
+/// Returns reversible `heme_ops` schema migrations (`2001..=2002`) for SQLite or PostgreSQL.
+pub fn ops_migrations(dialect: sql.Dialect) -> Vec<heme_data.ReversibleMigration> fails { OpsError } {
+    let pk = match dialect {
+        .Sqlite => "INTEGER PRIMARY KEY AUTOINCREMENT",
+        .Postgres => "BIGSERIAL PRIMARY KEY",
+        .Mysql | .Duckdb => { fail .UnsupportedDialect }
+    }
+    let int_t = match dialect {
+        .Sqlite => "INTEGER",
+        .Postgres => "BIGINT",
+        .Mysql | .Duckdb => { fail .UnsupportedDialect }
+    }
+    let m: Vec<heme_data.ReversibleMigration> = Vec.new()
+    m.push(heme_data.ReversibleMigration {
+        version: 2001,
+        name: "heme_ops_jobs",
+        up: "CREATE TABLE heme_jobs (id ${pk}, tenant_id ${int_t} NOT NULL CHECK (tenant_id > 0), queue_name TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('pending','leased','done','dlq')), priority ${int_t} NOT NULL DEFAULT 0, attempts ${int_t} NOT NULL DEFAULT 0 CHECK (attempts >= 0), max_attempts ${int_t} NOT NULL DEFAULT 3 CHECK (max_attempts > 0), idempotency_key TEXT, run_at ${int_t} NOT NULL, lease_until ${int_t}, last_error TEXT, created_at ${int_t} NOT NULL, updated_at ${int_t} NOT NULL, UNIQUE(tenant_id, idempotency_key)); CREATE INDEX idx_heme_jobs_claim ON heme_jobs(tenant_id, queue_name, status, priority DESC, run_at ASC, id ASC);",
+        down: "DROP TABLE heme_jobs;",
+    })
+    m.push(heme_data.ReversibleMigration {
+        version: 2002,
+        name: "heme_ops_mail_webhooks",
+        up: "CREATE TABLE heme_mail_outbox (id ${pk}, tenant_id ${int_t} NOT NULL CHECK (tenant_id > 0), to_addr TEXT NOT NULL, subject TEXT NOT NULL, html_body TEXT NOT NULL, text_body TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('queued','sent','failed')), created_at ${int_t} NOT NULL); CREATE INDEX idx_heme_mail_tenant ON heme_mail_outbox(tenant_id, id DESC); CREATE TABLE heme_webhook_deliveries (id ${pk}, tenant_id ${int_t} NOT NULL CHECK (tenant_id > 0), endpoint_url TEXT NOT NULL, event_type TEXT NOT NULL, payload TEXT NOT NULL, idempotency_key TEXT NOT NULL, signature_header TEXT NOT NULL, timestamp_secs ${int_t} NOT NULL, status TEXT NOT NULL CHECK (status IN ('pending','delivered','dlq')), attempts ${int_t} NOT NULL DEFAULT 0 CHECK (attempts >= 0), max_attempts ${int_t} NOT NULL DEFAULT 5 CHECK (max_attempts > 0), next_attempt_at ${int_t} NOT NULL, last_status_code ${int_t}, created_at ${int_t} NOT NULL, UNIQUE(tenant_id, idempotency_key)); CREATE INDEX idx_heme_wh_due ON heme_webhook_deliveries(tenant_id, status, next_attempt_at);",
+        down: "DROP TABLE heme_webhook_deliveries; DROP TABLE heme_mail_outbox;",
+    })
+    m
+}
+
+fn is_valid_ident_name(s: str, max_len: u64) -> bool {
+    let raw: [u8] = s
+    let n = raw.len()
+    if n == 0u64 || n > max_len { return false }
+    for b in raw {
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+fn has_ctrl_or_bidi(s: str) -> bool {
+    let raw: [u8] = s
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if b < 0x20u8 || b == 0x7Fu8 { return true }
+        if b == 0xC2u8 && i + 1u64 < n && raw[i + 1u64] >= 0x80u8 && raw[i + 1u64] <= 0x9Fu8 {
+            return true
+        }
+        if b == 0xD8u8 && i + 1u64 < n && raw[i + 1u64] == 0x9Cu8 { return true }
+        if b == 0xE2u8 && i + 2u64 < n && raw[i + 1u64] == 0x80u8 {
+            let b2 = raw[i + 2u64]
+            if b2 == 0x8Eu8 || b2 == 0x8Fu8 || (b2 >= 0xA8u8 && b2 <= 0xAEu8) { return true }
+        }
+        if b == 0xE2u8 && i + 2u64 < n && raw[i + 1u64] == 0x81u8 && raw[i + 2u64] >= 0xA6u8 && raw[i + 2u64] <= 0xA9u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Enqueues a persistent job under `TenantScope` (race-safe idempotent dedup on `idempotency_key`).
+pub fn enqueue_job(args: EnqueueArgs) -> i64 needs { sql.Db, heme_data.TenantScope } fails { OpsError } {
+    let tid = require_tenant_id()?
+    if !is_valid_ident_name(args.queue_name, 64u64) { fail .InvalidQueueName }
+    if args.payload.len() > MAX_PAYLOAD_BYTES { fail .InvalidPayload }
+    if args.max_attempts <= 0 || args.max_attempts > 50 { fail .InvalidAttempts }
+    if args.idempotency_key is .Some(k) {
+        if k.len() == 0u64 || k.len() > 128u64 || has_ctrl_or_bidi(k) { fail .InvalidKey }
+    }
+    let qn = args.queue_name.clone()
+    let pl = args.payload.clone()
+    let prio = args.priority
+    let max_a = args.max_attempts
+    let run_at = args.run_at
+    let now = args.now_secs
+    let idem: Option<str> = match args.idempotency_key {
+        .Some(k) => .Some(k.clone())
+        .None => .None
+    }
+    if idem is .Some(k) {
+        let ex = sql"SELECT id FROM heme_jobs WHERE tenant_id = $tid AND idempotency_key = $k LIMIT 1".scalar_opt<i64>() catch {
+            e => { fail .Sql(e) }
+        }
+        if ex is .Some(id) { return id }
+    }
+    sql"INSERT INTO heme_jobs (tenant_id, queue_name, payload, status, priority, attempts, max_attempts, idempotency_key, run_at, created_at, updated_at) VALUES ($tid, $qn, $pl, 'pending', $prio, 0, $max_a, $idem, $run_at, $now, $now) RETURNING id".scalar<i64>() catch {
+        e => {
+            if e is sql.Error.UniqueViolation {
+                if idem is .Some(k) {
+                    let won = sql"SELECT id FROM heme_jobs WHERE tenant_id = $tid AND idempotency_key = $k LIMIT 1".scalar_opt<i64>() catch {
+                        e2 => { fail .Sql(e2) }
+                    }
+                    if won is .Some(id) { return id }
+                }
+            }
+            fail .Sql(e)
+        }
+    }
+}
+
+/// Atomically claims the highest-priority due job (or expired lease) for `queue_name`.
+/// Automatically dead-letters expired leases that already reached `max_attempts` (no poison-pill loop)
+/// and retries up to 8 times under concurrent contention.
+pub fn claim_next_job(
+    queue_name: str,
+    lease_secs: i64,
+    now_secs: i64,
+) -> Option<JobRecord> needs { sql.Db, heme_data.TenantScope } fails { OpsError } {
+    let tid = require_tenant_id()?
+    if !is_valid_ident_name(queue_name, 64u64) { fail .InvalidQueueName }
+    if lease_secs <= 0 { fail .InvalidTtl }
+    let lease_until = checked_add_i64(now_secs, lease_secs)?
+    let tries: u64 = 0u64
+    while tries < 8u64 {
+        let step = sql.tx_write(|mut tx: sql.Tx| -> Option<JobRecord> {
+            let cand_opt = tx.query_opt<JobRecord>(sql"SELECT id, queue_name, payload, status, priority, attempts, max_attempts, run_at, lease_until, last_error FROM heme_jobs WHERE tenant_id = $tid AND queue_name = $queue_name AND ((status = 'pending' AND run_at <= $now_secs) OR (status = 'leased' AND lease_until <= $now_secs)) ORDER BY priority DESC, run_at ASC, id ASC LIMIT 1")?
+            let cand = match cand_opt { .Some(j) => j, .None => { return .None } }
+            let jid = cand.id
+            let old_status = cand.status
+            let old_attempts = cand.attempts
+            // Poison-pill guard: expired lease at or past max_attempts moves directly to DLQ.
+            if old_attempts >= cand.max_attempts || old_attempts >= std.i64.MAX {
+                let _ = tx.exec(sql"UPDATE heme_jobs SET status = 'dlq', lease_until = NULL, last_error = 'lease expired at max_attempts', updated_at = $now_secs WHERE id = $jid AND tenant_id = $tid AND status = $old_status AND attempts = $old_attempts AND ((status = 'pending' AND run_at <= $now_secs) OR (status = 'leased' AND lease_until <= $now_secs))")?
+                return .None
+            }
+            let next_attempts = old_attempts + 1
+            let lu: Option<i64> = .Some(lease_until)
+            let upd = tx.exec(sql"UPDATE heme_jobs SET status = 'leased', attempts = $next_attempts, lease_until = $lu, updated_at = $now_secs WHERE id = $jid AND tenant_id = $tid AND status = $old_status AND attempts = $old_attempts AND ((status = 'pending' AND run_at <= $now_secs) OR (status = 'leased' AND lease_until <= $now_secs))")?
+            if upd != 1 { return .None }
+            .Some(JobRecord {
+                id: cand.id,
+                queue_name: cand.queue_name,
+                payload: cand.payload,
+                status: "leased",
+                priority: cand.priority,
+                attempts: next_attempts,
+                max_attempts: cand.max_attempts,
+                run_at: cand.run_at,
+                lease_until: lu,
+                last_error: cand.last_error,
+            })
+        }) catch { e => { fail .Sql(e) } }
+        if step is .Some(j) { return .Some(j) }
+        // Re-check if another runnable job remains (e.g. just dead-lettered a poison pill or lost race).
+        let more = sql"SELECT id FROM heme_jobs WHERE tenant_id = $tid AND queue_name = $queue_name AND ((status = 'pending' AND run_at <= $now_secs) OR (status = 'leased' AND lease_until <= $now_secs)) LIMIT 1".scalar_opt<i64>() catch {
+            e => { fail .Sql(e) }
+        }
+        if more is .None { return .None }
+        tries += 1u64
+    }
+    .None
+}
+
+/// Marks a leased job as `done`.
+pub fn ack_job(job_id: i64, now_secs: i64) needs { sql.Db, heme_data.TenantScope } fails { OpsError } {
+    let tid = require_tenant_id()?
+    let changed = sql"UPDATE heme_jobs SET status = 'done', lease_until = NULL, updated_at = $now_secs WHERE id = $job_id AND tenant_id = $tid AND status = 'leased'".exec() catch {
+        e => { fail .Sql(e) }
+    }
+    if changed != 1 { fail .JobNotFound }
+}
+
+/// Fails a leased job with exponential backoff via `heme/queue.backoff_delay_secs`,
+/// moving it to `dlq` once `attempts >= max_attempts`. Truncates `err_msg` safely at a UTF-8 boundary.
+pub fn nack_job(
+    job_id: i64,
+    err_msg: str,
+    base_backoff_secs: u64,
+    max_backoff_secs: u64,
+    now_secs: i64,
+) -> str needs { sql.Db, heme_data.TenantScope } fails { OpsError } {
+    let tid = require_tenant_id()?
+    let cut = std.text.floor_char_boundary(err_msg, 512u64)
+    let safe_err = err_msg[0u64..cut].clone()
+    let biz_err: Option<OpsError> = .None
+    sql.tx_write(|mut tx: sql.Tx| -> str {
+        let row_opt = tx.query_opt<AttemptRow>(sql"SELECT attempts, max_attempts FROM heme_jobs WHERE id = $job_id AND tenant_id = $tid AND status = 'leased' LIMIT 1")?
+        let row = match row_opt {
+            .Some(r) => r
+            .None => { biz_err = .Some(.JobNotFound); fail sql.Error.Transaction }
+        }
+        let le: Option<str> = .Some(safe_err)
+        if row.attempts >= row.max_attempts {
+            let u1 = tx.exec(sql"UPDATE heme_jobs SET status = 'dlq', lease_until = NULL, last_error = $le, updated_at = $now_secs WHERE id = $job_id AND tenant_id = $tid AND status = 'leased'")?
+            if u1 != 1 { biz_err = .Some(.JobNotFound); fail sql.Error.Transaction }
+            return "dlq"
+        }
+        let att_u32 = if row.attempts < 0 { 0u32 } else if row.attempts > 30 { 30u32 } else { row.attempts.to_u32() }
+        let delay = backoff_delay_secs(base_backoff_secs, max_backoff_secs, att_u32)
+        let delay_i64 = if delay > std.i64.MAX.to_u64() { std.i64.MAX } else { delay.to_i64() }
+        let next_run = if now_secs > std.i64.MAX - delay_i64 { std.i64.MAX } else { now_secs + delay_i64 }
+        let u2 = tx.exec(sql"UPDATE heme_jobs SET status = 'pending', lease_until = NULL, run_at = $next_run, last_error = $le, updated_at = $now_secs WHERE id = $job_id AND tenant_id = $tid AND status = 'leased'")?
+        if u2 != 1 { biz_err = .Some(.JobNotFound); fail sql.Error.Transaction }
+        "pending"
+    }) catch {
+        err => { match biz_err { .Some(oe) => { fail oe }, .None => { fail .Sql(err) } } }
+    }
+}
+
+/// Requeues a Dead-Letter Queue job back to `pending`.
+pub fn requeue_dlq_job(job_id: i64, now_secs: i64) needs { sql.Db, heme_data.TenantScope } fails { OpsError } {
+    let tid = require_tenant_id()?
+    let changed = sql"UPDATE heme_jobs SET status = 'pending', attempts = 0, run_at = $now_secs, lease_until = NULL, last_error = NULL, updated_at = $now_secs WHERE id = $job_id AND tenant_id = $tid AND status = 'dlq'".exec() catch {
+        e => { fail .Sql(e) }
+    }
+    if changed != 1 { fail .JobNotFound }
+}
+
+/// Returns queue counts by status for `TenantScope`.
+pub fn queue_stats(queue_name: str) -> QueueStats needs { sql.Db, heme_data.TenantScope } fails { OpsError } {
+    let tid = require_tenant_id()?
+    if !is_valid_ident_name(queue_name, 64u64) { fail .InvalidQueueName }
+    let rows = sql"SELECT status, count(*) AS cnt FROM heme_jobs WHERE tenant_id = $tid AND queue_name = $queue_name GROUP BY status".query_as<StatusCountRow>() catch {
+        e => { fail .Sql(e) }
+    }
+    let st = QueueStats { pending: 0, leased: 0, done: 0, dlq: 0 }
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        if r.status == "pending" { st.pending = r.cnt }
+        else if r.status == "leased" { st.leased = r.cnt }
+        else if r.status == "done" { st.done = r.cnt }
+        else if r.status == "dlq" { st.dlq = r.cnt }
+    }
+    st
+}
+
+/// Validates a 5-field cron expression via Blood's first-party `schedule.CronSchedule`.
+pub fn validate_cron(expr: str) -> schedule.CronSchedule fails { OpsError } {
+    schedule.CronSchedule.parse(expr) catch { e => { fail .Cron(e) } }
+}
+
+/// Computes the next UTC Unix timestamp (seconds) matching `expr` strictly after `after_secs`.
+pub fn next_cron_run_utc(expr: str, after_secs: i64) -> Option<i64> fails { OpsError } {
+    let sched = validate_cron(expr)?
+    let max_s = std.i64.MAX / 1_000_000_000i64
+    let min_s = std.i64.MIN / 1_000_000_000i64
+    if after_secs > max_s || after_secs < min_s { fail .Overflow }
+    match sched.next_after_utc(after_secs * 1_000_000_000i64) {
+        .Some(ns) => .Some(ns / 1_000_000_000i64)
+        .None => .None
+    }
+}
+
+fn eq_ci_ascii(raw: [u8], start: u64, end: u64, lower: [u8]) -> bool {
+    if end - start != lower.len() { return false }
+    for i in 0u64..lower.len() {
+        let b = raw[start + i]
+        let lc = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lc != lower[i] { return false }
+    }
+    true
+}
+
+fn is_windows_reserved_segment(raw: [u8], start: u64, end: u64) -> bool {
+    // Strip extension at first '.' (Windows reserves e.g. CON.txt, NUL.pdf)
+    let base_end = for i in start..end {
+        if raw[i] == '.' { break i }
+    } else {
+        end
+    }
+    if eq_ci_ascii(raw, start, base_end, "con")
+        || eq_ci_ascii(raw, start, base_end, "prn")
+        || eq_ci_ascii(raw, start, base_end, "aux")
+        || eq_ci_ascii(raw, start, base_end, "nul")
+        || eq_ci_ascii(raw, start, base_end, "conin$")
+        || eq_ci_ascii(raw, start, base_end, "conout$")
+    {
+        return true
+    }
+    if base_end - start == 4u64 && raw[start + 3u64] >= '0' && raw[start + 3u64] <= '9' {
+        if eq_ci_ascii(raw, start, start + 3u64, "com") || eq_ci_ascii(raw, start, start + 3u64, "lpt") {
+            return true
+        }
+    }
+    false
+}
+
+fn validate_storage_segment(raw: [u8], start: u64, end: u64) -> bool {
+    let len = end - start
+    if len == 0u64 { return false }
+    if len == 1u64 && raw[start] == '.' { return false }
+    if len == 2u64 && raw[start] == '.' && raw[start + 1u64] == '.' { return false }
+    if raw[end - 1u64] == '.' || raw[end - 1u64] == ' ' { return false }
+    if is_windows_reserved_segment(raw, start, end) { return false }
+    true
+}
+
+/// Validates an object/file storage key against path traversal, Windows reserved device names,
+/// trailing dots/spaces, backslashes, forbidden chars, C1/bidi controls, and percent-encoding.
+pub fn safe_storage_key(key: str) -> str fails { OpsError } {
+    let raw: [u8] = key
+    let n = raw.len()
+    if n == 0u64 || n > 512u64 || has_ctrl_or_bidi(key) { fail .InvalidKey }
+    if raw[0] == '/' || raw[n - 1u64] == '/' { fail .InvalidKey }
+    let seg_start: u64 = 0u64
+    for i in 0u64..n {
+        let b = raw[i]
+        if b <= 0x20u8 || b == 0x7Fu8 || b == '\\' || b == ':' || b == '?' || b == '#' || b == '%'
+            || b == '*' || b == '"' || b == '<' || b == '>' || b == '|'
+        {
+            fail .InvalidKey
+        }
+        if b == '/' {
+            if !validate_storage_segment(raw, seg_start, i) { fail .InvalidKey }
+            seg_start = i + 1u64
+        }
+    }
+    if !validate_storage_segment(raw, seg_start, n) { fail .InvalidKey }
+    key.clone()
+}
+
+fn is_strict_email(s: str) -> bool {
+    let raw: [u8] = s
+    let n = raw.len()
+    if n < 5u64 || n > 254u64 { return false }
+    let at = n
+    for i in 0u64..n {
+        let b = raw[i]
+        if b <= 0x20u8 || b >= 0x7Fu8 { return false }
+        if b == '@' {
+            if at < n { return false }
+            at = i
+        }
+    }
+    if at == 0u64 || at > 64u64 || at + 3u64 >= n { return false }
+    if raw[0] == '.' || raw[at - 1u64] == '.' { return false }
+    for i in 0u64..at {
+        let b = raw[i]
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '.' || b == '_' || b == '%' || b == '+' || b == '-'
+        if !ok { return false }
+        if b == '.' && i > 0u64 && raw[i - 1u64] == '.' { return false }
+    }
+    let d_start = at + 1u64
+    let d_len = n - d_start
+    if d_len < 3u64 || d_len > 253u64 || raw[d_start] == '.' || raw[n - 1u64] == '.' { return false }
+    let label_len: u64 = 0u64
+    let last_label_start = d_start
+    let dots: u64 = 0u64
+    for i in d_start..n {
+        let b = raw[i]
+        if b == '.' {
+            if label_len == 0u64 || label_len > 63u64 || raw[i - 1u64] == '-' { return false }
+            label_len = 0u64
+            last_label_start = i + 1u64
+            dots += 1u64
+        } else {
+            let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+            if !ok { return false }
+            if label_len == 0u64 && b == '-' { return false }
+            label_len += 1u64
+            if label_len > 63u64 { return false }
+        }
+    }
+    if label_len < 2u64 || dots == 0u64 || raw[n - 1u64] == '-' { return false }
+    for i in last_label_start..n {
+        let b = raw[i]
+        let alpha = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if !alpha { return false }
+    }
+    true
+}
+
+/// Renders HTML + plain-text email via `heme/template` and stores it in `heme_mail_outbox`.
+pub fn enqueue_mail(args: MailArgs, ctx: Context) -> i64 needs { sql.Db, heme_data.TenantScope } fails { OpsError } {
+    let tid = require_tenant_id()?
+    if !is_strict_email(args.to_addr) { fail .InvalidEmail }
+    let clean_subj = args.subject.trim()
+    if clean_subj.len() == 0u64 || clean_subj.len() > MAX_SUBJECT_BYTES || has_ctrl_or_bidi(clean_subj) {
+        fail .InvalidSubject
+    }
+    let html_body = render_html(args.html_tpl, ctx) catch { e => { fail .Template(e) } }
+    let text_body = render_text(args.text_tpl, ctx) catch { e => { fail .Template(e) } }
+    if html_body.len() > MAX_MAIL_BODY_BYTES || text_body.len() > MAX_MAIL_BODY_BYTES {
+        fail .InvalidPayload
+    }
+    let to = args.to_addr.clone()
+    let now = args.now_secs
+    sql"INSERT INTO heme_mail_outbox (tenant_id, to_addr, subject, html_body, text_body, status, created_at) VALUES ($tid, $to, $clean_subj, $html_body, $text_body, 'queued', $now) RETURNING id".scalar<i64>() catch {
+        e => { fail .Sql(e) }
+    }
+}
+
+/// Lists dev mailbox outbox messages under `TenantScope` (newest first, `1..=100`).
+pub fn list_outbox(limit: u64) -> Vec<MailEntry> needs { sql.Db, heme_data.TenantScope } fails { OpsError } {
+    let tid = require_tenant_id()?
+    if limit == 0u64 || limit > 100u64 { fail .InvalidLimit }
+    let lim = limit.to_i64()
+    sql"SELECT id, to_addr, subject, html_body, text_body, status, created_at FROM heme_mail_outbox WHERE tenant_id = $tid ORDER BY id DESC LIMIT $lim".query_as<MailEntry>() catch {
+        e => { fail .Sql(e) }
+    }
+}
+
+/// Renders an XSS-safe `/__heme/mail` dev mailbox preview page via Blood `html.Buffer`
+/// with a strict `default-src 'none'` CSP meta policy (never injects raw HTML).
+pub fn render_mailbox_html(entries: [MailEntry]) -> str fails { OpsError } {
+    let b = html.Buffer.new()
+    b.doctype()
+    b.open("html", [("lang", "en")])
+    b.open("head", [])
+    b.void_element("meta", [("charset", "utf-8")])
+    b.void_element("meta", [("http-equiv", "Content-Security-Policy"), ("content", "default-src 'none'")])
+    b.element("title", [], "heme Dev Mailbox")
+    b.close("head")
+    b.open("body", [])
+    b.element("h1", [], "Dev Mailbox (${entries.len()})")
+    for i in 0u64..entries.len() {
+        let m = entries[i]
+        b.open("article", [])
+        b.element("h2", [], m.subject)
+        b.element("p", [], "To: ${m.to_addr} (${m.status})")
+        b.element("pre", [], m.text_body)
+        b.close("article")
+    }
+    b.close("body")
+    b.close("html")
+    let out = b.finish_strict() catch { e => { fail .Html(e) } }
+    out.into_str()
+}
+
+fn ops_hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+fn ops_valid_port(raw: [u8], start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    let p: u64 = 0u64
+    for i in start..end {
+        let b = raw[i]
+        if b < '0' || b > '9' { return false }
+        p = p * 10u64 + (b - '0').to_u64()
+        if p > 65535u64 { return false }
+    }
+    p > 0u64
+}
+
+/// Parses a strict dotted-quad IPv4 literal (no leading zeros, 4 octets `0..=255`).
+fn parse_ipv4_octets(raw: [u8], start: u64, end: u64) -> Option<(u8, u8, u8, u8)> {
+    let i = start
+    let out: [u8; 4] = [0u8; 4]
+    let idx: u64 = 0u64
+    while i < end {
+        if idx >= 4u64 { return .None }
+        let d_start = i
+        let val: u64 = 0u64
+        while i < end && raw[i] >= '0' && raw[i] <= '9' {
+            val = val * 10u64 + (raw[i] - '0').to_u64()
+            if val > 255u64 { return .None }
+            i += 1u64
+        }
+        if i == d_start || (i - d_start > 1u64 && raw[d_start] == '0') { return .None }
+        out[idx] = val.to_u8()
+        idx += 1u64
+        if i < end {
+            if raw[i] != '.' || i + 1u64 == end { return .None }
+            i += 1u64
+        }
+    }
+    if idx != 4u64 { return .None }
+    .Some((out[0], out[1], out[2], out[3]))
+}
+
+fn is_blocked_ipv4(a: u8, b: u8, c: u8) -> bool {
+    if a == 0u8 || a == 10u8 || a == 127u8 { return true }
+    if a == 100u8 && b >= 64u8 && b <= 127u8 { return true }
+    if a == 169u8 && b == 254u8 { return true }
+    if a == 172u8 && b >= 16u8 && b <= 31u8 { return true }
+    if a == 192u8 && b == 0u8 && (c == 0u8 || c == 2u8) { return true }
+    if a == 192u8 && b == 168u8 { return true }
+    if a == 198u8 && (b == 18u8 || b == 19u8) { return true }
+    if a >= 224u8 { return true }
+    false
+}
+
+/// Validates a public DNS hostname: strict labels (`1..=63`, no leading/trailing `.` or `-`,
+/// no `..`), at least one dot, and an ASCII-alphabetic TLD (`>= 2` letters, which blocks
+/// decimal/hex/octal/short IPv4 encodings while allowing valid hex-word domains like `cafe.be`).
+fn is_valid_public_dns_name(raw: [u8], start: u64, end: u64) -> bool {
+    let n = end - start
+    if n < 3u64 || n > 253u64 { return false }
+    if raw[start] == '.' || raw[end - 1u64] == '.' { return false }
+    let label_len: u64 = 0u64
+    let last_label_start = start
+    let dots: u64 = 0u64
+    for i in start..end {
+        let b = raw[i]
+        if b == '.' {
+            if label_len == 0u64 || label_len > 63u64 || raw[i - 1u64] == '-' { return false }
+            label_len = 0u64
+            last_label_start = i + 1u64
+            dots += 1u64
+        } else {
+            let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+            if !ok { return false }
+            if label_len == 0u64 && b == '-' { return false }
+            label_len += 1u64
+            if label_len > 63u64 { return false }
+        }
+    }
+    if dots == 0u64 || label_len < 2u64 || raw[end - 1u64] == '-' { return false }
+    for i in last_label_start..end {
+        let b = raw[i]
+        let alpha = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if !alpha { return false }
+    }
+    true
+}
+
+/// Strict global-unicast IPv6 SSRF guard: parses full `[u16; 8]`, requires `2000::/3`,
+/// and rejects Teredo (`2001::/32`), benchmarking (`2001:2::/48`), ORCHID (`2001:10::/28`,
+/// `2001:20::/28`), documentation (`2001:db8::/32`, `3fff::/20`), and 6to4 (`2002::/16`).
+/// Requiring `2000::/3` automatically rejects `::/96`, `::1`, `::ffff:0:0/96`, NAT64 `64:ff9b::`,
+/// discard `0100::/64`, ULA `fc00::/7`, link-local `fe80::/10`, site-local `fec0::/10`, and `ff00::/8`.
+fn is_public_ipv6(raw: [u8], start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    for i in start..end {
+        if raw[i] == '.' { return false }
+    }
+    // Reject leading `:` (`::...` is always outside `2000::/3` anyway).
+    if raw[start] == ':' { return false }
+    let head: [u16; 8] = [0u16; 8]
+    let head_len: u64 = 0u64
+    let tail: [u16; 8] = [0u16; 8]
+    let tail_len: u64 = 0u64
+    let seen_compress = false
+    let i = start
+    while i < end {
+        let g_start = i
+        let val: u16 = 0u16
+        while i < end {
+            match ops_hex(raw[i]) {
+                .Some(nv) => {
+                    if i - g_start >= 4u64 { return false }
+                    val = (val << 4u16) | nv.to_u16()
+                    i += 1u64
+                }
+                .None => { break }
+            }
+        }
+        if i == g_start { return false }
+        if !seen_compress {
+            if head_len >= 8u64 { return false }
+            head[head_len] = val
+            head_len += 1u64
+        } else {
+            if head_len + tail_len >= 7u64 { return false }
+            tail[tail_len] = val
+            tail_len += 1u64
+        }
+        if i == end { break }
+        if raw[i] != ':' { return false }
+        i += 1u64
+        if i == end { return false }
+        if raw[i] == ':' {
+            if seen_compress { return false }
+            seen_compress = true
+            i += 1u64
+            if i == end { break }
+        }
+    }
+    if !seen_compress && head_len != 8u64 { return false }
+    if seen_compress && head_len + tail_len >= 8u64 { return false }
+    let g: [u16; 8] = [0u16; 8]
+    for k in 0u64..head_len { g[k] = head[k] }
+    let t_off = 8u64 - tail_len
+    for k in 0u64..tail_len { g[t_off + k] = tail[k] }
+
+    // Require global unicast 2000::/3
+    if (g[0] & 0xE000u16) != 0x2000u16 { return false }
+    // Block 6to4 (2002::/16) — embeds IPv4
+    if g[0] == 0x2002u16 { return false }
+    // Block 2001:: special ranges (Teredo, benchmarking, ORCHID, docs)
+    if g[0] == 0x2001u16 {
+        if g[1] == 0x0000u16 { return false }
+        if g[1] == 0x0002u16 && g[2] == 0x0000u16 { return false }
+        if (g[1] & 0xFFF0u16) == 0x0010u16 || (g[1] & 0xFFF0u16) == 0x0020u16 { return false }
+        if g[1] == 0x0DB8u16 { return false }
+    }
+    // Block 3fff::/20 documentation (RFC 9637)
+    if g[0] == 0x3FFFu16 && (g[1] & 0xF000u16) == 0x0000u16 { return false }
+    true
+}
+
+/// Validates outbound webhook URLs against SSRF:
+/// - Rejects private/loopback/link-local/IMDS/CGNAT/multicast/unspecified/IPv4-mapped IPv6
+///   and internal/alt-encoded hosts on `https://`.
+/// - Allows plain `http://` loopback (`127.0.0.1`, `localhost`, `[::1]`) ONLY when `allow_loopback_http == true`.
+pub fn is_safe_webhook_url(u: str, allow_loopback_http: bool) -> bool {
+    let raw: [u8] = u
+    let n = raw.len()
+    if n < 10u64 || n > 1024u64 { return false }
+    for b in raw {
+        if b <= 0x20u8 || b >= 0x7Fu8 || b == '#' || b == '<' || b == '>' || b == '"' || b == '\'' || b == '\\' {
+            return false
+        }
+    }
+    let is_https = n > 8u64 && eq_ci_ascii(raw, 0u64, 5u64, "https") && raw[5] == ':' && raw[6] == '/' && raw[7] == '/'
+    let is_http = n > 7u64 && eq_ci_ascii(raw, 0u64, 4u64, "http") && raw[4] == ':' && raw[5] == '/' && raw[6] == '/'
+    if !is_https && !is_http { return false }
+    let hs: u64 = if is_https { 8u64 } else { 7u64 }
+    let he = for i in hs..n {
+        if raw[i] == '/' || raw[i] == '?' { break i }
+    } else {
+        n
+    }
+    if hs >= he { return false }
+    for i in hs..he {
+        if raw[i] == '@' || raw[i] == '%' { return false }
+    }
+    if raw[hs] == '[' {
+        let close = for i in (hs + 1u64)..he {
+            if raw[i] == ']' { break i }
+        } else {
+            return false
+        }
+        if close + 1u64 < he {
+            if raw[close + 1u64] != ':' || !ops_valid_port(raw, close + 2u64, he) { return false }
+        }
+        if is_http {
+            return allow_loopback_http && eq_ci_ascii(raw, hs, close + 1u64, "[::1]")
+        }
+        return is_public_ipv6(raw, hs + 1u64, close)
+    }
+    let colon = for i in hs..he {
+        if raw[i] == ':' { break i }
+    } else {
+        he
+    }
+    if colon == hs { return false }
+    if colon < he && !ops_valid_port(raw, colon + 1u64, he) { return false }
+    if is_http {
+        if !allow_loopback_http { return false }
+        return eq_ci_ascii(raw, hs, colon, "127.0.0.1") || eq_ci_ascii(raw, hs, colon, "localhost")
+    }
+    // HTTPS public host checks (strict DNS labels block trailing dots, `..`, `-bad`, alt IPv4)
+    if parse_ipv4_octets(raw, hs, colon) is .Some((a, b, c, _)) {
+        return !is_blocked_ipv4(a, b, c)
+    }
+    if !is_valid_public_dns_name(raw, hs, colon) { return false }
+    if eq_ci_ascii(raw, hs, colon, "localhost") { return false }
+    if colon - hs > 10u64 && eq_ci_ascii(raw, colon - 10u64, colon, ".localhost") { return false }
+    if colon - hs > 6u64 && eq_ci_ascii(raw, colon - 6u64, colon, ".local") { return false }
+    if colon - hs > 9u64 && eq_ci_ascii(raw, colon - 9u64, colon, ".internal") { return false }
+    true
+}
+
+/// Signs (bare 64-char hex matching `heme/webhook.verify_generic`) and queues an outbound webhook
+/// delivery with race-safe `idempotency_key` deduplication.
+pub fn enqueue_outbound_webhook(
+    secret: [u8],
+    args: WebhookEnqueueArgs,
+) -> i64 needs { sql.Db, heme_data.TenantScope } fails { OpsError } {
+    let tid = require_tenant_id()?
+    if !is_safe_webhook_url(args.endpoint_url, args.allow_loopback_http) { fail .InvalidUrl }
+    if !is_valid_ident_name(args.event_type, 80u64) { fail .InvalidEventType }
+    if args.payload.len() > MAX_PAYLOAD_BYTES { fail .InvalidPayload }
+    if args.idempotency_key.len() == 0u64 || args.idempotency_key.len() > 128u64 || has_ctrl_or_bidi(args.idempotency_key) {
+        fail .InvalidKey
+    }
+    if args.max_attempts <= 0 || args.max_attempts > 20 { fail .InvalidAttempts }
+    if args.now_secs < 0 { fail .Overflow }
+    let idem = args.idempotency_key.clone()
+    let ex = sql"SELECT id FROM heme_webhook_deliveries WHERE tenant_id = $tid AND idempotency_key = $idem LIMIT 1".scalar_opt<i64>() catch {
+        e => { fail .Sql(e) }
+    }
+    if ex is .Some(id) { return id }
+    let sig = build_outbound_signature(secret, args.now_secs.to_u64(), args.payload, idem) catch {
+        e => { fail .Webhook(e) }
+    }
+    let sig_hex = sig.signature
+    let ep = args.endpoint_url.clone()
+    let et = args.event_type.clone()
+    let pl = args.payload.clone()
+    let max_a = args.max_attempts
+    let now = args.now_secs
+    sql"INSERT INTO heme_webhook_deliveries (tenant_id, endpoint_url, event_type, payload, idempotency_key, signature_header, timestamp_secs, status, attempts, max_attempts, next_attempt_at, created_at) VALUES ($tid, $ep, $et, $pl, $idem, $sig_hex, $now, 'pending', 0, $max_a, $now, $now) RETURNING id".scalar<i64>() catch {
+        e => {
+            if e is sql.Error.UniqueViolation {
+                let won = sql"SELECT id FROM heme_webhook_deliveries WHERE tenant_id = $tid AND idempotency_key = $idem LIMIT 1".scalar_opt<i64>() catch {
+                    e2 => { fail .Sql(e2) }
+                }
+                if won is .Some(id) { return id }
+            }
+            fail .Sql(e)
+        }
+    }
+}
+
+/// Records an HTTP delivery attempt outcome (`0` = transport error, `100..=599` = HTTP status).
+/// Enforces `next_attempt_at <= now_secs` so premature/concurrent retries cannot race.
+pub fn record_webhook_attempt(
+    delivery_id: i64,
+    status_code: i64,
+    base_backoff_secs: u64,
+    max_backoff_secs: u64,
+    now_secs: i64,
+) -> str needs { sql.Db, heme_data.TenantScope } fails { OpsError } {
+    let tid = require_tenant_id()?
+    let code_ok = status_code == 0 || (status_code >= 100 && status_code <= 599)
+    if !code_ok { fail .InvalidStatusCode }
+    let biz_err: Option<OpsError> = .None
+    sql.tx_write(|mut tx: sql.Tx| -> str {
+        let row_opt = tx.query_opt<AttemptRow>(sql"SELECT attempts, max_attempts FROM heme_webhook_deliveries WHERE id = $delivery_id AND tenant_id = $tid AND status = 'pending' AND next_attempt_at <= $now_secs LIMIT 1")?
+        let row = match row_opt {
+            .Some(r) => r
+            .None => { biz_err = .Some(.WebhookNotFound); fail sql.Error.Transaction }
+        }
+        let old_a = row.attempts
+        if old_a >= std.i64.MAX {
+            biz_err = .Some(.Overflow)
+            fail sql.Error.Transaction
+        }
+        let next_a = old_a + 1
+        let sc: Option<i64> = .Some(status_code)
+        if status_code >= 200 && status_code <= 299 {
+            let u = tx.exec(sql"UPDATE heme_webhook_deliveries SET status = 'delivered', attempts = $next_a, last_status_code = $sc WHERE id = $delivery_id AND tenant_id = $tid AND status = 'pending' AND attempts = $old_a AND next_attempt_at <= $now_secs")?
+            if u != 1 { biz_err = .Some(.WebhookNotFound); fail sql.Error.Transaction }
+            return "delivered"
+        }
+        if next_a >= row.max_attempts {
+            let u = tx.exec(sql"UPDATE heme_webhook_deliveries SET status = 'dlq', attempts = $next_a, last_status_code = $sc WHERE id = $delivery_id AND tenant_id = $tid AND status = 'pending' AND attempts = $old_a AND next_attempt_at <= $now_secs")?
+            if u != 1 { biz_err = .Some(.WebhookNotFound); fail sql.Error.Transaction }
+            return "dlq"
+        }
+        let att_u32 = if next_a < 0 { 0u32 } else if next_a > 30 { 30u32 } else { next_a.to_u32() }
+        let delay = backoff_delay_secs(base_backoff_secs, max_backoff_secs, att_u32)
+        let delay_i64 = if delay > std.i64.MAX.to_u64() { std.i64.MAX } else { delay.to_i64() }
+        let next_run = if now_secs > std.i64.MAX - delay_i64 { std.i64.MAX } else { now_secs + delay_i64 }
+        let u = tx.exec(sql"UPDATE heme_webhook_deliveries SET status = 'pending', attempts = $next_a, next_attempt_at = $next_run, last_status_code = $sc WHERE id = $delivery_id AND tenant_id = $tid AND status = 'pending' AND attempts = $old_a AND next_attempt_at <= $now_secs")?
+        if u != 1 { biz_err = .Some(.WebhookNotFound); fail sql.Error.Transaction }
+        "pending"
+    }) catch {
+        err => { match biz_err { .Some(oe) => { fail oe }, .None => { fail .Sql(err) } } }
+    }
+}
+
+/// Verifies an inbound webhook from GitHub, Stripe, Slack, or Shopify via `heme/webhook`.
+/// Callers should additionally pass delivery IDs through `webhook.NonceWindow` to block replays
+/// within `tol`.
+pub fn verify_inbound_webhook(
+    provider: InboundProvider,
+    secret: [u8],
+    raw_body: [u8],
+    signature_header: str,
+    timestamp_secs: u64,
+    now_secs: u64,
+    tol: Tolerance,
+) fails { OpsError } {
+    match provider {
+        .GitHub => verify_github(secret, raw_body, signature_header) catch { e => { fail .Webhook(e) } },
+        .Stripe => verify_stripe(secret, raw_body, signature_header, now_secs, tol) catch { e => { fail .Webhook(e) } },
+        .Slack => verify_slack(secret, timestamp_secs, raw_body, signature_header, now_secs, tol) catch { e => { fail .Webhook(e) } },
+        .Shopify => verify_shopify(secret, raw_body, signature_header) catch { e => { fail .Webhook(e) } },
+    }
+}

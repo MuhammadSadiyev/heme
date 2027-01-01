@@ -2,6 +2,22 @@
 
 All notable changes to `heme` are documented here.
 
+## `v1.5.0` — 2027-01-01
+
+Fifth milestone on the flagship full-stack path (`v1.1` → `v2.0`): adds **`v2/ops` (`heme_ops`)** — persistent SQL job queue, Blood `schedule` 5-field cron, safe storage key validator, transactional dev mailbox, and signed outbound/inbound webhooks (`caps: [Clock]`, `sql.sqlite` isolated to `test_deps`, zero C/C++/Rust FFI).
+
+### Added
+- **`v2/ops` (`heme_ops`):**
+  - **Persistent SQL job queue (migrations `2001..=2002`, SQLite + PostgreSQL):** tenant-scoped `enqueue_job` with race-safe `idempotency_key` deduplication, optimistic-lock `claim_next_job` (`status = $old_status AND attempts = $old_attempts` + `i64.MAX` overflow guard + poison-pill expired lease → DLQ), `ack_job`, `nack_job` (`std.text.floor_char_boundary` multi-byte UTF-8 truncation at 512 B, exponential backoff via `heme/queue.backoff_delay_secs`), and `queue_stats`.
+  - **Cron scheduling:** `next_cron_run_utc` delegating directly to Blood `0.0.30`'s first-party `schedule` (`CronSchedule.parse`, `next_after_utc`).
+  - **Safe storage keys (`safe_storage_key`):** rejects traversal (`..`), leading/trailing slashes, backslashes, drive colons, `%2e%2e`, wildcards, control/bidi bytes, trailing dots, and Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM0–COM9`, `LPT0–LPT9`, with or without extensions). S3/R2/MinIO SigV4 presigning stays delegated to Blood `s3.sigv4` when callers supply a `crypto.Crypto` layer.
+  - **Transactional dev mailbox (`enqueue_mail`, `render_mailbox_html`):** strict DNS-label email validation, control/bidi guards, Blood `html.Buffer` rendering with `<meta http-equiv="Content-Security-Policy" content="default-src 'none'">` and XSS escaping.
+  - **Signed outbound & inbound webhooks:** `is_safe_webhook_url` (strict HTTPS public host guard blocking private/loopback/link-local/IMDS IPv4, alternate IPv4 encodings, full `[u16; 8]` RFC 4291 IPv6 expansion outside `2000::/3` + special-use prefixes `2001::/32`, `2001:2::/48`, `2001:10::/28`, `2001:20::/28`, `2001:db8::/32`, `2002::/16`, `3fff::/20`, trailing-dot/malformed DNS labels, userinfo/`%XX`, and optional loopback HTTP), race-safe `enqueue_outbound_webhook` (`heme/webhook.build_outbound_signature` bare 64-char hex matching `verify_generic`), optimistic-lock `record_webhook_attempt` (`attempts = $old_a` + `i64.MAX` guard), and `verify_inbound_webhook` (`GitHub`, `Stripe`, `Slack`, `Shopify`).
+
+### Verification
+- **3 independent Devil's Advocate rounds**, final verdict: **`yaxshi`** (0 genuine bugs or regressions remaining).
+- Local (`blood 0.0.30`, LLVM 23): `blood check v2/ops` (`ok: check`), `blood lint v2/ops` (`0 lint findings`), `blood test v2/ops` (`1/1 passed`).
+
 ## `v1.4.0` — 2027-01-01
 
 Fourth milestone on the flagship full-stack path (`v1.1` → `v2.0`): adds **`v2/admin` (`heme_admin`)** and **`v2/live` (`heme_live`)** — both strictly `caps: []` pure Blood (zero Node.js, zero React, zero CDN, Wasm-ready), built directly on Blood `0.0.30`'s `html` and `zip` (`Method.Deflated`).

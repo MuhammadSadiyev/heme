@@ -1,0 +1,208 @@
+// Real SQLite 3 integration & security regression tests for heme v1.5.0 `heme_ops`.
+namespace heme_ops
+
+test "heme_ops persistent queue, UTF-8 nack, poison-pill DLQ, cron, safe storage keys, mail CSP, SSRF, webhooks" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        let migs = ops_migrations(.Sqlite)?
+        assert(heme_data.migrate_up(migs)? == 2)
+        assert(heme_data.rollback_last(migs)? is .Some(2002))
+        assert(heme_data.migrate_up(migs)? == 1)
+        assert(ops_migrations(.Postgres)?.len() == 2u64)
+
+        let now: i64 = 1750000000
+        provide { heme_data.FixedTenant(1) } {
+            // Idempotent enqueue returns same ID
+            let j1 = enqueue_job(EnqueueArgs {
+                queue_name: "emails", payload: "{\"to\":\"a@b.test\"}", priority: 10,
+                max_attempts: 2, idempotency_key: .Some("inv-42"), run_at: now, now_secs: now,
+            })?
+            let j1_dup = enqueue_job(EnqueueArgs {
+                queue_name: "emails", payload: "{\"to\":\"a@b.test\"}", priority: 10,
+                max_attempts: 2, idempotency_key: .Some("inv-42"), run_at: now, now_secs: now,
+            })?
+            assert(j1 == j1_dup)
+
+            let j2 = enqueue_job(EnqueueArgs {
+                queue_name: "emails", payload: "low-prio", priority: 1,
+                max_attempts: 2, idempotency_key: .None, run_at: now, now_secs: now,
+            })?
+
+            // Priority claim -> multi-byte UTF-8 nack > 512 bytes (MUST NOT trap utf8_boundary!)
+            let c1 = claim_next_job("emails", 30, now)?
+            let c1_j = match c1 { .Some(j) => j, .None => { assert(false); fail OpsError.JobNotFound } }
+            assert(c1_j.id == j1 && c1_j.attempts == 1)
+            let long_err = ""
+            for _ in 0u64..511u64 { long_err.push("a") }
+            long_err.push("é")
+            assert(nack_job(j1, long_err, 10u64, 60u64, now + 1)? == "pending")
+
+            // Due later, so j2 claims next and acks
+            let c2 = claim_next_job("emails", 30, now + 2)?
+            let c2_j = match c2 { .Some(j) => j, .None => { assert(false); fail OpsError.JobNotFound } }
+            assert(c2_j.id == j2)
+            ack_job(j2, now + 3)?
+
+            // Poison-pill guard: j1 hits attempts=2, lease expires, next claim moves it straight to DLQ!
+            let c3 = claim_next_job("emails", 30, now + 120)?
+            let c3_j = match c3 { .Some(j) => j, .None => { assert(false); fail OpsError.JobNotFound } }
+            assert(c3_j.id == j1 && c3_j.attempts == 2)
+            assert(claim_next_job("emails", 30, now + 200)? is .None)
+            assert(queue_stats("emails")?.dlq == 1 && queue_stats("emails")?.done == 1)
+            requeue_dlq_job(j1, now + 201)?
+            assert(queue_stats("emails")?.pending == 1)
+
+            // Cross-tenant isolation across queue & ack/nack/requeue/outbox
+            provide { heme_data.FixedTenant(2) } {
+                assert(queue_stats("emails")?.pending == 0)
+                assert(claim_next_job("emails", 30, now + 300)? is .None)
+                let x_ack = false
+                let _ = ack_job(j1, now + 300) catch {
+                    OpsError.JobNotFound => { x_ack = true }
+                    e => { fail e }
+                }
+                assert(x_ack)
+                assert(list_outbox(10u64)?.len() == 0u64)
+            }
+
+            // Dev mailbox HTML+text rendering, CSP meta, & XSS-safe preview
+            let ctx = Context.new()
+            ctx.set_str("name", "<script>alert(1)</script>")
+            let mid = enqueue_mail(MailArgs {
+                to_addr: "alice@acme.test",
+                subject: "  Welcome!  ",
+                html_tpl: "<p>Hi {{ name }}</p>",
+                text_tpl: "Hi {{ name }}",
+                now_secs: now,
+            }, ctx)?
+            assert(mid > 0)
+            let box_list = list_outbox(10u64)?
+            assert(box_list.len() == 1u64 && box_list[0].subject == "Welcome!")
+            let preview = render_mailbox_html(box_list.view_of())?
+            assert(preview.contains("content=\"default-src &#39;none&#39;\"") || preview.contains("content=\"default-src 'none'\""))
+            assert(!preview.contains("<script>") && preview.contains("&lt;script&gt;"))
+
+            // Outbound webhook: idempotency dedup + bare hex sig round-trips with `verify_generic`!
+            let wh_sec: [u8] = "heme-webhook-signing-secret-32b!"
+            let wid = enqueue_outbound_webhook(wh_sec, WebhookEnqueueArgs {
+                endpoint_url: "https://hooks.example.com/events",
+                event_type: "user.created",
+                payload: "{\"id\":1}",
+                idempotency_key: "evt-1",
+                max_attempts: 2,
+                allow_loopback_http: false,
+                now_secs: now,
+            })?
+            let wid_dup = enqueue_outbound_webhook(wh_sec, WebhookEnqueueArgs {
+                endpoint_url: "https://hooks.example.com/events",
+                event_type: "user.created",
+                payload: "{\"id\":1}",
+                idempotency_key: "evt-1",
+                max_attempts: 2,
+                allow_loopback_http: false,
+                now_secs: now,
+            })?
+            assert(wid == wid_dup)
+            let d_row = sql"SELECT id, endpoint_url, event_type, payload, idempotency_key, signature_header, timestamp_secs, status, attempts, max_attempts, next_attempt_at, last_status_code FROM heme_webhook_deliveries WHERE id = $wid".query_one<WebhookDelivery>()?
+            verify_generic(wh_sec, d_row.timestamp_secs.to_u64(), d_row.payload, d_row.signature_header, now.to_u64(), Tolerance.default())?
+
+            // Invalid status_code rejected; 503 retries; 500 at max_attempts -> DLQ
+            let bad_sc = false
+            let _ = record_webhook_attempt(wid, 99999, 5u64, 60u64, now + 1) catch {
+                OpsError.InvalidStatusCode => { bad_sc = true; "" }
+                e => { fail e }
+            }
+            assert(bad_sc)
+            assert(record_webhook_attempt(wid, 503, 5u64, 60u64, now + 1)? == "pending")
+            assert(record_webhook_attempt(wid, 500, 5u64, 60u64, now + 20)? == "dlq")
+
+            // Inbound webhooks: GitHub, Stripe, Slack, Shopify
+            let tol = Tolerance.default()
+            let body: [u8] = "{\"ping\":true}"
+            let gh_sig = sign_github(wh_sec, body)?
+            verify_inbound_webhook(.GitHub, wh_sec, body, gh_sig, 0u64, now.to_u64(), tol)?
+            let st_sig = sign_stripe(wh_sec, now.to_u64(), body)?
+            verify_inbound_webhook(.Stripe, wh_sec, body, st_sig, now.to_u64(), now.to_u64(), tol)?
+            let sl_sig = sign_slack(wh_sec, now.to_u64(), body)?
+            verify_inbound_webhook(.Slack, wh_sec, body, sl_sig, now.to_u64(), now.to_u64(), tol)?
+            let sh_sig = sign_shopify(wh_sec, body)?
+            verify_inbound_webhook(.Shopify, wh_sec, body, sh_sig, 0u64, now.to_u64(), tol)?
+        }
+
+        // SSRF guard checks
+        assert(is_safe_webhook_url("https://hooks.example.com/v1/wh", false))
+        assert(is_safe_webhook_url("https://cafe.be/wh", false))
+        assert(is_safe_webhook_url("https://93.184.216.34/wh", false))
+        assert(is_safe_webhook_url("http://127.0.0.1:8080/dev", true))
+        let ssrf_urls: Vec<str> = Vec.new()
+        ssrf_urls.push("http://127.0.0.1:8080/dev")
+        ssrf_urls.push("https://127.0.0.1/")
+        ssrf_urls.push("https://localhost/")
+        ssrf_urls.push("https://localhost./")
+        ssrf_urls.push("https://metadata.google.internal./")
+        ssrf_urls.push("https://0.0.0.0/")
+        ssrf_urls.push("https://169.254.169.254/latest/meta-data/")
+        ssrf_urls.push("https://10.0.0.1/")
+        ssrf_urls.push("https://172.16.0.1/")
+        ssrf_urls.push("https://192.168.1.1/")
+        ssrf_urls.push("https://100.64.0.1/")
+        ssrf_urls.push("https://[::1]/")
+        ssrf_urls.push("https://[fe80::1]/")
+        ssrf_urls.push("https://[fec0::1]/")
+        ssrf_urls.push("https://[fc00::1]/")
+        ssrf_urls.push("https://[::ffff:127.0.0.1]/")
+        ssrf_urls.push("https://[64:ff9b::7f00:1]/")
+        ssrf_urls.push("https://[2002:7f00:1::]/")
+        ssrf_urls.push("https://[2001:db8::1]/")
+        ssrf_urls.push("https://[0100::1]/")
+        ssrf_urls.push("https://2130706433/")
+        ssrf_urls.push("https://0177.0.0.1/")
+        ssrf_urls.push("https://0x7f000001/")
+        ssrf_urls.push("https://127.1/")
+        ssrf_urls.push("https://redis:6379/")
+        ssrf_urls.push("https://-bad.com/")
+        ssrf_urls.push("https://foo..bar/")
+        ssrf_urls.push("https://allowed.com%40evil.com/")
+        ssrf_urls.push("https://example.com:99999/")
+        for su in ssrf_urls {
+            assert(!is_safe_webhook_url(su, false))
+        }
+
+        // Blood `schedule` 5-field cron + overflow guard
+        let next_ts = next_cron_run_utc("0 * * * *", now)?
+        assert(next_ts is .Some(t) && t > now)
+        let bad_cron = false
+        let _ = next_cron_run_utc("99 * * * *", now) catch {
+            OpsError.Cron(_) => { bad_cron = true; .None }
+            e => { fail e }
+        }
+        assert(bad_cron)
+
+        // Safe storage key checks (incl. Windows reserved names & trailing dots)
+        assert(safe_storage_key("org-1/invoices/2027-01.pdf")? == "org-1/invoices/2027-01.pdf")
+        let bad_keys: Vec<str> = Vec.new()
+        bad_keys.push("../secret")
+        bad_keys.push("a/../b")
+        bad_keys.push("/leading")
+        bad_keys.push("trailing/")
+        bad_keys.push("a\\b")
+        bad_keys.push("C:windows")
+        bad_keys.push("a%2e%2e/b")
+        bad_keys.push("CON.txt")
+        bad_keys.push("COM0.txt")
+        bad_keys.push("LPT0")
+        bad_keys.push("CONIN$")
+        bad_keys.push("CONOUT$.log")
+        bad_keys.push("nul")
+        bad_keys.push("foo.")
+        bad_keys.push("a*b")
+        bad_keys.push("a//b")
+        for bk in bad_keys {
+            let rej = false
+            let _ = safe_storage_key(bk) catch {
+                OpsError.InvalidKey => { rej = true; "" }
+                e => { fail e }
+            }
+            assert(rej)
+        }
+    }
+}
