@@ -34,7 +34,7 @@ layer LiveApi: http.App needs { heme_core.HemeRuntime } {
 }
 
 pub fn main() needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict, heme_core.CoreError } {
-    let cfg = heme_core.HemeConfig.default("heme v2 Live API", "2.0.0")
+    let cfg = heme_core.HemeConfig.default("heme v1.1 Live API", "1.1.0")
     cfg.port = 18090u16
     cfg.server_url = "http://127.0.0.1:18090"
     cfg.rate_per_sec = 50000u64

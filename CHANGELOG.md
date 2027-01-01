@@ -2,6 +2,27 @@
 
 All notable changes to `heme` are documented here.
 
+## `v1.1.0` — 2027-01-01
+
+First milestone on the flagship full-stack path (`v1.1` → `v2.0`): built directly on top of **`blood 0.0.30`**'s first-party `http`, `ratelimit`, and `metrics` packages without duplicating runtime bricks, while keeping all 30 `packages/*` strictly `caps: []`.
+
+### Added
+- **`v2/core` (`heme_core`):** Unified `HemeApp`, `HemeConfig`, `HemeRuntime`, `LiveHemeRuntime`, declarative `route()` / `route_spec()` / `schema()`, typed `param_u64`, `require_bearer` (`401`), `require_permission` (`403`), `validation_problem` (`422` RFC 9457), `ProblemArgs` (transposed-arg guard), built-in `/healthz`, `/readyz`, `/metrics` (Blood Prometheus), `/openapi.json` (`3.1.0`), and offline `/docs`.
+- **`v2/core_live` (`heme_core_live`):** Runnable native HTTP/1.1 demo binary (`604.5 KiB` `--release`, `5.21 MiB` WS / `6.38 MiB` private memory in live `curl` checks).
+- **Blood `v0.0.30` upgrade:** Workspace pin, `package.lock`, and Ubuntu Linux CI bumped to `0.0.30`.
+
+### Security & Spec Hardening (4 independent Devil's Advocate rounds, final verdict: `"yaxshi"`)
+- `405 Method Not Allowed` preserves RFC 9110 §15.5.6 `Allow` header and sets `instance` to the request path.
+- `finalize_response_at` uses `std.u64.saturating_sub` (no clock-skew underflow trap).
+- Matched `/healthz`, `/readyz`, and `/metrics` bypass global rate limit (protecting liveness/readiness/scrapes), while unmatched `404`/`405` remain rate-limited (`429` + `Retry-After`).
+- `rate_per_sec > 0 && rate_burst == 0` rejected at boot (`InvalidRateLimit`); `csp_nonce` strictly validated (`[A-Za-z0-9+/=_-]`); `cors_origin` OWS-trimmed, rejects all control bytes `< 0x20` (except `\t`) and `0x7F`, rejects `*` in prod; multi-line `Vary: Origin` exact token merge; HSTS emitted in prod.
+- `packages/openapi`: full RFC 8259 `oa_esc`, HTML-escaped `render_docs_html` blocking `javascript:`, `data:`, `//host`, `/\host`, and control-byte redirects, path & case-folded method deduplication, custom `ProblemDetails` override without duplicate keys, `OpenApiParam.description` emission, and strict RFC 6901 §6 / RFC 3986 `pchar` percent-encoding (`~0`/`~1`, `[` `]`, UTF-8 `%XX`).
+- `packages/adapter_http`: fixed invalid UTF-8 panic, response `reason` CRLF guard, header-name NUL/CRLF guard, and comma-separated `Transfer-Encoding` smuggling check.
+
+### Verification Summary
+- Ubuntu Linux CI (`blood 0.0.30`): `blood check` ✅, `blood lint` (`0 lint findings` on core HTTP, Wasm showcase, `v2/core`, `v2/core_live`) ✅, `blood test` ✅.
+- Live `curl` verification on `127.0.0.1:18090` (`200`/`400`/`404`/`405` + `Allow: GET, HEAD` + Prometheus `/metrics`).
+
 ## `v1.0.0` — 2027-01-01
 
 100% pure Blood (`caps: []`, zero C/C++/Rust FFI, Wasm-ready) modular Full-Stack Web & API Framework built on **`blood 0.0.29`** (native LLVM 23).
