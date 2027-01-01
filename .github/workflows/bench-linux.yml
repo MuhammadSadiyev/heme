@@ -1,0 +1,345 @@
+name: Linux Cross-Framework Benchmark (oha)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  shootout:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.30
+        run: |
+          mkdir -p "$HOME/.local/blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
+          echo "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab  /tmp/blood.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.local/blood"
+          BLOOD_BIN="$(find "$HOME/.local/blood" -maxdepth 4 -type f -name blood | head -n 1)"
+          chmod +x "$BLOOD_BIN"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
+          "$BLOOD_BIN" --version
+
+      - name: Install oha
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://github.com/hatoo/oha/releases/download/v1.8.0/oha-linux-amd64" -o "$HOME/.local/bin/oha"
+          chmod +x "$HOME/.local/bin/oha"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/oha" --version
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build heme (v2/core_live --release)
+        run: |
+          mkdir -p target
+          blood build --release v2/core_live -o target/heme_core_live
+          ls -lh target/heme_core_live
+
+      - name: Build Rust Axum benchmark servers (1-thread and multi-thread)
+        run: |
+          mkdir -p /tmp/bench/axum/src
+          cat > /tmp/bench/axum/Cargo.toml <<'EOF'
+          [package]
+          name = "axum-bench"
+          version = "0.1.0"
+          edition = "2021"
+
+          [dependencies]
+          axum = "0.8"
+          serde_json = "1"
+          tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net"] }
+          EOF
+          cat > /tmp/bench/axum/src/main.rs <<'EOF'
+          use axum::{routing::get, Json, Router};
+          use serde_json::{json, Value};
+
+          async fn healthz() -> Json<Value> {
+              Json(json!({"status":"ok","service":"heme v1.1 Live API","version":"1.1.0"}))
+          }
+
+          fn run(port: u16) {
+              let app = Router::new().route("/healthz", get(healthz));
+              let addr = format!("127.0.0.1:{port}");
+              if std::env::var("AXUM_SINGLE_THREAD").ok().as_deref() == Some("1") {
+                  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                  rt.block_on(async move {
+                      let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
+                      axum::serve(listener, app).await.unwrap();
+                  });
+              } else {
+                  let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+                  rt.block_on(async move {
+                      let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
+                      axum::serve(listener, app).await.unwrap();
+                  });
+              }
+          }
+
+          fn main() {
+              let port: u16 = std::env::var("PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(18091);
+              run(port);
+          }
+          EOF
+          cargo build --release --manifest-path /tmp/bench/axum/Cargo.toml
+          ls -lh /tmp/bench/axum/target/release/axum-bench
+
+      - name: Install Fastify, FastAPI/Uvicorn, Django/Gunicorn
+        run: |
+          mkdir -p /tmp/bench/fastify
+          cd /tmp/bench/fastify
+          npm init -y > /dev/null
+          npm install --no-audit --no-fund fastify > /dev/null
+          cat > server.mjs <<'EOF'
+          import Fastify from 'fastify';
+          const app = Fastify({ logger: false });
+          app.get('/healthz', async () => ({ status: 'ok', service: 'heme v1.1 Live API', version: '1.1.0' }));
+          await app.listen({ host: '127.0.0.1', port: 18092 });
+          EOF
+
+          python -m venv /tmp/bench/py
+          /tmp/bench/py/bin/pip install --quiet fastapi uvicorn django gunicorn
+          mkdir -p /tmp/bench/pyapp
+          cat > /tmp/bench/pyapp/fastapi_app.py <<'EOF'
+          from fastapi import FastAPI
+          app = FastAPI()
+
+          @app.get("/healthz")
+          def healthz():
+              return {"status": "ok", "service": "heme v1.1 Live API", "version": "1.1.0"}
+          EOF
+          cat > /tmp/bench/pyapp/django_app.py <<'EOF'
+          from django.conf import settings
+          from django.core.wsgi import get_wsgi_application
+          from django.http import JsonResponse
+          from django.urls import path
+
+          if not settings.configured:
+              settings.configure(
+                  DEBUG=False,
+                  ALLOWED_HOSTS=["*"],
+                  ROOT_URLCONF=__name__,
+                  SECRET_KEY="bench-only-not-for-prod",
+                  MIDDLEWARE=[],
+              )
+
+          def healthz(_request):
+              return JsonResponse({"status": "ok", "service": "heme v1.1 Live API", "version": "1.1.0"})
+
+          urlpatterns = [path("healthz", healthz)]
+          application = get_wsgi_application()
+          EOF
+
+      - name: Run oha shootout (c=64, 2s warmup + 10s measured)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/bench/out
+          python3 - <<'PYEOF'
+          import json, os, signal, subprocess, time, urllib.request
+
+          OUT_DIR = "/tmp/bench/out"
+          PAYLOAD = '{"status":"ok","service":"heme v1.1 Live API","version":"1.1.0"}'
+
+          def wait_ready(url, timeout=20.0):
+              deadline = time.time() + timeout
+              while time.time() < deadline:
+                  try:
+                      with urllib.request.urlopen(url, timeout=2) as r:
+                          body = r.read().decode("utf-8", "replace")
+                          if r.status == 200 and '"status":"ok"' in body.replace(" ", ""):
+                              return body
+                  except Exception:
+                      time.sleep(0.15)
+              raise RuntimeError(f"Server did not become ready at {url}")
+
+          def rss_kib(pid):
+              total = 0
+              pids = [pid]
+              try:
+                  ch = subprocess.check_output(["pgrep", "-P", str(pid)], text=True).split()
+                  pids.extend(int(x) for x in ch)
+              except Exception:
+                  pass
+              for p in pids:
+                  try:
+                      with open(f"/proc/{p}/status") as f:
+                          for line in f:
+                              if line.startswith("VmRSS:"):
+                                  total += int(line.split()[1])
+                                  break
+                  except Exception:
+                      pass
+              return total
+
+          def threads_count(pid):
+              try:
+                  with open(f"/proc/{pid}/status") as f:
+                      for line in f:
+                          if line.startswith("Threads:"):
+                              return int(line.split()[1])
+              except Exception:
+                  return 0
+              return 0
+
+          def bin_size_mib(path):
+              if not path or not os.path.exists(path):
+                  return None
+              return round(os.path.getsize(path) / (1024 * 1024), 2)
+
+          targets = [
+              {
+                  "name": "heme (v2/core_live, Blood 0.0.30)",
+                  "model": "native, security headers + metrics middleware",
+                  "cmd": ["./target/heme_core_live"],
+                  "env": {},
+                  "url": "http://127.0.0.1:18090/healthz",
+                  "bin": "./target/heme_core_live",
+              },
+              {
+                  "name": "Axum (Rust, current_thread)",
+                  "model": "native, 1 tokio thread, no extra middleware",
+                  "cmd": ["/tmp/bench/axum/target/release/axum-bench"],
+                  "env": {"PORT": "18091", "AXUM_SINGLE_THREAD": "1"},
+                  "url": "http://127.0.0.1:18091/healthz",
+                  "bin": "/tmp/bench/axum/target/release/axum-bench",
+              },
+              {
+                  "name": "Axum (Rust, multi_thread)",
+                  "model": "native, all cores tokio, no extra middleware",
+                  "cmd": ["/tmp/bench/axum/target/release/axum-bench"],
+                  "env": {"PORT": "18091", "AXUM_SINGLE_THREAD": "0"},
+                  "url": "http://127.0.0.1:18091/healthz",
+                  "bin": "/tmp/bench/axum/target/release/axum-bench",
+              },
+              {
+                  "name": "Fastify (Node.js 22)",
+                  "model": "1 event loop, default headers",
+                  "cmd": ["node", "/tmp/bench/fastify/server.mjs"],
+                  "env": {},
+                  "url": "http://127.0.0.1:18092/healthz",
+                  "bin": None,
+              },
+              {
+                  "name": "FastAPI (Uvicorn, 1 worker)",
+                  "model": "1 async worker, Python 3.12",
+                  "cmd": ["/tmp/bench/py/bin/uvicorn", "fastapi_app:app", "--app-dir", "/tmp/bench/pyapp", "--host", "127.0.0.1", "--port", "18093", "--workers", "1", "--no-access-log"],
+                  "env": {},
+                  "url": "http://127.0.0.1:18093/healthz",
+                  "bin": None,
+              },
+              {
+                  "name": "Django (Gunicorn sync, 4 workers)",
+                  "model": "4 sync WSGI workers, MIDDLEWARE=[]",
+                  "cmd": ["/tmp/bench/py/bin/gunicorn", "--chdir", "/tmp/bench/pyapp", "--bind", "127.0.0.1:18094", "--workers", "4", "--worker-class", "sync", "django_app:application"],
+                  "env": {},
+                  "url": "http://127.0.0.1:18094/healthz",
+                  "bin": None,
+              },
+          ]
+
+          # Optional PHP CLI check (explicitly labeled single-process dev server, not PHP-FPM/Laravel)
+          if subprocess.call(["which", "php"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0:
+              os.makedirs("/tmp/bench/php", exist_ok=True)
+              with open("/tmp/bench/php/index.php", "w") as f:
+                  f.write('<?php header("Content-Type: application/json"); echo json_encode(["status"=>"ok","service"=>"heme v1.1 Live API","version":"1.1.0"]);')
+              targets.append({
+                  "name": "PHP built-in CLI (NOT Laravel/FPM)",
+                  "model": "single-process php -S dev server",
+                  "cmd": ["php", "-S", "127.0.0.1:18095", "/tmp/bench/php/index.php"],
+                  "env": {},
+                  "url": "http://127.0.0.1:18095/healthz",
+                  "bin": None,
+              })
+
+          env_info = {
+              "cpus": os.cpu_count(),
+              "uname": subprocess.check_output(["uname", "-srvm"], text=True).strip(),
+          }
+          results = []
+          for t in targets:
+              env = {**os.environ, **t["env"]}
+              err_log_path = f"{OUT_DIR}/err_{len(results)}.log"
+              with open(err_log_path, "w+") as err_f:
+                  proc = subprocess.Popen(t["cmd"], env=env, stdout=subprocess.DEVNULL, stderr=err_f, preexec_fn=os.setsid)
+                  try:
+                      wait_ready(t["url"])
+                      # Warmup
+                      subprocess.run(["oha", "-z", "2s", "-c", "64", "--no-tui", t["url"]], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                      raw = subprocess.check_output(["oha", "-z", "10s", "-c", "64", "--no-tui", "--output-format", "json", t["url"]], text=True)
+                      data = json.loads(raw)
+                      rss_mib = round(rss_kib(proc.pid) / 1024, 2)
+                      summary = data.get("summary", {})
+                      lat = data.get("latencyPercentiles", {})
+                      rps = round(summary.get("requestsPerSec", 0.0), 1)
+                      p50 = round(lat.get("p50", 0.0) * 1000.0, 2)
+                      p95 = round(lat.get("p95", 0.0) * 1000.0, 2)
+                      p99 = round(lat.get("p99", 0.0) * 1000.0, 2)
+                      ok_rate = round(summary.get("successRate", 0.0) * 100.0, 2)
+                      entry = {
+                          "name": t["name"],
+                          "model": t["model"],
+                          "rps": rps,
+                          "p50_ms": p50,
+                          "p95_ms": p95,
+                          "p99_ms": p99,
+                          "success_pct": ok_rate,
+                          "rss_mib": rss_mib,
+                          "threads": threads_count(proc.pid),
+                          "bin_mib": bin_size_mib(t["bin"]),
+                      }
+                      results.append(entry)
+                      print(json.dumps(entry))
+                  except Exception:
+                      err_f.seek(0)
+                      print(f"stderr for {t['name']}:\n{err_f.read()[-2000:]}")
+                      raise
+                  finally:
+                      try:
+                          os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                      except Exception:
+                          pass
+                      try:
+                          proc.wait(timeout=5)
+                      except Exception:
+                          try:
+                              os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                          except Exception:
+                              pass
+                      time.sleep(0.3)
+
+          with open(f"{OUT_DIR}/bench-results.json", "w") as f:
+              json.dump({"env": env_info, "concurrency": 64, "duration_s": 10, "results": results}, f, indent=2)
+
+          lines = [
+              "## Linux `oha` Cross-Framework `/healthz` Shootout",
+              "",
+              f"- Runner: `{env_info['uname']}` (`{env_info['cpus']}` vCPUs)",
+              "- Load: `oha -z 10s -c 64 --no-tui --output-format json` (after 2s warmup)",
+              "- Endpoint: `GET /healthz` returning `{\"status\":\"ok\",\"service\":\"heme v1.1 Live API\",\"version\":\"1.1.0\"}`",
+              "- Note: `heme` includes `HemeRuntime.finalize` security headers + request duration metrics; Axum/Fastify/FastAPI/Django are minimal baseline apps.",
+              "",
+              "| Framework | Concurrency model | req/s | p50 (ms) | p95 (ms) | p99 (ms) | OK % | RSS (MiB) | Binary (MiB) |",
+              "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+          ]
+          for r in results:
+              b = f"{r['bin_mib']:.2f}" if r["bin_mib"] is not None else "runtime"
+              lines.append(f"| {r['name']} | {r['model']} | {r['rps']:,.1f} | {r['p50_ms']:.2f} | {r['p95_ms']:.2f} | {r['p99_ms']:.2f} | {r['success_pct']:.2f}% | {r['rss_mib']:.2f} | {b} |")
+          md = "\n".join(lines) + "\n"
+          with open(f"{OUT_DIR}/summary.md", "w") as f:
+              f.write(md)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(md)
+          PYEOF
+
+      - name: Upload benchmark results
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-oha-shootout
+          path: /tmp/bench/out/*

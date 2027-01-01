@@ -1,0 +1,22 @@
+Package {
+    name: "services_ci"
+    version: "2.1.0"
+    entry: "services_ci.main"
+    caps: [Clock, Env, Fs, Net, Process, Random, Scheduler, Stdio]
+    deps: [
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "s3.sigv4", source: .Blood },
+        Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true },
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true },
+        Dep { name: "heme_data", caps: [.Clock] },
+        Dep { name: "heme_auth", caps: [.Clock, .Random] },
+        Dep { name: "heme_ops", caps: [.Clock] },
+        Dep { name: "kdf" },
+        Dep { name: "password" },
+        Dep { name: "totp" },
+        Dep { name: "template" },
+    ]
+}

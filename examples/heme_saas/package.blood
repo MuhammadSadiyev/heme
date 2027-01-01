@@ -1,6 +1,6 @@
 Package {
     name: "heme_saas"
-    version: "1.9.0"
+    version: "2.1.0"
     entry: "heme_saas.main"
     caps: [Clock, Env, Fs, Net, Process, Random, Scheduler, Stdio]
     deps: [

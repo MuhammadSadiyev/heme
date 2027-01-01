@@ -1,0 +1,225 @@
+// Standalone live service integration suite for heme v2.1.0.
+// Built outside root `workspace.blood` so core `packages/*` and `v2/*` stay 100% pure Blood zero-FFI.
+// Verifies:
+//   1. PostgreSQL 16 via `sql.pg` + `heme_data` + `heme_auth` + `heme_ops`
+//   2. Redis 7 via `redis.Client.connect_url`
+//   3. S3 SigV4 presigning via `s3.sigv4.presign_url` + `crypto.awslc.Live` (PUT/GET round-trip run by CI)
+namespace services_ci
+
+fn env_or(key: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
+        .Some(v) => if v.len() > 0u64 { v } else { fallback }
+        .None => fallback
+    }
+}
+
+fn run_pg_checks(now: i64) needs { sql.Db, std.sys.Random, std.sys.Stdio } fails { sql.Error, heme_data.DataError, heme_auth.AuthError, heme_ops.OpsError, TotpError, std.os.Errno } {
+    std.sys.Stdio.println("[pg] running heme_data / heme_auth / heme_ops against PostgreSQL 16...")
+    let migs: Vec<heme_data.ReversibleMigration> = Vec.new()
+    for m in heme_auth.auth_migrations(.Postgres)? { migs.push(m.clone()) }
+    for m in heme_ops.ops_migrations(.Postgres)? { migs.push(m.clone()) }
+    migs.push(heme_data.ReversibleMigration {
+        version: 5001,
+        name: "svc_ci_items",
+        up: "CREATE TABLE svc_ci_items (id BIGSERIAL PRIMARY KEY, tenant_id BIGINT NOT NULL CHECK (tenant_id > 0), name TEXT NOT NULL, version BIGINT NOT NULL DEFAULT 1, deleted_at BIGINT, updated_at BIGINT NOT NULL)",
+        down: "DROP TABLE svc_ci_items",
+    })
+    let applied = heme_data.migrate_up(migs)?
+    assert(applied == migs.len().to_i64())
+    let st = heme_data.migration_status(migs)?
+    assert(st.len() == migs.len())
+    for e in st {
+        assert(e.state == .Applied)
+    }
+
+    let seed_count = heme_data.run_seeds([
+        heme_data.Seed {
+            name: "svc_ci_noop",
+            sql_script: "SELECT 1",
+        },
+    ], now)?
+    assert(seed_count == 1u64)
+
+    let org_id = heme_auth.create_org("pg-ci-org", "PG CI Org", now)?
+    assert(org_id > 0)
+    let cookie_sec = std.sys.Random.bytes(32u64)?
+    let cursor_sec = std.sys.Random.bytes(32u64)?
+    let enc_key = std.sys.Random.bytes(32u64)?
+    let wh_sec = std.sys.Random.bytes(32u64)?
+
+    provide { heme_data.FixedTenant(org_id) } {
+        // heme_data: CAS, soft_delete, restore, paginate_ids
+        let item_id = sql"INSERT INTO svc_ci_items (tenant_id, name, version, updated_at) VALUES ($org_id, 'alpha', 1, $now) RETURNING id".scalar<i64>()?
+        let item2_id = sql"INSERT INTO svc_ci_items (tenant_id, name, version, updated_at) VALUES ($org_id, 'beta', 1, $now) RETURNING id".scalar<i64>()?
+        let v2 = heme_data.cas_update_str(heme_data.CasUpdateArgs {
+            table: "svc_ci_items",
+            column: "name",
+            value: "alpha-v2",
+            id: item_id,
+            expected_version: 1,
+            updated_at: now + 1,
+        })?
+        assert(v2 == 2)
+        heme_data.soft_delete("svc_ci_items", item_id, now + 2)?
+        let p_active = heme_data.paginate_ids(cursor_sec, heme_data.KeysetArgs {
+            table: "svc_ci_items",
+            base_url: "https://ci.heme.dev/items",
+            after_cursor: .None,
+            limit: 10u64,
+            max_limit: 50u64,
+            include_deleted: false,
+        })?
+        assert(p_active.ids.len() == 1u64 && p_active.ids[0u64] == item2_id)
+        heme_data.restore("svc_ci_items", item_id)?
+        let p_all = heme_data.paginate_ids(cursor_sec, heme_data.KeysetArgs {
+            table: "svc_ci_items",
+            base_url: "https://ci.heme.dev/items",
+            after_cursor: .None,
+            limit: 10u64,
+            max_limit: 50u64,
+            include_deleted: false,
+        })?
+        assert(p_all.ids.len() == 2u64)
+
+        // heme_auth: register, login, session, TOTP
+        let user = heme_auth.register_user(heme_auth.RegisterArgs {
+            email: "pg-ci@heme.dev",
+            password: "correct horse battery staple pg",
+            role: "admin",
+            policy: PasswordPolicy.nist(),
+            kdf_cfg: Argon2idConfig.owasp_19m(),
+            now_secs: now,
+        })?
+        let login = heme_auth.authenticate_password("pg-ci@heme.dev", "correct horse battery staple pg", Argon2idConfig.owasp_19m(), now)?
+        assert(login.user.id == user.id)
+        let sess = heme_auth.create_session(user.id, cookie_sec, 3600, "heme-ci", now)?
+        let info = heme_auth.verify_session(sess.cookie_value, cookie_sec, 900, now)?
+        assert(info.user_id == user.id)
+        let enr = heme_auth.enroll_totp(user.id, enc_key, "heme-ci", "pg-ci@heme.dev", now)?
+        let step_u = now.to_u64()
+        let totp_sec = decode_secret_base32(enr.secret_base32)?
+        let totp_code = totp_str(totp_sec, step_u, 30u64, .Sha1, 6u8)?
+        heme_auth.enable_totp(user.id, enc_key, totp_code, step_u)?
+        let totp_code_next = totp_str(totp_sec, step_u + 30u64, 30u64, .Sha1, 6u8)?
+        heme_auth.verify_totp_step(user.id, enc_key, totp_code_next, step_u + 30u64)?
+
+        // heme_ops: job queue, mail outbox, outbound webhook
+        let jid = heme_ops.enqueue_job(heme_ops.EnqueueArgs {
+            queue_name: "ci_jobs",
+            payload: "{\"ok\":true}",
+            priority: 10,
+            max_attempts: 3,
+            idempotency_key: .Some("pg-ci-job-1"),
+            run_at: now,
+            now_secs: now,
+        })?
+        let claimed = heme_ops.claim_next_job("ci_jobs", 30, now)?
+        assert(claimed is .Some(j) && j.id == jid)
+        heme_ops.ack_job(jid, now + 1)?
+        let qst = heme_ops.queue_stats("ci_jobs")?
+        assert(qst.done == 1)
+        let mctx = Context.new()
+        mctx.set_str("name", "PG CI")
+        let _ = heme_ops.enqueue_mail(heme_ops.MailArgs {
+            to_addr: "pg-ci@heme.dev",
+            subject: "CI Check",
+            html_tpl: "<p>Hello {{ name }}</p>",
+            text_tpl: "Hello {{ name }}",
+            now_secs: now,
+        }, mctx)?
+        let outbox = heme_ops.list_outbox(10u64)?
+        assert(outbox.len() == 1u64)
+        let _ = heme_ops.enqueue_outbound_webhook(wh_sec, heme_ops.WebhookEnqueueArgs {
+            endpoint_url: "https://hooks.example.com/ci",
+            event_type: "ci.ok",
+            payload: "{\"ok\":true}",
+            idempotency_key: "pg-ci-wh-1",
+            max_attempts: 3,
+            allow_loopback_http: false,
+            now_secs: now,
+        })?
+        let dels = heme_ops.list_webhook_deliveries(10u64)?
+        assert(dels.len() == 1u64)
+    }
+
+    // Rollback custom migration cleanly
+    let rolled = heme_data.rollback_last(migs)?
+    assert(rolled is .Some(5001))
+    std.sys.Stdio.println("[pg] PASS")
+}
+
+fn run_redis_checks() needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Stdio } fails { redis.Error } {
+    let url = env_or("REDIS_URL", "redis://127.0.0.1:6379/0")
+    std.sys.Stdio.println("[redis] connecting to Redis 7...")
+    let client = redis.Client.connect_url(url)?
+    let pong = client.ping()?
+    assert(pong == "PONG")
+    client.set_ex("heme:ci:key", "heme-redis-ok", 60u64)?
+    let got = client.get_str("heme:ci:key")?
+    assert(got is .Some("heme-redis-ok"))
+    let removed = client.del("heme:ci:key")?
+    assert(removed == 1)
+    let after = client.get_str("heme:ci:key")?
+    assert(after is .None)
+    client.close()
+    std.sys.Stdio.println("[redis] PASS")
+}
+
+fn run_s3_presign(ts: std.time.Timestamp) needs { std.sys.Env, crypto.Crypto, std.sys.Stdio } fails { s3.sigv4.Error } {
+    let endpoint = env_or("S3_ENDPOINT", "http://127.0.0.1:9000")
+    let bucket = env_or("S3_BUCKET", "heme-ci")
+    let ak = env_or("S3_ACCESS_KEY", "hemeaccess")
+    let sk = env_or("S3_SECRET_KEY", "hemesecretpassword")
+    let creds = s3.sigv4.Credentials {
+        access_key_id: ak,
+        secret_access_key: std.Redacted.new(sk),
+        session_token: .None,
+    }
+    let scope = s3.sigv4.Scope {
+        region_name: "us-east-1",
+        service_name: "s3",
+    }
+    let obj_path = "/${bucket}/ci/probe.txt"
+    let put_url = s3.sigv4.presign_url(creds, scope, endpoint, s3.sigv4.SignInput {
+        method: "PUT",
+        path: obj_path,
+        query: [],
+        headers: [],
+        payload: .Unsigned,
+        timestamp: ts,
+    }, std.time.seconds(300))?
+    let get_url = s3.sigv4.presign_url(creds, scope, endpoint, s3.sigv4.SignInput {
+        method: "GET",
+        path: obj_path,
+        query: [],
+        headers: [],
+        payload: .Unsigned,
+        timestamp: ts,
+    }, std.time.seconds(300))?
+    std.sys.Stdio.println("S3_PUT_URL=${put_url}")
+    std.sys.Stdio.println("S3_GET_URL=${get_url}")
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.awslc.Sys, tls.awslc.Sys } fails { sql.Error, heme_data.DataError, heme_auth.AuthError, heme_ops.OpsError, TotpError, redis.Error, s3.sigv4.Error, std.os.Errno } {
+    let ts = std.sys.Clock.wall()
+    let now = if ts.ns <= 0 { 0 } else { ts.ns / 1_000_000_000 }
+    let pg_host = env_or("PG_HOST", "127.0.0.1")
+    let pg_user = env_or("PG_USER", "heme")
+    let pg_pass = env_or("PG_PASSWORD", "heme_ci_password")
+    let pg_db = env_or("PG_DB", "heme_test")
+    let pg_cfg = sql.pg.PoolConfig.from_pg(pg.Config {
+        host: pg_host,
+        port: 5432u16,
+        user: pg_user,
+        password: pg_pass,
+        database: pg_db,
+        sslmode: .Disable,
+    })
+    provide { crypto.awslc.Live, tls.awslc.Live } {
+        provide { sql.pg.Open(pg_cfg) } {
+            run_pg_checks(now)?
+        }
+        run_redis_checks()?
+        run_s3_presign(ts)?
+    }
+}

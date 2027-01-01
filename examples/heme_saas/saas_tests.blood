@@ -14,7 +14,7 @@ test "heme_saas end-to-end stack: core cache/config, auth/session/RBAC, admin HT
 
         let nonce = hex_random_token(16u64)?
         let csrf = hex_random_token(16u64)?
-        let hcfg = heme_core.HemeConfig.default("heme-saas", "1.9.0")
+        let hcfg = heme_core.HemeConfig.default("heme-saas", "2.1.0")
         hcfg.csp_nonce = nonce.clone()
         let happ = heme_core.HemeApp.new(move hcfg)?
         let hdr_resp = happ.with_security_headers(heme_core.json_ok("{\"ok\":true}"))
@@ -22,11 +22,11 @@ test "heme_saas end-to-end stack: core cache/config, auth/session/RBAC, admin HT
         assert(hdr_resp.headers.contains("style-src 'self' 'nonce-${nonce}'"))
         heme_core.close_heme_app(move happ)
 
-        // 2. heme_data migrations (auth + ops)
+        // 2. heme_data migrations (auth + ops + saas_items)
         let migs = all_saas_migrations()?
-        assert(heme_data.migrate_up(migs)? == 5)
+        assert(heme_data.migrate_up(migs)? == 6)
         let now: i64 = 1750000000
-        let org_id = heme_auth.create_org("acme-saas", "Acme SaaS", now)?
+        let org_id = bootstrap_saas_db(now)?
         let cookie_sec: [u8] = "saas-cookie-secret-key-32-bytes!"
         let wh_sec: [u8] = "saas-webhook-secret-key-32-byte!"
 
@@ -54,9 +54,11 @@ test "heme_saas end-to-end stack: core cache/config, auth/session/RBAC, admin HT
             rbac.grant("admin", "admin:*")
             heme_auth.require_member_permission(rbac, user.id, "admin:items:export")?
 
-            // 4. heme_admin HTML studio + CSV + real DEFLATE .xlsx round-trip
+            // 4. heme_admin HTML studio + CSV + real DEFLATE .xlsx round-trip over LIVE SQLite rows
             let res = demo_items_resource()
-            let rows = demo_item_rows()
+            let db_items = query_saas_items("", "id")?
+            assert(db_items.len() == 3u64)
+            let rows = rows_as_matrix(db_items)
             heme_admin.guard_action(rbac, ["admin"], res, .Export)?
             let page_html = heme_admin.render_admin_page(res, rows, heme_admin.AdminPageArgs {
                 csrf_token: csrf,
@@ -122,8 +124,18 @@ test "heme_saas end-to-end stack: core cache/config, auth/session/RBAC, admin HT
             let _ = hub.publish("org.${org_id}", heme_live.render_live_status_badge("saas-status", "ONLINE", true)?)?
             let evs = hub.events_for_authorized(org_id.to_u64(), user.id.to_u64(), false, "org.${org_id}", 0u64)?
             assert(evs.len() == 1u64 && evs[0].sse_frame.contains("ONLINE"))
-            let home_html = render_home_html(1, st.pending, outbox.len(), nonce)?
-            assert(home_html.contains("heme SaaS Starter Snapshot") && home_html.contains("nonce=\"${nonce}\""))
+            let home_html = render_home_html(1, 3, st.pending, outbox.len(), .Some("owner@acme.test"), nonce)?
+            assert(home_html.contains("heme SaaS Starter") && home_html.contains("nonce=\"${nonce}\"") && home_html.contains("owner@acme.test"))
+
+            // 7. Query decoding, LIKE wildcard escaping, and combined search+sort
+            assert(decode_form_component("Nordic+Labs%20%25") == "Nordic Labs %")
+            assert(escape_like_pattern("a%b_c\\d") == "a\\%b\\_c\\\\d")
+            let filtered = query_saas_items("Corp", "customer")?
+            assert(filtered.len() == 1u64 && filtered[0].customer == "Acme Corp")
+            let wildcard = query_saas_items("%", "customer")?
+            assert(wildcard.len() == 0u64)
+            let sorted_both = query_saas_items("o", "customer")?
+            assert(sorted_both.len() == 3u64 && sorted_both[0].customer == "Acme Corp" && sorted_both[1].customer == "Globex Inc")
         }
     }
 }

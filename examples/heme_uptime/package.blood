@@ -1,6 +1,6 @@
 Package {
     name: "heme_uptime"
-    version: "1.9.0"
+    version: "2.1.0"
     entry: "heme_uptime.main"
     caps: [Clock, Env, Fs, Net, Process, Random, Scheduler, Stdio]
     deps: [
@@ -13,9 +13,11 @@ Package {
         Dep { name: "heme_auth", caps: [Clock, Random] },
         Dep { name: "heme_live" },
         Dep { name: "heme_ops", caps: [Clock] },
+        Dep { name: "webhook" },
+    ]
+    test_deps: [
         Dep { name: "kdf" },
         Dep { name: "password" },
         Dep { name: "totp" },
-        Dep { name: "webhook" },
     ]
 }

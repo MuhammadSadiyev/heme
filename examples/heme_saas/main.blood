@@ -1,19 +1,90 @@
-// heme v1.9.0 Flagship Showcase 1: `heme_saas` — multi-tenant SaaS starter
-// wiring ALL 6 v2 modules (`heme_core`, `heme_data`, `heme_auth`, `heme_admin`,
-// `heme_live`, `heme_ops`) on Blood `http` + `sql.sqlite` into a single native binary.
-// Note: This demo HTTP server renders startup snapshots from real in-memory SQLite 3
-// (no active background worker or live auth POST endpoints are wired in `main()`).
+// heme v2.1.0 Flagship Showcase 1: `heme_saas` — live interactive multi-tenant SaaS
+// single native Blood binary wiring ALL 6 v2 library modules (`heme_core`, `heme_data`,
+// `heme_auth`, `heme_admin`, `heme_live`, `heme_ops`) over Blood `http` + persistent SQLite 3.
+// Set `SAAS_DB` to a file path (default `./heme_saas.db`) or `:memory:` for ephemeral runs.
 namespace heme_saas
 
 const ROUTE_HOME: u32 = 10u32
 const ROUTE_EVENTS: u32 = 11u32
-const ROUTE_ADMIN_ITEMS: u32 = 12u32
-const ROUTE_ADMIN_XLSX: u32 = 13u32
-const ROUTE_ADMIN_EXPORT_XLSX: u32 = 14u32
-const ROUTE_ADMIN_EXPORT_CSV: u32 = 15u32
-const ROUTE_ADMIN_BULK: u32 = 16u32
-const ROUTE_ADMIN_QUEUES: u32 = 17u32
-const ROUTE_DEV_MAIL: u32 = 18u32
+const ROUTE_REGISTER: u32 = 12u32
+const ROUTE_LOGIN: u32 = 13u32
+const ROUTE_LOGOUT: u32 = 14u32
+const ROUTE_ME: u32 = 15u32
+const ROUTE_ADMIN_ITEMS: u32 = 16u32
+const ROUTE_ADMIN_ITEMS_CREATE: u32 = 17u32
+const ROUTE_ADMIN_XLSX: u32 = 18u32
+const ROUTE_ADMIN_EXPORT_XLSX: u32 = 19u32
+const ROUTE_ADMIN_EXPORT_CSV: u32 = 20u32
+const ROUTE_ADMIN_BULK: u32 = 21u32
+const ROUTE_ADMIN_QUEUES: u32 = 22u32
+const ROUTE_JOBS_CREATE: u32 = 23u32
+const ROUTE_DEV_MAIL: u32 = 24u32
+const ROUTE_FAVICON: u32 = 25u32
+
+const SESSION_COOKIE_NAME: str = "heme_session"
+const CSRF_COOKIE_NAME: str = "heme_csrf"
+const SESSION_TTL_SECS: i64 = 86400
+const SESSION_IDLE_SECS: i64 = 3600
+
+/// Subscription item row persisted in SQLite `saas_items`.
+@derive(sql.Row, Eq, Show)
+pub struct SaasItemRow {
+    pub id: i64
+    pub customer: str
+    pub plan: str
+    pub status: str
+    pub version: i64
+}
+
+/// JSON body for `/api/v1/auth/register` and `/api/v1/auth/login`.
+@derive(std.Json)
+struct AuthCreds {
+    email: str
+    password: str
+}
+
+/// JSON body for `/admin/items` creation.
+@derive(std.Json)
+struct CreateItemReq {
+    customer: str
+    plan: str
+    csrf_token: str = ""
+}
+
+/// JSON body for `/admin/items/bulk`.
+@derive(std.Json)
+struct BulkItemReq {
+    action: str
+    ids: Vec<i64>
+    csrf_token: str = ""
+}
+
+/// JSON body for `/api/v1/jobs`.
+@derive(std.Json)
+struct CreateJobReq {
+    queue_name: str
+    payload: str
+    idempotency_key: str = ""
+    csrf_token: str = ""
+}
+
+/// Shared runtime configuration & CSPRNG secrets for `heme_saas`.
+service SaasCtx {
+    fn cookie_secret() -> Vec<u8>
+    fn csp_nonce() -> str
+    fn port() -> u16
+}
+
+layer LiveSaasCtx(sec: Vec<u8>, nonce: str, port_val: u16): SaasCtx {
+    fn cookie_secret() -> Vec<u8> { sec.clone() }
+    fn csp_nonce() -> str { nonce.clone() }
+    fn port() -> u16 { port_val }
+}
+
+fn now_unix_secs() -> i64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { ns / 1_000_000_000 }
+}
 
 fn hex_random_token(byte_count: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
     let raw = std.sys.Random.bytes(byte_count)?
@@ -26,6 +97,240 @@ fn hex_random_token(byte_count: u64) -> str needs { std.sys.Random } fails { std
         out.push_byte(lo & 127u8)
     }
     out
+}
+
+fn esc_json_s(s: str) -> str {
+    let raw: [u8] = s
+    let hex: [u8] = "0123456789abcdef"
+    let buf = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
+    for b in raw {
+        if b == '"' { buf.push_byte('\\'); buf.push_byte('"') }
+        else if b == '\\' { buf.push_byte('\\'); buf.push_byte('\\') }
+        else if b == '\n' { buf.push_byte('\\'); buf.push_byte('n') }
+        else if b == '\r' { buf.push_byte('\\'); buf.push_byte('r') }
+        else if b == '\t' { buf.push_byte('\\'); buf.push_byte('t') }
+        else if b == 0x08u8 { buf.push_byte('\\'); buf.push_byte('b') }
+        else if b == 0x0Cu8 { buf.push_byte('\\'); buf.push_byte('f') }
+        else if b < 0x20u8 {
+            buf.push_byte('\\'); buf.push_byte('u'); buf.push_byte('0'); buf.push_byte('0')
+            buf.push_byte(hex[(b >> 4u8).to_u64()])
+            buf.push_byte(hex[(b & 0x0Fu8).to_u64()])
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+}
+
+fn has_ctrl_s(s: str) -> bool {
+    let raw: [u8] = s
+    for b in raw {
+        if b < 0x20u8 || b == 0x7Fu8 { return true }
+    }
+    false
+}
+
+fn find_eq_byte(s: str) -> Option<u64> {
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == '=' { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+fn extract_cookie(req: http.Request, name: str) -> Option<str> {
+    let hdr = match req.header("Cookie") {
+        .Some(v) => v
+        .None => return .None
+    }
+    for p in hdr.split(";") {
+        let t = p.trim()
+        match find_eq_byte(t) {
+            .Some(idx) => {
+                let raw: [u8] = t
+                if t[0u64..idx].trim() == name {
+                    return .Some(t[idx + 1u64..raw.len()].trim().clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+pub fn decode_form_component(s: str) -> str {
+    let raw: [u8] = s
+    let n = raw.len()
+    let buf = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if b == '+' {
+            buf.push_byte(' ')
+            i += 1u64
+        } else if b == '%' && i + 2u64 < n {
+            match (hex_nibble(raw[i + 1u64]), hex_nibble(raw[i + 2u64])) {
+                (.Some(hi), .Some(lo)) => {
+                    buf.push_byte((hi << 4u8) | lo)
+                    i += 3u64
+                }
+                _ => {
+                    buf.push_byte(b)
+                    i += 1u64
+                }
+            }
+        } else {
+            buf.push_byte(b)
+            i += 1u64
+        }
+    }
+    buf.to_str() catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+pub fn escape_like_pattern(s: str) -> str {
+    let raw: [u8] = s
+    let buf = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
+    for b in raw {
+        if b == '\\' || b == '%' || b == '_' {
+            buf.push_byte('\\')
+        }
+        buf.push_byte(b)
+    }
+    buf.to_str() catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+fn parse_pos_u64(s: str) -> Option<u64> {
+    let raw: [u8] = s.trim()
+    if raw.len() == 0u64 || raw.len() > 20u64 { return .None }
+    let acc: u64 = 0u64
+    for b in raw {
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    if acc == 0u64 { .None } else { .Some(acc) }
+}
+
+fn is_form_urlencoded(req: http.Request) -> bool {
+    let ct = match req.header("Content-Type") {
+        .Some(v) => v
+        .None => return false
+    }
+    let parts = ct.split(";")
+    if parts.len() == 0u64 { return false }
+    parts[0u64].trim().eq_ignore_ascii_case("application/x-www-form-urlencoded")
+}
+
+fn parse_bulk_form(body: str) -> Result<BulkItemReq, str> {
+    let action = ""
+    let csrf = ""
+    let ids: Vec<i64> = Vec.new()
+    for part in body.split("&") {
+        if part.len() == 0u64 { continue }
+        match find_eq_byte(part) {
+            .Some(idx) => {
+                let raw: [u8] = part
+                let k = decode_form_component(part[0u64..idx].clone())
+                let v = decode_form_component(part[idx + 1u64..raw.len()].clone())
+                if k == "action" {
+                    action = v
+                } else if k == "_csrf" || k == "csrf_token" {
+                    csrf = v
+                } else if k == "ids" {
+                    match parse_pos_u64(v) {
+                        .Some(id_u) => {
+                            if id_u > 9_223_372_036_854_775_807u64 { return .Err("Invalid id in form") }
+                            ids.push(id_u.to_i64())
+                        }
+                        .None => return .Err("Invalid id in form")
+                    }
+                }
+            }
+            .None => return .Err("Malformed form field")
+        }
+    }
+    .Ok(BulkItemReq { action: action, ids: ids, csrf_token: csrf })
+}
+
+fn dedup_positive_ids(ids: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new()
+    for id in ids {
+        if id <= 0 { continue }
+        let seen = for prev in out {
+            if prev == id { break true }
+        } else { false }
+        if !seen { out.push(id) }
+    }
+    out
+}
+
+fn query_param(req: http.Request, key: str) -> Option<str> {
+    let q_bytes = req.query()
+    if q_bytes.len() == 0u64 { return .None }
+    let q = std.text.from_utf8(q_bytes.to_vec()) catch { std.Malformed { .. } => { return .None } }
+    for part in q.split("&") {
+        match find_eq_byte(part) {
+            .Some(idx) => {
+                let raw: [u8] = part
+                if decode_form_component(part[0u64..idx].clone()) == key {
+                    return .Some(decode_form_component(part[idx + 1u64..raw.len()].clone()))
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+fn parse_body_str(req: http.Request) -> Result<str, http.Response> {
+    let raw = req.body_bytes()
+    if raw.len() > 65_536u64 {
+        return .Err(heme_core.problem(413u16, heme_core.ProblemArgs {
+            problem_type: "https://heme.dev/errors/payload-too-large",
+            title: "Payload Too Large",
+            detail: "Request body exceeds 64 KiB",
+            instance: "",
+        }))
+    }
+    let s = std.text.from_utf8(raw.to_vec()) catch {
+        std.Malformed { .. } => {
+            return .Err(heme_core.problem(400u16, heme_core.ProblemArgs {
+                problem_type: "https://heme.dev/errors/bad-encoding",
+                title: "Bad Request",
+                detail: "Request body must be valid UTF-8",
+                instance: "",
+            }))
+        }
+    }
+    .Ok(s)
+}
+
+fn rbac_policy() -> RbacPolicy {
+    let rbac = RbacPolicy.new()
+    rbac.grant("member", "admin:items:read")
+    rbac.grant("admin", "admin:*")
+    rbac.grant("admin", "jobs:*")
+    rbac.grant("owner", "*")
+    rbac
 }
 
 fn demo_items_resource() -> heme_admin.AdminResource {
@@ -47,31 +352,154 @@ fn demo_items_resource() -> heme_admin.AdminResource {
     }
 }
 
-fn demo_item_rows() -> Vec<Vec<str>> {
-    let rows: Vec<Vec<str>> = Vec.new()
-    rows.push(["1", "Acme Corp", "Pro", "active"])
-    rows.push(["2", "Globex Inc", "Enterprise", "active"])
-    rows.push(["3", "Toshkent Cloud", "Starter", "trial"])
-    rows
-}
-
-fn all_saas_migrations() -> Vec<heme_data.ReversibleMigration> fails { heme_auth.AuthError, heme_ops.OpsError } {
+pub fn all_saas_migrations() -> Vec<heme_data.ReversibleMigration> fails { heme_auth.AuthError, heme_ops.OpsError } {
     let out: Vec<heme_data.ReversibleMigration> = Vec.new()
     for m in heme_auth.auth_migrations(.Sqlite)? { out.push(m.clone()) }
     for m in heme_ops.ops_migrations(.Sqlite)? { out.push(m.clone()) }
+    out.push(heme_data.ReversibleMigration {
+        version: 4001,
+        name: "heme_saas_items",
+        up: "CREATE TABLE saas_items (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER NOT NULL CHECK (tenant_id > 0), customer TEXT NOT NULL, plan TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('active','trial','paused')), version INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL); CREATE INDEX idx_saas_items_tenant ON saas_items(tenant_id, id DESC);",
+        down: "DROP TABLE saas_items;",
+    })
     out
 }
 
-fn render_home_html(org_count: i64, job_pending: i64, mail_count: u64, csp_nonce: str) -> str fails { heme_live.LiveError } {
+pub fn bootstrap_saas_db(now: i64) -> i64 needs { sql.Db } fails { heme_data.DataError, heme_auth.AuthError, heme_ops.OpsError, sql.Error } {
+    let migs = all_saas_migrations()?
+    let _ = heme_data.migrate_up(migs)?
+    let existing = sql"SELECT id FROM heme_orgs WHERE slug = 'acme' LIMIT 1".scalar_opt<i64>()?
+    let org_id = match existing {
+        .Some(id) => id
+        .None => heme_auth.create_org("acme", "Acme Corp", now)?
+    }
+    provide { heme_data.FixedTenant(org_id) } {
+        let item_count = sql"SELECT COUNT(*) FROM saas_items WHERE tenant_id = $org_id".scalar<i64>()?
+        if item_count == 0 {
+            let _ = sql"INSERT INTO saas_items (tenant_id, customer, plan, status, version, created_at) VALUES ($org_id, 'Acme Corp', 'Pro', 'active', 1, $now)".exec()?
+            let _ = sql"INSERT INTO saas_items (tenant_id, customer, plan, status, version, created_at) VALUES ($org_id, 'Globex Inc', 'Enterprise', 'active', 1, $now)".exec()?
+            let _ = sql"INSERT INTO saas_items (tenant_id, customer, plan, status, version, created_at) VALUES ($org_id, 'Toshkent Cloud', 'Starter', 'trial', 1, $now)".exec()?
+        }
+    }
+    org_id
+}
+
+pub fn query_saas_items_page(
+    search_q: str,
+    sort_col: str,
+    limit: i64,
+    offset: i64,
+) -> Vec<SaasItemRow> needs { sql.Db, heme_data.TenantScope } fails { sql.Error } {
+    let tid = heme_data.TenantScope.tenant_id()
+    let trimmed = search_q.trim()
+    let lim = if limit <= 0 { 25 } else if limit > 1000 { 1000 } else { limit }
+    let off = if offset < 0 { 0 } else { offset }
+    if trimmed.len() == 0u64 {
+        if sort_col == "customer" {
+            return sql"SELECT id, customer, plan, status, version FROM saas_items WHERE tenant_id = $tid ORDER BY customer ASC, id DESC LIMIT $lim OFFSET $off".query_as<SaasItemRow>()?
+        }
+        if sort_col == "plan" {
+            return sql"SELECT id, customer, plan, status, version FROM saas_items WHERE tenant_id = $tid ORDER BY plan ASC, id DESC LIMIT $lim OFFSET $off".query_as<SaasItemRow>()?
+        }
+        if sort_col == "status" {
+            return sql"SELECT id, customer, plan, status, version FROM saas_items WHERE tenant_id = $tid ORDER BY status ASC, id DESC LIMIT $lim OFFSET $off".query_as<SaasItemRow>()?
+        }
+        return sql"SELECT id, customer, plan, status, version FROM saas_items WHERE tenant_id = $tid ORDER BY id DESC LIMIT $lim OFFSET $off".query_as<SaasItemRow>()?
+    }
+    let pat = "%${escape_like_pattern(trimmed)}%"
+    if sort_col == "customer" {
+        return sql"SELECT id, customer, plan, status, version FROM saas_items WHERE tenant_id = $tid AND (customer LIKE $pat ESCAPE '\\' OR plan LIKE $pat ESCAPE '\\' OR status LIKE $pat ESCAPE '\\') ORDER BY customer ASC, id DESC LIMIT $lim OFFSET $off".query_as<SaasItemRow>()?
+    }
+    if sort_col == "plan" {
+        return sql"SELECT id, customer, plan, status, version FROM saas_items WHERE tenant_id = $tid AND (customer LIKE $pat ESCAPE '\\' OR plan LIKE $pat ESCAPE '\\' OR status LIKE $pat ESCAPE '\\') ORDER BY plan ASC, id DESC LIMIT $lim OFFSET $off".query_as<SaasItemRow>()?
+    }
+    if sort_col == "status" {
+        return sql"SELECT id, customer, plan, status, version FROM saas_items WHERE tenant_id = $tid AND (customer LIKE $pat ESCAPE '\\' OR plan LIKE $pat ESCAPE '\\' OR status LIKE $pat ESCAPE '\\') ORDER BY status ASC, id DESC LIMIT $lim OFFSET $off".query_as<SaasItemRow>()?
+    }
+    sql"SELECT id, customer, plan, status, version FROM saas_items WHERE tenant_id = $tid AND (customer LIKE $pat ESCAPE '\\' OR plan LIKE $pat ESCAPE '\\' OR status LIKE $pat ESCAPE '\\') ORDER BY id DESC LIMIT $lim OFFSET $off".query_as<SaasItemRow>()?
+}
+
+pub fn query_saas_items(search_q: str, sort_col: str) -> Vec<SaasItemRow> needs { sql.Db, heme_data.TenantScope } fails { sql.Error } {
+    query_saas_items_page(search_q, sort_col, 1000, 0)?
+}
+
+fn rows_as_matrix(items: [SaasItemRow]) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = Vec.new()
+    for it in items {
+        out.push(["${it.id}", it.customer.clone(), it.plan.clone(), it.status.clone()])
+    }
+    out
+}
+
+fn require_auth_session(req: http.Request, cookie_sec: [u8], now: i64) -> Result<heme_auth.SessionInfo, http.Response> needs { sql.Db, heme_data.TenantScope } {
+    let tok = match extract_cookie(req, SESSION_COOKIE_NAME) {
+        .Some(v) => v
+        .None => return .Err(heme_core.problem(401u16, heme_core.ProblemArgs {
+            problem_type: "https://heme.dev/errors/unauthorized",
+            title: "Unauthorized",
+            detail: "Sign in at POST /api/v1/auth/login first",
+            instance: "",
+        })),
+    }
+    let info = heme_auth.verify_session(tok, cookie_sec, SESSION_IDLE_SECS, now) catch {
+        err => {
+            let _ = err
+            return .Err(heme_core.problem(401u16, heme_core.ProblemArgs {
+                problem_type: "https://heme.dev/errors/unauthorized",
+                title: "Unauthorized",
+                detail: "Session expired or invalid",
+                instance: "",
+            }))
+        }
+    }
+    .Ok(info)
+}
+
+fn verify_csrf_request(req: http.Request, body_csrf: str) -> bool {
+    let cookie_csrf = match extract_cookie(req, CSRF_COOKIE_NAME) {
+        .Some(v) => v
+        .None => return false
+    }
+    let submitted = match req.header("X-CSRF-Token") {
+        .Some(h) => h
+        .None => body_csrf.clone()
+    }
+    if cookie_csrf.len() < 16u64 || submitted.len() < 16u64 { return false }
+    heme_admin.guard_csrf(cookie_csrf, submitted) catch {
+        heme_admin.AdminStudioError.InvalidCsrf => { return false }
+        e => { let _ = e; return false }
+    }
+    true
+}
+
+fn set_session_cookies(move resp: http.Response, session_val: str, csrf_val: str) -> http.Response {
+    // `Secure` is omitted for local HTTP (`127.0.0.1:18100`); enable `Secure` behind HTTPS in production.
+    resp.with_added_header("Set-Cookie", "${SESSION_COOKIE_NAME}=${session_val}; HttpOnly; SameSite=Lax; Path=/")
+        .with_added_header("Set-Cookie", "${CSRF_COOKIE_NAME}=${csrf_val}; SameSite=Lax; Path=/")
+}
+
+fn render_home_html(
+    org_count: i64,
+    item_count: i64,
+    job_pending: i64,
+    mail_count: u64,
+    logged_in_email: Option<str>,
+    csp_nonce: str,
+) -> str fails { heme_live.LiveError } {
     let b = html.Buffer.new()
-    b.element("h1", [], "heme SaaS Starter Snapshot (v1.9.0)")
-    b.element("p", [], "Single native Blood binary wiring heme_core, heme_data, heme_auth, heme_admin, heme_live, and heme_ops. Boot-time snapshot rendered from real in-memory SQLite 3.")
+    b.element("h1", [], "heme SaaS Starter (v2.1.0)")
+    b.element("p", [], "Live single-binary Blood server backed by real SQLite 3, Argon2id sessions, CSRF, RBAC, Admin Studio, DEFLATE XLSX, CSV, SQL job queue, Dev Mailbox, and SSE.")
     b.open("ul", [])
-    b.element("li", [], "Organizations seeded: ${org_count}")
-    b.element("li", [], "Pending SQL jobs: ${job_pending}")
-    b.element("li", [], "Outbox messages: ${mail_count}")
+    b.element("li", [], "Organizations: ${org_count}")
+    b.element("li", [("id", "saas-item-count")], "Subscriptions: ${item_count}")
+    b.element("li", [("id", "saas-job-count")], "Pending SQL jobs: ${job_pending}")
+    b.element("li", [("id", "saas-mail-count")], "Outbox messages: ${mail_count}")
     b.close("ul")
-    b.element("div", [("id", "saas-status")], "Snapshot ready")
+    match logged_in_email {
+        .Some(em) => b.element("p", [("id", "auth-state"), ("class", "heme-badge heme-ok")], "Signed in: ${em}")
+        .None => b.element("p", [("id", "auth-state")], "Not signed in")
+    }
+    b.element("div", [("id", "saas-status"), ("class", "heme-badge heme-ok")], "Live SQLite")
     b.open("nav", [])
     b.element("a", [("href", "/admin/items")], "Admin Studio")
     b.text(" | ")
@@ -87,39 +515,38 @@ fn render_home_html(org_count: i64, job_pending: i64, mail_count: u64, csp_nonce
     b.text(" | ")
     b.element("a", [("href", "/metrics")], "Metrics")
     b.close("nav")
+
+    b.element("h2", [], "Auth (Argon2id + HttpOnly Session)")
+    b.open("form", [("id", "auth-form")])
+    b.void_element("input", [("id", "auth-email"), ("type", "email"), ("autocomplete", "email"), ("placeholder", "owner@acme.test"), ("required", "required")])
+    b.text(" ")
+    b.void_element("input", [("id", "auth-pw"), ("type", "password"), ("autocomplete", "current-password"), ("placeholder", "Passphrase (15+ chars)"), ("required", "required")])
+    b.text(" ")
+    b.element("button", [("id", "btn-register"), ("type", "button")], "Register")
+    b.text(" ")
+    b.element("button", [("id", "btn-login"), ("type", "button")], "Login")
+    b.text(" ")
+    b.element("button", [("id", "btn-logout"), ("type", "button")], "Logout")
+    b.close("form")
+    b.element("div", [("id", "auth-msg")], "")
+
+    b.element("h2", [], "Create Subscription Item (CSRF + Auth)")
+    b.open("form", [("id", "item-form")])
+    b.void_element("input", [("id", "item-customer"), ("type", "text"), ("placeholder", "Customer name"), ("required", "required")])
+    b.text(" ")
+    b.void_element("input", [("id", "item-plan"), ("type", "text"), ("placeholder", "Pro"), ("required", "required")])
+    b.text(" ")
+    b.element("button", [("id", "btn-create-item"), ("type", "button")], "Add Item")
+    b.close("form")
+    b.element("div", [("id", "item-msg")], "")
+
+    let js = html.Js.raw_trusted("(function(){function gc(n){var m=document.cookie.match(new RegExp('(?:^|; )'+n+'=([^;]*)'));return m?decodeURIComponent(m[1]):'';}async function post(u,d,c){var h={'Content-Type':'application/json'};if(c)h['X-CSRF-Token']=c;var r=await fetch(u,{method:'POST',headers:h,body:JSON.stringify(d)});var t=await r.text();return {ok:r.ok,status:r.status,text:t};}document.getElementById('btn-register').addEventListener('click',async function(){var res=await post('/api/v1/auth/register',{email:document.getElementById('auth-email').value,password:document.getElementById('auth-pw').value},'');document.getElementById('auth-msg').textContent=res.status+' '+res.text;if(res.ok){document.getElementById('auth-state').textContent='Signed in: '+document.getElementById('auth-email').value;document.getElementById('saas-mail-count').textContent='Outbox messages: '+(parseInt((document.getElementById('saas-mail-count').textContent.split(':')[1]||'0'),10)+1);}});document.getElementById('btn-login').addEventListener('click',async function(){var res=await post('/api/v1/auth/login',{email:document.getElementById('auth-email').value,password:document.getElementById('auth-pw').value},'');document.getElementById('auth-msg').textContent=res.status+' '+res.text;if(res.ok)document.getElementById('auth-state').textContent='Signed in: '+document.getElementById('auth-email').value;});document.getElementById('btn-logout').addEventListener('click',async function(){var res=await post('/api/v1/auth/logout',{},gc('heme_csrf'));document.getElementById('auth-msg').textContent=res.status+' '+res.text;if(res.ok)document.getElementById('auth-state').textContent='Not signed in';});document.getElementById('btn-create-item').addEventListener('click',async function(){var res=await post('/admin/items',{customer:document.getElementById('item-customer').value,plan:document.getElementById('item-plan').value,csrf_token:gc('heme_csrf')},gc('heme_csrf'));document.getElementById('item-msg').textContent=res.status+' '+res.text;if(res.ok){document.getElementById('saas-item-count').textContent='Subscriptions: '+(parseInt((document.getElementById('saas-item-count').textContent.split(':')[1]||'0'),10)+1);document.getElementById('saas-job-count').textContent='Pending SQL jobs: '+(parseInt((document.getElementById('saas-job-count').textContent.split(':')[1]||'0'),10)+1);}});})();")
+    b.script(js, html.Attrs.new().set("nonce", csp_nonce))
     let inner = b.finish_strict() catch { e => { fail .Html(e) } }
     heme_live.render_live_shell("heme SaaS Starter", "/events", inner, csp_nonce)?
 }
 
-service SaasSnapshots {
-    fn home_html() -> str
-    fn sse_snapshot() -> str
-    fn admin_html() -> str
-    fn admin_xlsx() -> Vec<u8>
-    fn admin_csv() -> str
-    fn queues_html() -> str
-    fn mail_html() -> str
-}
-
-layer DemoSaasSnapshots(
-    home: str,
-    sse: str,
-    admin_page: str,
-    xlsx_bytes: Vec<u8>,
-    csv_text: str,
-    queues_page: str,
-    mail_page: str,
-): SaasSnapshots {
-    fn home_html() -> str { home.clone() }
-    fn sse_snapshot() -> str { sse.clone() }
-    fn admin_html() -> str { admin_page.clone() }
-    fn admin_xlsx() -> Vec<u8> { xlsx_bytes.clone() }
-    fn admin_csv() -> str { csv_text.clone() }
-    fn queues_html() -> str { queues_page.clone() }
-    fn mail_html() -> str { mail_page.clone() }
-}
-
-layer SaasHttp: http.App needs { heme_core.HemeRuntime, SaasSnapshots } {
+layer SaasHttp: http.App needs { heme_core.HemeRuntime, sql.Db, heme_data.TenantScope, std.sys.Clock, std.sys.Random, std.sys.Stdio, SaasCtx } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         heme_core.HemeRuntime.register_routes(mut b)?
     }
@@ -130,104 +557,419 @@ layer SaasHttp: http.App needs { heme_core.HemeRuntime, SaasSnapshots } {
             .Some(r) => return heme_core.HemeRuntime.finalize(start, move r)
             .None => {}
         }
+        let now = now_unix_secs()
+        let nonce = SaasCtx.csp_nonce()
+        let cookie_sec = SaasCtx.cookie_secret()
+        let tid = heme_data.TenantScope.tenant_id()
         let r = match req.route_id {
-            ROUTE_HOME => http.Response.text(200u16, SaasSnapshots.home_html()).with_content_type("text/html; charset=utf-8")
-            ROUTE_EVENTS => http.Response.text(200u16, SaasSnapshots.sse_snapshot()).with_content_type("text/event-stream; charset=utf-8").with_header("Cache-Control", "no-cache")
-            ROUTE_ADMIN_ITEMS => http.Response.text(200u16, SaasSnapshots.admin_html()).with_content_type("text/html; charset=utf-8")
-            ROUTE_ADMIN_XLSX | ROUTE_ADMIN_EXPORT_XLSX => http.Response.bytes(200u16, SaasSnapshots.admin_xlsx()).with_content_type("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-            ROUTE_ADMIN_EXPORT_CSV => http.Response.text(200u16, SaasSnapshots.admin_csv()).with_content_type("text/csv; charset=utf-8")
-            ROUTE_ADMIN_BULK => heme_core.json_status(501u16, "{\"error\":\"read_only_demo_snapshot\",\"detail\":\"Bulk mutations require a live DB-backed handler\"}")
-            ROUTE_ADMIN_QUEUES => http.Response.text(200u16, SaasSnapshots.queues_html()).with_content_type("text/html; charset=utf-8")
-            ROUTE_DEV_MAIL => http.Response.text(200u16, SaasSnapshots.mail_html()).with_content_type("text/html; charset=utf-8")
-            _ => heme_core.problem(404u16, heme_core.ProblemArgs {
-                problem_type: "https://heme.dev/errors/not-found",
-                title: "Not Found",
-                detail: "Route missing",
-                instance: "",
-            })
+            ROUTE_FAVICON => http.Response.empty(204u16)
+            ROUTE_HOME => {
+                let org_c = sql"SELECT COUNT(*) FROM heme_orgs".scalar<i64>() catch { e => { std.sys.Stdio.eprintln("[heme_saas] org count failed: ${e}"); 0 } }
+                let item_c = sql"SELECT COUNT(*) FROM saas_items WHERE tenant_id = $tid".scalar<i64>() catch { e => { std.sys.Stdio.eprintln("[heme_saas] item count failed: ${e}"); 0 } }
+                let qst_p = (heme_ops.queue_stats("emails") catch {
+                    e => { std.sys.Stdio.eprintln("[heme_saas] queue stats failed: ${e}"); heme_ops.QueueStats { pending: 0, leased: 0, done: 0, dlq: 0 } }
+                }).pending
+                let mail_c_i = sql"SELECT COUNT(*) FROM heme_mail_outbox WHERE tenant_id = $tid".scalar<i64>() catch { e => { std.sys.Stdio.eprintln("[heme_saas] outbox count failed: ${e}"); 0 } }
+                let mail_c = if mail_c_i < 0 { 0u64 } else { mail_c_i.to_u64() }
+                let email_opt: Option<str> = match extract_cookie(req, SESSION_COOKIE_NAME) {
+                    .Some(tok) => {
+                        let sinfo = heme_auth.verify_session(tok, cookie_sec, SESSION_IDLE_SECS, now) catch {
+                            err => {
+                                let _ = err
+                                let anon_doc = render_home_html(org_c, item_c, qst_p, mail_c, .None, nonce) catch {
+                                    re => { std.sys.Stdio.eprintln("[heme_saas] home render failed: ${re}"); return heme_core.HemeRuntime.finalize(start, heme_core.problem(500u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/render", title: "Render Error", detail: "Failed to render home page", instance: "/" })) }
+                                }
+                                return heme_core.HemeRuntime.finalize(start, http.Response.text(200u16, move anon_doc).with_content_type("text/html; charset=utf-8"))
+                            }
+                        }
+                        let uid = sinfo.user_id
+                        sql"SELECT email FROM heme_users WHERE id = $uid AND tenant_id = $tid LIMIT 1".scalar_opt<str>() catch { e => { std.sys.Stdio.eprintln("[heme_saas] user lookup failed: ${e}"); .None } }
+                    }
+                    .None => .None
+                }
+                let doc = render_home_html(org_c, item_c, qst_p, mail_c, email_opt, nonce) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("[heme_saas] home render failed: ${e}")
+                        return heme_core.HemeRuntime.finalize(start, heme_core.problem(500u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/render", title: "Render Error", detail: "Failed to render home page", instance: "/" }))
+                    }
+                }
+                http.Response.text(200u16, move doc).with_content_type("text/html; charset=utf-8")
+            }
+            ROUTE_EVENTS => {
+                let item_c = sql"SELECT COUNT(*) FROM saas_items WHERE tenant_id = $tid".scalar<i64>() catch { e => { std.sys.Stdio.eprintln("[heme_saas] sse item count failed: ${e}"); 0 } }
+                let qst_p = (heme_ops.queue_stats("emails") catch {
+                    e => { std.sys.Stdio.eprintln("[heme_saas] sse queue stats failed: ${e}"); heme_ops.QueueStats { pending: 0, leased: 0, done: 0, dlq: 0 } }
+                }).pending
+                let sse = "retry: 5000\n"
+                let patch_opt: Option<heme_live.LivePatch> = .Some(heme_live.render_live_status_badge("saas-status", "Live SQLite (${item_c} items, ${qst_p} jobs)", true) catch { e => { std.sys.Stdio.eprintln("[heme_saas] badge render failed: ${e}"); heme_live.render_live_toast("ok") } })
+                match patch_opt {
+                    .Some(patch) => {
+                        try {
+                            let frame = heme_live.encode_patch_sse(now.to_u64(), patch)?
+                            if frame.len() > 0u64 { sse.push(frame) }
+                        } catch {
+                            e => { std.sys.Stdio.eprintln("[heme_saas] sse encode failed: ${e}") }
+                        }
+                    }
+                    .None => {}
+                }
+                http.Response.text(200u16, move sse).with_content_type("text/event-stream; charset=utf-8").with_header("Cache-Control", "no-cache")
+            }
+            ROUTE_REGISTER => {
+                let body = match parse_body_str(req) {
+                    .Ok(s) => s
+                    .Err(er) => return heme_core.HemeRuntime.finalize(start, move er)
+                }
+                let creds = std.json.decode<AuthCreds>(body) catch {
+                    std.json.Bad { .. } => return heme_core.HemeRuntime.finalize(start, heme_core.problem(400u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/bad-json", title: "Bad Request", detail: "Expected JSON {email, password}", instance: "/api/v1/auth/register" }))
+                }
+                let user = heme_auth.register_user(heme_auth.RegisterArgs {
+                    email: creds.email,
+                    password: creds.password,
+                    role: "member",
+                    policy: PasswordPolicy.nist(),
+                    kdf_cfg: Argon2idConfig.owasp_19m(),
+                    now_secs: now,
+                }) catch {
+                    err => { let _ = err; return heme_core.HemeRuntime.finalize(start, heme_core.problem(422u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/register", title: "Registration Failed", detail: "Invalid email, duplicate account, or weak passphrase (min 15 chars, NIST SP 800-63B)", instance: "/api/v1/auth/register" })) }
+                }
+                let uid = user.id
+                let assigned_role = sql.tx_write(|mut tx: sql.Tx| -> str {
+                    let admins = tx.scalar<i64>(sql"SELECT COUNT(*) FROM heme_memberships WHERE tenant_id = $tid AND role = 'admin'")?
+                    if admins == 0 {
+                        let _ = tx.exec(sql"UPDATE heme_memberships SET role = 'admin' WHERE tenant_id = $tid AND user_id = $uid")?
+                        "admin"
+                    } else {
+                        "member"
+                    }
+                }) catch {
+                    e => { std.sys.Stdio.eprintln("[heme_saas] role bootstrap failed: ${e}"); "member" }
+                }
+                let sess = heme_auth.create_session(user.id, cookie_sec, SESSION_TTL_SECS, "heme-saas", now) catch {
+                    e => { std.sys.Stdio.eprintln("[heme_saas] create_session failed: ${e}"); return heme_core.HemeRuntime.finalize(start, heme_core.problem(500u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/session", title: "Session Error", detail: "Failed to create session", instance: "/api/v1/auth/register" })) }
+                }
+                let csrf = hex_random_token(16u64) catch { e => { std.sys.Stdio.eprintln("[heme_saas] rng failed: ${e}"); return heme_core.HemeRuntime.finalize(start, heme_core.problem(500u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/rng", title: "RNG Error", detail: "Failed to generate CSRF token", instance: "/api/v1/auth/register" })) } }
+                let mctx = Context.new()
+                mctx.set_str("name", user.email)
+                let _ = heme_ops.enqueue_mail(heme_ops.MailArgs {
+                    to_addr: user.email.clone(),
+                    subject: "Welcome to Acme",
+                    html_tpl: "<p>Welcome {{ name }}</p>",
+                    text_tpl: "Welcome {{ name }}",
+                    now_secs: now,
+                }, mctx) catch { e => { std.sys.Stdio.eprintln("[heme_saas] welcome mail failed: ${e}"); 0 } }
+                set_session_cookies(
+                    heme_core.json_status(201u16, "{\"user_id\":${user.id},\"email\":\"${esc_json_s(user.email)}\",\"role\":\"${assigned_role}\"}"),
+                    sess.cookie_value,
+                    csrf,
+                )
+            }
+            ROUTE_LOGIN => {
+                let body = match parse_body_str(req) {
+                    .Ok(s) => s
+                    .Err(er) => return heme_core.HemeRuntime.finalize(start, move er)
+                }
+                let creds = std.json.decode<AuthCreds>(body) catch {
+                    std.json.Bad { .. } => return heme_core.HemeRuntime.finalize(start, heme_core.problem(400u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/bad-json", title: "Bad Request", detail: "Expected JSON {email, password}", instance: "/api/v1/auth/login" }))
+                }
+                let out = heme_auth.authenticate_password(creds.email, creds.password, Argon2idConfig.owasp_19m(), now) catch {
+                    err => { let _ = err; return heme_core.HemeRuntime.finalize(start, heme_core.problem(401u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/invalid-credentials", title: "Unauthorized", detail: "Invalid email or password", instance: "/api/v1/auth/login" })) }
+                }
+                let sess = heme_auth.create_session(out.user.id, cookie_sec, SESSION_TTL_SECS, "heme-saas", now) catch {
+                    e => { std.sys.Stdio.eprintln("[heme_saas] create_session failed: ${e}"); return heme_core.HemeRuntime.finalize(start, heme_core.problem(500u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/session", title: "Session Error", detail: "Failed to create session", instance: "/api/v1/auth/login" })) }
+                }
+                let csrf = hex_random_token(16u64) catch { e => { std.sys.Stdio.eprintln("[heme_saas] rng failed: ${e}"); return heme_core.HemeRuntime.finalize(start, heme_core.problem(500u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/rng", title: "RNG Error", detail: "Failed to generate CSRF token", instance: "/api/v1/auth/login" })) } }
+                set_session_cookies(
+                    heme_core.json_ok("{\"user_id\":${out.user.id},\"email\":\"${esc_json_s(out.user.email)}\"}"),
+                    sess.cookie_value,
+                    csrf,
+                )
+            }
+            ROUTE_LOGOUT => {
+                if !verify_csrf_request(req, "") {
+                    return heme_core.HemeRuntime.finalize(start, heme_core.problem(403u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/csrf", title: "Forbidden", detail: "Invalid CSRF token", instance: "/api/v1/auth/logout" }))
+                }
+                match extract_cookie(req, SESSION_COOKIE_NAME) {
+                    .Some(tok) => {
+                        try {
+                            heme_auth.revoke_session(tok, cookie_sec, now)?
+                        } catch {
+                            e => { std.sys.Stdio.eprintln("[heme_saas] revoke_session failed: ${e}") }
+                        }
+                    }
+                    .None => {}
+                }
+                heme_core.json_ok("{\"ok\":true}")
+                    .with_added_header("Set-Cookie", "${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
+                    .with_added_header("Set-Cookie", "${CSRF_COOKIE_NAME}=; SameSite=Lax; Path=/; Max-Age=0")
+            }
+            ROUTE_ME => {
+                let info = match require_auth_session(req, cookie_sec, now) {
+                    .Ok(i) => i
+                    .Err(er) => return heme_core.HemeRuntime.finalize(start, move er)
+                }
+                let uid = info.user_id
+                let email = sql"SELECT email FROM heme_users WHERE id = $uid AND tenant_id = $tid LIMIT 1".scalar_opt<str>() catch { e => { std.sys.Stdio.eprintln("[heme_saas] me lookup failed: ${e}"); .None } }
+                let em_s = match email { .Some(e) => e, .None => "" }
+                heme_core.json_ok("{\"user_id\":${uid},\"tenant_id\":${tid},\"email\":\"${esc_json_s(em_s)}\"}")
+            }
+            ROUTE_ADMIN_ITEMS => {
+                let info = match require_auth_session(req, cookie_sec, now) {
+                    .Ok(i) => i
+                    .Err(er) => return heme_core.HemeRuntime.finalize(start, move er)
+                }
+                heme_auth.require_member_permission(rbac_policy(), info.user_id, "admin:items:read") catch {
+                    err => { let _ = err; return heme_core.HemeRuntime.finalize(start, heme_core.problem(403u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/forbidden", title: "Forbidden", detail: "Missing admin:items:read", instance: "/admin/items" })) }
+                }
+                let q = match query_param(req, "q") { .Some(v) => v, .None => "" }
+                let sort = match query_param(req, "sort") { .Some(v) => v, .None => "id" }
+                let page_num = match query_param(req, "page") {
+                    .Some(ps) => match parse_pos_u64(ps) {
+                        .Some(p) => {
+                            if p > 10_000u64 {
+                                return heme_core.HemeRuntime.finalize(start, heme_core.problem(400u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/bad-page", title: "Bad Request", detail: "Page number must be between 1 and 10000", instance: "/admin/items" }))
+                            }
+                            p
+                        }
+                        .None => {
+                            return heme_core.HemeRuntime.finalize(start, heme_core.problem(400u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/bad-page", title: "Bad Request", detail: "Page number must be between 1 and 10000", instance: "/admin/items" }))
+                        }
+                    }
+                    .None => 1u64
+                }
+                let page_size: i64 = 25
+                let offset = if page_num <= 1u64 { 0 } else { (page_num - 1u64).to_i64() * page_size }
+                let fetched = query_saas_items_page(q, sort, page_size + 1, offset) catch { e => { std.sys.Stdio.eprintln("[heme_saas] query items failed: ${e}"); Vec.new<SaasItemRow>() } }
+                let has_next = fetched.len() > page_size.to_u64()
+                let items: Vec<SaasItemRow> = Vec.new()
+                let keep_n = if has_next { page_size.to_u64() } else { fetched.len() }
+                for i in 0u64..keep_n {
+                    items.push(fetched[i].clone())
+                }
+                let csrf = match extract_cookie(req, CSRF_COOKIE_NAME) {
+                    .Some(v) => if v.len() >= 16u64 { v } else { return heme_core.HemeRuntime.finalize(start, heme_core.problem(403u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/csrf", title: "Forbidden", detail: "Missing CSRF cookie; sign in again", instance: "/admin/items" })) }
+                    .None => return heme_core.HemeRuntime.finalize(start, heme_core.problem(403u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/csrf", title: "Forbidden", detail: "Missing CSRF cookie; sign in again", instance: "/admin/items" }))
+                }
+                let res = demo_items_resource()
+                let rows = rows_as_matrix(items)
+                let doc = heme_admin.render_admin_page(res, rows, heme_admin.AdminPageArgs {
+                    csrf_token: csrf,
+                    search_query: q,
+                    sort_col: sort,
+                    page: page_num,
+                    has_next: has_next,
+                    dark_mode: true,
+                    csp_nonce: nonce,
+                }) catch {
+                    e => { std.sys.Stdio.eprintln("[heme_saas] admin render failed: ${e}"); return heme_core.HemeRuntime.finalize(start, heme_core.problem(500u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/admin", title: "Admin Render Error", detail: "Failed to render Admin Studio", instance: "/admin/items" })) }
+                }
+                http.Response.text(200u16, move doc).with_content_type("text/html; charset=utf-8")
+            }
+            ROUTE_ADMIN_ITEMS_CREATE => {
+                let info = match require_auth_session(req, cookie_sec, now) {
+                    .Ok(i) => i
+                    .Err(er) => return heme_core.HemeRuntime.finalize(start, move er)
+                }
+                heme_auth.require_member_permission(rbac_policy(), info.user_id, "admin:items:write") catch {
+                    err => { let _ = err; return heme_core.HemeRuntime.finalize(start, heme_core.problem(403u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/forbidden", title: "Forbidden", detail: "Missing admin:items:write", instance: "/admin/items" })) }
+                }
+                let body = match parse_body_str(req) {
+                    .Ok(s) => s
+                    .Err(er) => return heme_core.HemeRuntime.finalize(start, move er)
+                }
+                let payload = std.json.decode<CreateItemReq>(body) catch {
+                    std.json.Bad { .. } => return heme_core.HemeRuntime.finalize(start, heme_core.problem(400u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/bad-json", title: "Bad Request", detail: "Expected JSON {customer, plan, csrf_token}", instance: "/admin/items" }))
+                }
+                if !verify_csrf_request(req, payload.csrf_token) {
+                    return heme_core.HemeRuntime.finalize(start, heme_core.problem(403u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/csrf", title: "Forbidden", detail: "Invalid CSRF token", instance: "/admin/items" }))
+                }
+                let cust = payload.customer.trim()
+                let plan = payload.plan.trim()
+                if cust.len() == 0u64 || cust.len() > 80u64 || has_ctrl_s(cust) || plan.len() == 0u64 || plan.len() > 40u64 || has_ctrl_s(plan) {
+                    return heme_core.HemeRuntime.finalize(start, heme_core.problem(422u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/validation", title: "Validation Failed", detail: "customer/plan invalid", instance: "/admin/items" }))
+                }
+                let new_id = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+                    let id = tx.scalar<i64>(sql"INSERT INTO saas_items (tenant_id, customer, plan, status, version, created_at) VALUES ($tid, $cust, $plan, 'active', 1, $now) RETURNING id")?
+                    let jpl = "{\"item_id\":${id},\"event\":\"item.created\"}"
+                    let idem: Option<str> = .Some("item-created-${id}")
+                    let _ = tx.exec(sql"INSERT INTO heme_jobs (tenant_id, queue_name, payload, status, priority, attempts, max_attempts, idempotency_key, run_at, created_at, updated_at) VALUES ($tid, 'emails', $jpl, 'pending', 5, 0, 3, $idem, $now, $now, $now)")?
+                    id
+                }) catch {
+                    e => { std.sys.Stdio.eprintln("[heme_saas] item+job tx failed: ${e}"); return heme_core.HemeRuntime.finalize(start, heme_core.problem(500u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/db", title: "DB Error", detail: "Atomic insert failed", instance: "/admin/items" })) }
+                }
+                heme_core.json_status(201u16, "{\"id\":${new_id},\"customer\":\"${esc_json_s(cust)}\",\"plan\":\"${esc_json_s(plan)}\",\"status\":\"active\"}")
+            }
+            ROUTE_ADMIN_BULK => {
+                let info = match require_auth_session(req, cookie_sec, now) {
+                    .Ok(i) => i
+                    .Err(er) => return heme_core.HemeRuntime.finalize(start, move er)
+                }
+                heme_auth.require_member_permission(rbac_policy(), info.user_id, "admin:items:write") catch {
+                    err => { let _ = err; return heme_core.HemeRuntime.finalize(start, heme_core.problem(403u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/forbidden", title: "Forbidden", detail: "Missing admin:items:write", instance: "/admin/items/bulk" })) }
+                }
+                let body = match parse_body_str(req) {
+                    .Ok(s) => s
+                    .Err(er) => return heme_core.HemeRuntime.finalize(start, move er)
+                }
+                let is_form = is_form_urlencoded(req)
+                let bulk = if is_form {
+                    match parse_bulk_form(body) {
+                        .Ok(b) => b
+                        .Err(msg) => return heme_core.HemeRuntime.finalize(start, heme_core.problem(400u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/bad-form", title: "Bad Request", detail: msg, instance: "/admin/items/bulk" }))
+                    }
+                } else {
+                    std.json.decode<BulkItemReq>(body) catch {
+                        std.json.Bad { .. } => return heme_core.HemeRuntime.finalize(start, heme_core.problem(400u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/bad-json", title: "Bad Request", detail: "Expected JSON {action, ids, csrf_token} or form-urlencoded", instance: "/admin/items/bulk" }))
+                    }
+                }
+                if !verify_csrf_request(req, bulk.csrf_token) {
+                    return heme_core.HemeRuntime.finalize(start, heme_core.problem(403u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/csrf", title: "Forbidden", detail: "Invalid CSRF token", instance: "/admin/items/bulk" }))
+                }
+                let unique_ids = dedup_positive_ids(bulk.ids)
+                if unique_ids.len() > 100u64 {
+                    return heme_core.HemeRuntime.finalize(start, heme_core.problem(400u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/too-many-ids", title: "Bad Request", detail: "At most 100 unique ids per bulk request", instance: "/admin/items/bulk" }))
+                }
+                let target_st = if bulk.action == "pause" { "paused" }
+                    else if bulk.action == "resume" { "active" }
+                    else { return heme_core.HemeRuntime.finalize(start, heme_core.problem(400u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/bad-action", title: "Bad Request", detail: "Allowed actions: pause, resume", instance: "/admin/items/bulk" })) }
+                let updated = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+                    let count: i64 = 0
+                    for item_id in unique_ids {
+                        count += tx.exec(sql"UPDATE saas_items SET status = $target_st, version = version + 1 WHERE id = $item_id AND tenant_id = $tid")?
+                    }
+                    count
+                }) catch {
+                    e => { std.sys.Stdio.eprintln("[heme_saas] bulk tx failed: ${e}"); return heme_core.HemeRuntime.finalize(start, heme_core.problem(500u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/db", title: "DB Error", detail: "Atomic bulk update failed", instance: "/admin/items/bulk" })) }
+                }
+                if is_form {
+                    http.Response.empty(303u16).with_header("Location", "/admin/items")
+                } else {
+                    heme_core.json_ok("{\"action\":\"${esc_json_s(bulk.action)}\",\"updated\":${updated}}")
+                }
+            }
+            ROUTE_ADMIN_XLSX | ROUTE_ADMIN_EXPORT_XLSX => {
+                let info = match require_auth_session(req, cookie_sec, now) {
+                    .Ok(i) => i
+                    .Err(er) => return heme_core.HemeRuntime.finalize(start, move er)
+                }
+                heme_auth.require_member_permission(rbac_policy(), info.user_id, "admin:items:export") catch {
+                    err => { let _ = err; return heme_core.HemeRuntime.finalize(start, heme_core.problem(403u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/forbidden", title: "Forbidden", detail: "Missing admin:items:export", instance: "/admin/items/export.xlsx" })) }
+                }
+                let items = query_saas_items("", "id") catch { e => { std.sys.Stdio.eprintln("[heme_saas] xlsx query failed: ${e}"); Vec.new<SaasItemRow>() } }
+                let bytes = heme_admin.export_resource_xlsx(demo_items_resource(), rows_as_matrix(items)) catch {
+                    e => { std.sys.Stdio.eprintln("[heme_saas] xlsx export failed: ${e}"); return heme_core.HemeRuntime.finalize(start, heme_core.problem(500u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/xlsx", title: "Export Error", detail: "XLSX export failed", instance: "/admin/items/export.xlsx" })) }
+                }
+                http.Response.bytes(200u16, move bytes).with_content_type("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            }
+            ROUTE_ADMIN_EXPORT_CSV => {
+                let info = match require_auth_session(req, cookie_sec, now) {
+                    .Ok(i) => i
+                    .Err(er) => return heme_core.HemeRuntime.finalize(start, move er)
+                }
+                heme_auth.require_member_permission(rbac_policy(), info.user_id, "admin:items:export") catch {
+                    err => { let _ = err; return heme_core.HemeRuntime.finalize(start, heme_core.problem(403u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/forbidden", title: "Forbidden", detail: "Missing admin:items:export", instance: "/admin/items/export.csv" })) }
+                }
+                let items = query_saas_items("", "id") catch { e => { std.sys.Stdio.eprintln("[heme_saas] csv query failed: ${e}"); Vec.new<SaasItemRow>() } }
+                let csv = heme_admin.export_csv(demo_items_resource(), rows_as_matrix(items)) catch {
+                    e => { std.sys.Stdio.eprintln("[heme_saas] csv export failed: ${e}"); return heme_core.HemeRuntime.finalize(start, heme_core.problem(500u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/csv", title: "Export Error", detail: "CSV export failed", instance: "/admin/items/export.csv" })) }
+                }
+                http.Response.text(200u16, move csv).with_content_type("text/csv; charset=utf-8")
+            }
+            ROUTE_ADMIN_QUEUES => {
+                let info = match require_auth_session(req, cookie_sec, now) {
+                    .Ok(i) => i
+                    .Err(er) => return heme_core.HemeRuntime.finalize(start, move er)
+                }
+                heme_auth.require_member_permission(rbac_policy(), info.user_id, "admin:queues:read") catch {
+                    err => { let _ = err; return heme_core.HemeRuntime.finalize(start, heme_core.problem(403u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/forbidden", title: "Forbidden", detail: "Missing admin:queues:read", instance: "/admin/queues" })) }
+                }
+                let st = heme_ops.queue_stats("emails") catch { e => { std.sys.Stdio.eprintln("[heme_saas] queue stats failed: ${e}"); heme_ops.QueueStats { pending: 0, leased: 0, done: 0, dlq: 0 } } }
+                let jobs = heme_ops.list_jobs("emails", .None, 50u64) catch { e => { std.sys.Stdio.eprintln("[heme_saas] list_jobs failed: ${e}"); Vec.new<heme_ops.JobRecord>() } }
+                let dels = heme_ops.list_webhook_deliveries(50u64) catch { e => { std.sys.Stdio.eprintln("[heme_saas] list_webhook_deliveries failed: ${e}"); Vec.new<heme_ops.WebhookDelivery>() } }
+                let doc = heme_ops.render_queues_html(st, jobs, dels, nonce) catch {
+                    e => { std.sys.Stdio.eprintln("[heme_saas] queue monitor render failed: ${e}"); return heme_core.HemeRuntime.finalize(start, heme_core.problem(500u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/queues", title: "Render Error", detail: "Queue monitor failed", instance: "/admin/queues" })) }
+                }
+                http.Response.text(200u16, move doc).with_content_type("text/html; charset=utf-8")
+            }
+            ROUTE_JOBS_CREATE => {
+                let info = match require_auth_session(req, cookie_sec, now) {
+                    .Ok(i) => i
+                    .Err(er) => return heme_core.HemeRuntime.finalize(start, move er)
+                }
+                heme_auth.require_member_permission(rbac_policy(), info.user_id, "jobs:write") catch {
+                    err => { let _ = err; return heme_core.HemeRuntime.finalize(start, heme_core.problem(403u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/forbidden", title: "Forbidden", detail: "Missing jobs:write", instance: "/api/v1/jobs" })) }
+                }
+                let body = match parse_body_str(req) {
+                    .Ok(s) => s
+                    .Err(er) => return heme_core.HemeRuntime.finalize(start, move er)
+                }
+                let jreq = std.json.decode<CreateJobReq>(body) catch {
+                    std.json.Bad { .. } => return heme_core.HemeRuntime.finalize(start, heme_core.problem(400u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/bad-json", title: "Bad Request", detail: "Expected JSON {queue_name, payload, csrf_token}", instance: "/api/v1/jobs" }))
+                }
+                if !verify_csrf_request(req, jreq.csrf_token) {
+                    return heme_core.HemeRuntime.finalize(start, heme_core.problem(403u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/csrf", title: "Forbidden", detail: "Invalid CSRF token", instance: "/api/v1/jobs" }))
+                }
+                let idem_opt: Option<str> = if jreq.idempotency_key.len() > 0u64 { .Some(jreq.idempotency_key) } else { .None }
+                let jid = heme_ops.enqueue_job(heme_ops.EnqueueArgs {
+                    queue_name: jreq.queue_name,
+                    payload: jreq.payload,
+                    priority: 5,
+                    max_attempts: 3,
+                    idempotency_key: idem_opt,
+                    run_at: now,
+                    now_secs: now,
+                }) catch {
+                    err => { let _ = err; return heme_core.HemeRuntime.finalize(start, heme_core.problem(422u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/job", title: "Job Rejected", detail: "Invalid queue name, payload, or idempotency key", instance: "/api/v1/jobs" })) }
+                }
+                heme_core.json_status(201u16, "{\"id\":${jid}}")
+            }
+            ROUTE_DEV_MAIL => {
+                let info = match require_auth_session(req, cookie_sec, now) {
+                    .Ok(i) => i
+                    .Err(er) => return heme_core.HemeRuntime.finalize(start, move er)
+                }
+                heme_auth.require_member_permission(rbac_policy(), info.user_id, "admin:mail:read") catch {
+                    err => { let _ = err; return heme_core.HemeRuntime.finalize(start, heme_core.problem(403u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/forbidden", title: "Forbidden", detail: "Missing admin:mail:read", instance: "/__heme/mail" })) }
+                }
+                let mail_entries = heme_ops.list_outbox(50u64) catch { e => { std.sys.Stdio.eprintln("[heme_saas] list_outbox failed: ${e}"); Vec.new<heme_ops.MailEntry>() } }
+                let doc = heme_ops.render_mailbox_html(mail_entries) catch {
+                    e => { std.sys.Stdio.eprintln("[heme_saas] mailbox render failed: ${e}"); return heme_core.HemeRuntime.finalize(start, heme_core.problem(500u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/mail", title: "Render Error", detail: "Mailbox render failed", instance: "/__heme/mail" })) }
+                }
+                http.Response.text(200u16, move doc).with_content_type("text/html; charset=utf-8")
+            }
+            _ => heme_core.problem(404u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/not-found", title: "Not Found", detail: "Route missing", instance: "" })
         }
         heme_core.HemeRuntime.finalize(start, move r)
     }
 }
 
-pub fn main() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError, http.RouteConflict, sql.Error, heme_core.CoreError, heme_data.DataError, heme_auth.AuthError, heme_admin.AdminStudioError, heme_live.LiveError, heme_ops.OpsError } {
-    let csp_nonce = hex_random_token(16u64)?
-    let csrf_tok = hex_random_token(16u64)?
-    let home = ""
-    let sse = "retry: 30000\n"
-    let admin_page = ""
-    let xlsx_bytes: Vec<u8> = Vec.new()
-    let csv_text = ""
-    let queues_page = ""
-    let mail_page = ""
-    let now: i64 = 1750000000
-    provide { sql.sqlite.Memory } {
-        let migs = all_saas_migrations()?
-        let _ = heme_data.migrate_up(migs)?
-        let org_id = heme_auth.create_org("acme", "Acme Corp", now)?
-        provide { heme_data.FixedTenant(org_id) } {
-            let _ = heme_ops.enqueue_job(heme_ops.EnqueueArgs {
-                queue_name: "emails",
-                payload: "{\"event\":\"welcome\"}",
-                priority: 10,
-                max_attempts: 3,
-                idempotency_key: .Some("welcome-1"),
-                run_at: now,
-                now_secs: now,
-            })?
-            let ctx = Context.new()
-            ctx.set_str("name", "Alice")
-            let _ = heme_ops.enqueue_mail(heme_ops.MailArgs {
-                to_addr: "alice@acme.test",
-                subject: "Welcome to Acme",
-                html_tpl: "<p>Hello {{ name }}</p>",
-                text_tpl: "Hello {{ name }}",
-                now_secs: now,
-            }, ctx)?
-            let st = heme_ops.queue_stats("emails")?
-            let jobs = heme_ops.list_jobs("emails", .None, 20u64)?
-            let dels = heme_ops.list_webhook_deliveries(20u64)?
-            let mail_entries = heme_ops.list_outbox(20u64)?
-            queues_page = heme_ops.render_queues_html(st, jobs, dels, csp_nonce)?
-            mail_page = heme_ops.render_mailbox_html(mail_entries)?
-            home = render_home_html(1, st.pending, mail_entries.len(), csp_nonce)?
-            let hub = heme_live.RealtimeHub.new(8u64)?
-            let _ = hub.publish("public.saas", heme_live.render_live_status_badge("saas-status", "SNAPSHOT OK", true)?)?
-            for ev in hub.events_for_authorized(0u64, 0u64, true, "public.saas", 0u64)? {
-                sse.push(ev.sse_frame)
-            }
-        }
-    }
-    let res = demo_items_resource()
-    let rows = demo_item_rows()
-    admin_page = heme_admin.render_admin_page(res, rows, heme_admin.AdminPageArgs {
-        csrf_token: csrf_tok,
-        search_query: "",
-        sort_col: "id",
-        page: 1u64,
-        has_next: false,
-        dark_mode: true,
-        csp_nonce: csp_nonce.clone(),
-    })?
-    xlsx_bytes = heme_admin.export_resource_xlsx(res, rows)?
-    csv_text = heme_admin.export_csv(res, rows)?
+fn serve_saas(port: u16, csp_nonce: str, cookie_sec: Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, sql.Db } fails { std.sys.IoError, http.RouteConflict, sql.Error, heme_core.CoreError, heme_data.DataError, heme_auth.AuthError, heme_ops.OpsError } {
+    let now = now_unix_secs()
+    let org_id = bootstrap_saas_db(now)?
 
-    let cfg = heme_core.HemeConfig.default("heme SaaS Starter", "1.9.0")
-    cfg.port = 18100u16
-    cfg.server_url = "http://127.0.0.1:18100"
-    cfg.csp_nonce = csp_nonce
-    cfg.rate_per_sec = 50000u64
-    cfg.rate_burst = 50000u64
+    let cfg = heme_core.HemeConfig.default("heme SaaS Starter", "2.1.0")
+    cfg.port = port
+    cfg.server_url = "http://127.0.0.1:${port}"
+    cfg.csp_nonce = csp_nonce.clone()
+    cfg.rate_per_sec = 20u64
+    cfg.rate_burst = 60u64
     let app = heme_core.HemeApp.new(move cfg)?
-    app.route(http.Method.Get, "/", ROUTE_HOME, "saas.home", "SaaS Starter Snapshot Overview", "ui", false)
-    app.route(http.Method.Get, "/events", ROUTE_EVENTS, "saas.events", "SSE Snapshot Stream", "realtime", false)
-    app.route(http.Method.Get, "/admin/items", ROUTE_ADMIN_ITEMS, "admin.items", "Admin Studio Subscriptions", "admin", false)
-    app.route(http.Method.Get, "/admin/items.xlsx", ROUTE_ADMIN_XLSX, "admin.items.xlsx", "Export Subscriptions XLSX", "admin", false)
-    app.route(http.Method.Get, "/admin/items/export.xlsx", ROUTE_ADMIN_EXPORT_XLSX, "admin.items.export.xlsx", "Export Subscriptions XLSX", "admin", false)
-    app.route(http.Method.Get, "/admin/items/export.csv", ROUTE_ADMIN_EXPORT_CSV, "admin.items.export.csv", "Export Subscriptions CSV", "admin", false)
-    app.route(http.Method.Post, "/admin/items/bulk", ROUTE_ADMIN_BULK, "admin.items.bulk", "Bulk Action (Read-Only Demo)", "admin", false)
-    app.route(http.Method.Get, "/admin/queues", ROUTE_ADMIN_QUEUES, "ops.queues", "Queue & Webhook Monitor Snapshot", "ops", false)
-    app.route(http.Method.Get, "/__heme/mail", ROUTE_DEV_MAIL, "ops.mail", "Dev Mailbox Snapshot", "ops", false)
+    app.route(http.Method.Get, "/", ROUTE_HOME, "saas.home", "Live SaaS Overview", "ui", false)
+    app.route(http.Method.Get, "/events", ROUTE_EVENTS, "saas.events", "Live SSE Stream", "realtime", false)
+    app.route(http.Method.Post, "/api/v1/auth/register", ROUTE_REGISTER, "auth.register", "Register Account", "auth", false)
+    app.route(http.Method.Post, "/api/v1/auth/login", ROUTE_LOGIN, "auth.login", "Password Login", "auth", false)
+    app.route(http.Method.Post, "/api/v1/auth/logout", ROUTE_LOGOUT, "auth.logout", "Logout", "auth", false)
+    app.route(http.Method.Get, "/api/v1/me", ROUTE_ME, "auth.me", "Current Session (cookie auth)", "auth", false)
+    app.route(http.Method.Get, "/admin/items", ROUTE_ADMIN_ITEMS, "admin.items", "Admin Studio Subscriptions (cookie auth)", "admin", false)
+    app.route(http.Method.Post, "/admin/items", ROUTE_ADMIN_ITEMS_CREATE, "admin.items.create", "Create Subscription Item (cookie+CSRF auth)", "admin", false)
+    app.route(http.Method.Get, "/admin/items.xlsx", ROUTE_ADMIN_XLSX, "admin.items.xlsx", "Export Subscriptions XLSX (cookie auth)", "admin", false)
+    app.route(http.Method.Get, "/admin/items/export.xlsx", ROUTE_ADMIN_EXPORT_XLSX, "admin.items.export.xlsx", "Export Subscriptions XLSX (cookie auth)", "admin", false)
+    app.route(http.Method.Get, "/admin/items/export.csv", ROUTE_ADMIN_EXPORT_CSV, "admin.items.export.csv", "Export Subscriptions CSV (cookie auth)", "admin", false)
+    app.route(http.Method.Post, "/admin/items/bulk", ROUTE_ADMIN_BULK, "admin.items.bulk", "Bulk Update Subscriptions (cookie+CSRF auth)", "admin", false)
+    app.route(http.Method.Get, "/admin/queues", ROUTE_ADMIN_QUEUES, "ops.queues", "Queue & Webhook Monitor (cookie auth)", "ops", false)
+    app.route(http.Method.Post, "/api/v1/jobs", ROUTE_JOBS_CREATE, "ops.jobs.create", "Enqueue SQL Job (cookie+CSRF auth)", "ops", false)
+    app.route(http.Method.Get, "/__heme/mail", ROUTE_DEV_MAIL, "ops.mail", "Dev Mailbox (cookie auth)", "ops", false)
+    app.route(http.Method.Get, "/favicon.ico", ROUTE_FAVICON, "ui.favicon", "Favicon", "ui", false)
     let _ = app.boot_check() catch {
         err => {
             heme_core.close_heme_app(move app)
@@ -235,12 +977,46 @@ pub fn main() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, 
         }
     }
 
-    std.sys.Stdio.eprintln("heme_saas listening on http://127.0.0.1:18100")
+    std.sys.Stdio.eprintln("heme_saas v2.1.0 listening on http://127.0.0.1:${port}")
     provide {
         heme_core.LiveHemeRuntime(move app),
-        DemoSaasSnapshots(home, sse, admin_page, xlsx_bytes, csv_text, queues_page, mail_page),
+        heme_data.FixedTenant(org_id),
+        LiveSaasCtx(cookie_sec, csp_nonce, port),
         SaasHttp,
     } {
-        http.serve(18100u16)?
+        http.serve(port)?
+    }
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError, http.RouteConflict, sql.Error, heme_core.CoreError, heme_data.DataError, heme_auth.AuthError, heme_ops.OpsError } {
+    let csp_nonce = hex_random_token(16u64)?
+    let cookie_sec: Vec<u8> = match std.sys.Env.var("SAAS_COOKIE_SECRET") {
+        .Some(s) => {
+            let raw: [u8] = s
+            if raw.len() >= 32u64 {
+                raw.to_vec()
+            } else {
+                std.sys.Stdio.eprintln("[heme_saas] WARNING: SAAS_COOKIE_SECRET < 32 bytes; generating ephemeral key")
+                std.sys.Random.bytes(32u64)?
+            }
+        }
+        .None => {
+            std.sys.Stdio.eprintln("[heme_saas] note: SAAS_COOKIE_SECRET unset; using ephemeral session key")
+            std.sys.Random.bytes(32u64)?
+        }
+    }
+    let db_path = match std.sys.Env.var("SAAS_DB") {
+        .Some(p) => if p.len() > 0u64 { p } else { "./heme_saas.db" }
+        .None => "./heme_saas.db"
+    }
+    let port: u16 = 18100u16
+    if db_path == ":memory:" {
+        provide { sql.sqlite.Memory } {
+            serve_saas(port, csp_nonce, cookie_sec)?
+        }
+    } else {
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            serve_saas(port, csp_nonce, cookie_sec)?
+        }
     }
 }

@@ -1,15 +1,20 @@
-// heme v1.9.0 Flagship Showcase 2: `heme_uptime` — self-hosted Uptime Monitor
-// single native Blood binary wiring `heme_core`, `heme_data`, `heme_auth` (TOTP 2FA library API),
-// `heme_live` (`public.status` snapshot + `org.{id}` authorized channel API), and `heme_ops`
-// (SQL alert queue, cron schedule, SSRF-safe signed webhooks, queue monitor UI).
-// Note: This demo HTTP server serves boot-time snapshots rendered from real in-memory SQLite 3
-// (no active background probing or interactive login endpoints are wired in `main()`).
+// heme v2.1.0 Flagship Showcase 2: `heme_uptime` — live interactive self-hosted Uptime Monitor
+// single native Blood binary wiring `heme_core`, `heme_data`, `heme_auth` (TOTP 2FA API),
+// `heme_live` (live SSE patches from SQLite + `org.{id}` channel API), and `heme_ops`
+// (persistent SQL alert queue, cron schedule, SSRF-safe signed webhooks, queue monitor UI).
+// Set `UPTIME_DB` to a file path (default `./heme_uptime.db`) or `:memory:` for ephemeral runs.
 namespace heme_uptime
 
 const ROUTE_DASHBOARD: u32 = 20u32
 const ROUTE_EVENTS: u32 = 21u32
 const ROUTE_MONITORS_JSON: u32 = 22u32
-const ROUTE_QUEUES_UI: u32 = 23u32
+const ROUTE_MONITORS_CREATE: u32 = 23u32
+const ROUTE_MONITOR_CHECK: u32 = 24u32
+const ROUTE_ALERTS_STATS: u32 = 25u32
+const ROUTE_QUEUES_UI: u32 = 26u32
+const ROUTE_FAVICON: u32 = 27u32
+const CSRF_COOKIE_NAME_U: str = "uptime_csrf"
+const MAX_MONITORS_PER_TENANT: i64 = 100
 
 /// Monitor record persisted in SQLite/PostgreSQL.
 @derive(sql.Row, Eq, Show)
@@ -23,6 +28,34 @@ pub struct MonitorRow {
     pub state_seq: i64
     pub last_latency_ms: i64
     pub last_checked_at: i64
+}
+
+/// JSON body for `POST /api/v1/monitors`.
+@derive(std.Json)
+struct CreateMonitorReq {
+    name: str
+    target_url: str
+    max_retries: i64 = 2
+}
+
+/// JSON body for `POST /api/v1/monitors/{id}/check`.
+@derive(std.Json, Copy)
+struct CheckMonitorReq {
+    ok: bool
+    latency_ms: i64 = 0
+}
+
+/// Runtime config service for `heme_uptime`.
+service UptimeCtx {
+    fn csp_nonce() -> str
+    fn webhook_secret() -> Vec<u8>
+    fn webhook_url() -> Option<str>
+}
+
+layer LiveUptimeCtx(nonce: str, wh_sec: Vec<u8>, wh_url: Option<str>): UptimeCtx {
+    fn csp_nonce() -> str { nonce.clone() }
+    fn webhook_secret() -> Vec<u8> { wh_sec.clone() }
+    fn webhook_url() -> Option<str> { wh_url.clone() }
 }
 
 /// Errors returned by `heme_uptime`.
@@ -39,7 +72,13 @@ pub enum UptimeError {
     InvalidTimestamp
     ConcurrentUpdate
     Overflow
+    TooManyMonitors
     MonitorNotFound
+}
+
+fn now_unix_secs() -> i64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { ns / 1_000_000_000 }
 }
 
 fn hex_random_token(byte_count: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
@@ -97,7 +136,61 @@ pub fn uptime_migrations() -> Vec<heme_data.ReversibleMigration> fails { UptimeE
     out
 }
 
-/// Creates a monitor after enforcing control/bidi checks on `name` and SSRF protection on `target_url`.
+fn find_eq_byte_u(s: str) -> Option<u64> {
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == '=' { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+fn extract_cookie_u(req: http.Request, name: str) -> Option<str> {
+    let hdr = match req.header("Cookie") {
+        .Some(v) => v
+        .None => return .None
+    }
+    for p in hdr.split(";") {
+        let t = p.trim()
+        match find_eq_byte_u(t) {
+            .Some(idx) => {
+                let raw: [u8] = t
+                if t[0u64..idx].trim() == name {
+                    return .Some(t[idx + 1u64..raw.len()].trim().clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+fn is_json_content_type_u(req: http.Request) -> bool {
+    let ct = match req.header("Content-Type") {
+        .Some(v) => v
+        .None => return false
+    }
+    let parts = ct.split(";")
+    if parts.len() == 0u64 { return false }
+    parts[0u64].trim().eq_ignore_ascii_case("application/json")
+}
+
+fn verify_csrf_u(req: http.Request) -> bool {
+    let cookie_val = match extract_cookie_u(req, CSRF_COOKIE_NAME_U) {
+        .Some(v) => v
+        .None => return false
+    }
+    let header_val = match req.header("X-CSRF-Token") {
+        .Some(v) => v.trim().clone()
+        .None => return false
+    }
+    if cookie_val.len() < 16u64 || header_val.len() < 16u64 { return false }
+    std.crypto.ct_eq(cookie_val, header_val)
+}
+
+/// Creates a monitor after enforcing control/bidi checks on `name`, SSRF protection on `target_url`,
+/// and a per-tenant cap (`MAX_MONITORS_PER_TENANT`) atomically inside `sql.tx_write`.
 pub fn create_monitor(
     name: str,
     target_url: str,
@@ -110,8 +203,21 @@ pub fn create_monitor(
     if max_retries <= 0 || max_retries > 10 { fail .InvalidRetries }
     if now_secs < 0 { fail .InvalidTimestamp }
     if !heme_ops.is_safe_webhook_url(target_url, false) { fail .UnsafeTargetUrl }
-    sql"INSERT INTO uptime_monitors (tenant_id, name, target_url, status, consecutive_fails, max_retries, state_seq, last_latency_ms, last_checked_at, created_at) VALUES ($tid, $name, $target_url, 'up', 0, $max_retries, 0, 0, $now_secs, $now_secs) RETURNING id".scalar<i64>() catch {
-        e => { fail .Sql(e) }
+    let biz_err: Option<UptimeError> = .None
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let count = tx.scalar<i64>(sql"SELECT COUNT(*) FROM uptime_monitors WHERE tenant_id = $tid")?
+        if count >= MAX_MONITORS_PER_TENANT {
+            biz_err = .Some(.TooManyMonitors)
+            fail sql.Error.Transaction
+        }
+        tx.scalar<i64>(sql"INSERT INTO uptime_monitors (tenant_id, name, target_url, status, consecutive_fails, max_retries, state_seq, last_latency_ms, last_checked_at, created_at) VALUES ($tid, $name, $target_url, 'up', 0, $max_retries, 0, 0, $now_secs, $now_secs) RETURNING id")?
+    }) catch {
+        e => {
+            match biz_err {
+                .Some(ue) => { fail ue }
+                .None => { fail .Sql(e) }
+            }
+        }
     }
 }
 
@@ -214,9 +320,29 @@ pub fn record_probe(
 
 fn render_dashboard_html(monitors: [MonitorRow], alert_pending: i64, csp_nonce: str) -> str fails { UptimeError } {
     let b = html.Buffer.new()
-    b.element("h1", [], "heme Uptime Monitor Snapshot (v1.9.0)")
-    b.element("p", [], "Boot-time snapshot rendered from real in-memory SQLite 3 (SSRF-guarded webhooks and alert queue; no active background probing in this demo binary).")
-    b.element("p", [], "Queued alert jobs: ${alert_pending}")
+    b.element("h1", [], "heme Uptime Monitor (v2.1.0)")
+    b.element("p", [], "Live single-binary Blood server backed by real SQLite 3, atomic CAS state transitions, SSRF-guarded webhooks, alert queue, and live SSE patches.")
+    b.open("nav", [])
+    b.element("a", [("href", "/admin/queues")], "Alert Queue Monitor")
+    b.text(" | ")
+    b.element("a", [("href", "/api/v1/monitors")], "Monitors JSON")
+    b.text(" | ")
+    b.element("a", [("href", "/docs")], "OpenAPI Docs")
+    b.text(" | ")
+    b.element("a", [("href", "/metrics")], "Metrics")
+    b.close("nav")
+    b.element("p", [("id", "alert-count")], "Queued alert jobs: ${alert_pending}")
+
+    b.element("h2", [], "Add Monitor (SSRF-guarded HTTPS)")
+    b.open("form", [("id", "mon-form")])
+    b.void_element("input", [("id", "mon-name"), ("type", "text"), ("placeholder", "Billing API"), ("required", "required")])
+    b.text(" ")
+    b.void_element("input", [("id", "mon-url"), ("type", "url"), ("placeholder", "https://billing.example.com/healthz"), ("required", "required")])
+    b.text(" ")
+    b.element("button", [("id", "btn-add-mon"), ("type", "button")], "Add Monitor")
+    b.close("form")
+    b.element("div", [("id", "mon-msg")], "")
+
     b.open("table", [])
     b.open("thead", [])
     b.open("tr", [])
@@ -224,6 +350,7 @@ fn render_dashboard_html(monitors: [MonitorRow], alert_pending: i64, csp_nonce: 
     b.element("th", [], "Endpoint")
     b.element("th", [], "Status")
     b.element("th", [], "Latency")
+    b.element("th", [], "Check")
     b.close("tr")
     b.close("thead")
     b.open("tbody", [("id", "monitors-body")])
@@ -236,10 +363,18 @@ fn render_dashboard_html(monitors: [MonitorRow], alert_pending: i64, csp_nonce: 
         b.element("span", [("id", "mon-${m.id}"), ("class", cls)], m.status)
         b.close("td")
         b.element("td", [], "${m.last_latency_ms} ms")
+        b.open("td", [])
+        b.element("button", [("type", "button"), ("data-mon-id", "${m.id}"), ("data-ok", "true"), ("class", "chk-btn")], "Pass")
+        b.text(" ")
+        b.element("button", [("type", "button"), ("data-mon-id", "${m.id}"), ("data-ok", "false"), ("class", "chk-btn")], "Fail")
+        b.close("td")
         b.close("tr")
     }
     b.close("tbody")
     b.close("table")
+
+    let js = html.Js.raw_trusted("(function(){function gc(n){var m=document.cookie.match(new RegExp('(?:^|; )'+n+'=([^;]*)'));return m?decodeURIComponent(m[1]):'';}document.getElementById('btn-add-mon').addEventListener('click',async function(){var n=document.getElementById('mon-name').value;var u=document.getElementById('mon-url').value;var r=await fetch('/api/v1/monitors',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':gc('uptime_csrf')},body:JSON.stringify({name:n,target_url:u,max_retries:2})});var t=await r.text();document.getElementById('mon-msg').textContent=r.status+' '+t;if(r.ok)location.reload();});document.querySelectorAll('.chk-btn').forEach(function(btn){btn.addEventListener('click',async function(){var id=btn.getAttribute('data-mon-id');var ok=btn.getAttribute('data-ok')==='true';var r=await fetch('/api/v1/monitors/'+id+'/check',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':gc('uptime_csrf')},body:JSON.stringify({ok:ok,latency_ms:ok?22:0})});var t=await r.text();document.getElementById('mon-msg').textContent=r.status+' '+t;if(r.ok){var d=JSON.parse(t);var b=document.getElementById('mon-'+id);if(b){b.textContent=d.status;b.className=d.status==='up'?'heme-badge heme-ok':'heme-badge heme-err';}var sr=await fetch('/api/v1/alerts/stats');if(sr.ok){var s=await sr.json();document.getElementById('alert-count').textContent='Queued alert jobs: '+s.pending;}}});});})();")
+    b.script(js, html.Attrs.new().set("nonce", csp_nonce))
     let inner = b.finish_strict() catch { e => { fail .Live(.Html(e)) } }
     heme_live.render_live_shell("heme Uptime Monitor", "/events", inner, csp_nonce) catch {
         e => { fail .Live(e) }
@@ -279,32 +414,47 @@ fn render_monitors_json(monitors: [MonitorRow]) -> str {
     for i in 0u64..monitors.len() {
         if i > 0u64 { out.push(",") }
         let m = monitors[i]
-        out.push("{\"id\":${m.id},\"name\":\"${esc_uptime_json(m.name)}\",\"url\":\"${esc_uptime_json(m.target_url)}\",\"status\":\"${esc_uptime_json(m.status)}\",\"latency_ms\":${m.last_latency_ms}}")
+        out.push("{\"id\":${m.id},\"name\":\"${esc_uptime_json(m.name)}\",\"url\":\"${esc_uptime_json(m.target_url)}\",\"status\":\"${esc_uptime_json(m.status)}\",\"latency_ms\":${m.last_latency_ms},\"state_seq\":${m.state_seq}}")
     }
     out.push("]}")
     out
 }
 
-service UptimeSnapshots {
-    fn dashboard_html() -> str
-    fn sse_snapshot() -> str
-    fn monitors_json() -> str
-    fn queues_html() -> str
+fn parse_body_str_u(req: http.Request) -> Result<str, http.Response> {
+    let raw = req.body_bytes()
+    if raw.len() > 65_536u64 {
+        return .Err(heme_core.problem(413u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/payload-too-large", title: "Payload Too Large", detail: "Request body exceeds 64 KiB", instance: "" }))
+    }
+    let s = std.text.from_utf8(raw.to_vec()) catch {
+        std.Malformed { .. } => {
+            return .Err(heme_core.problem(400u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/bad-encoding", title: "Bad Request", detail: "Request body must be valid UTF-8", instance: "" }))
+        }
+    }
+    .Ok(s)
 }
 
-layer DemoUptimeSnapshots(
-    dash: str,
-    sse: str,
-    mjson: str,
-    qhtml: str,
-): UptimeSnapshots {
-    fn dashboard_html() -> str { dash.clone() }
-    fn sse_snapshot() -> str { sse.clone() }
-    fn monitors_json() -> str { mjson.clone() }
-    fn queues_html() -> str { qhtml.clone() }
+fn bootstrap_uptime_db(now: i64, wh_sec: [u8], wh_url: Option<str>) -> i64 needs { sql.Db } fails { UptimeError, heme_data.DataError, heme_auth.AuthError, sql.Error } {
+    let migs = uptime_migrations()?
+    let _ = heme_data.migrate_up(migs)?
+    let existing = sql"SELECT id FROM heme_orgs WHERE slug = 'ops-demo' LIMIT 1".scalar_opt<i64>()?
+    let org_id = match existing {
+        .Some(id) => id
+        .None => heme_auth.create_org("ops-demo", "Ops Demo", now)?
+    }
+    provide { heme_data.FixedTenant(org_id) } {
+        let count = sql"SELECT COUNT(*) FROM uptime_monitors WHERE tenant_id = $org_id".scalar<i64>()?
+        if count == 0 {
+            let m1 = create_monitor("Primary API", "https://api.example.com/healthz", 2, now)?
+            let m2 = create_monitor("Docs Site", "https://docs.example.com/", 2, now)?
+            let _ = record_probe(m1, true, 18, now, .None, wh_sec)?
+            let _ = record_probe(m2, false, 0, now, wh_url, wh_sec)?
+            let _ = record_probe(m2, false, 0, now, wh_url, wh_sec)?
+        }
+    }
+    org_id
 }
 
-layer UptimeHttp: http.App needs { heme_core.HemeRuntime, UptimeSnapshots } {
+layer UptimeHttp: http.App needs { heme_core.HemeRuntime, sql.Db, heme_data.TenantScope, std.sys.Clock, std.sys.Random, std.sys.Stdio, UptimeCtx } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         heme_core.HemeRuntime.register_routes(mut b)?
     }
@@ -315,68 +465,134 @@ layer UptimeHttp: http.App needs { heme_core.HemeRuntime, UptimeSnapshots } {
             .Some(r) => return heme_core.HemeRuntime.finalize(start, move r)
             .None => {}
         }
+        let now = now_unix_secs()
+        let nonce = UptimeCtx.csp_nonce()
+        let wh_sec = UptimeCtx.webhook_secret()
+        let wh_url = UptimeCtx.webhook_url()
         let r = match req.route_id {
-            ROUTE_DASHBOARD => http.Response.text(200u16, UptimeSnapshots.dashboard_html()).with_content_type("text/html; charset=utf-8")
-            ROUTE_EVENTS => http.Response.text(200u16, UptimeSnapshots.sse_snapshot()).with_content_type("text/event-stream; charset=utf-8").with_header("Cache-Control", "no-cache")
-            ROUTE_MONITORS_JSON => heme_core.json_ok(UptimeSnapshots.monitors_json())
-            ROUTE_QUEUES_UI => http.Response.text(200u16, UptimeSnapshots.queues_html()).with_content_type("text/html; charset=utf-8")
-            _ => heme_core.problem(404u16, heme_core.ProblemArgs {
-                problem_type: "https://heme.dev/errors/not-found",
-                title: "Not Found",
-                detail: "Route missing",
-                instance: "",
-            })
+            ROUTE_FAVICON => http.Response.empty(204u16)
+            ROUTE_DASHBOARD => {
+                let mons = list_monitors() catch { e => { std.sys.Stdio.eprintln("[heme_uptime] list_monitors failed: ${e}"); Vec.new<MonitorRow>() } }
+                let qst_p = (heme_ops.queue_stats("alerts") catch {
+                    e => { std.sys.Stdio.eprintln("[heme_uptime] queue_stats failed: ${e}"); heme_ops.QueueStats { pending: 0, leased: 0, done: 0, dlq: 0 } }
+                }).pending
+                let doc = render_dashboard_html(mons, qst_p, nonce) catch {
+                    e => { std.sys.Stdio.eprintln("[heme_uptime] dashboard render failed: ${e}"); return heme_core.HemeRuntime.finalize(start, heme_core.problem(500u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/render", title: "Render Error", detail: "Dashboard render failed", instance: "/" })) }
+                }
+                let csrf_tok = match extract_cookie_u(req, CSRF_COOKIE_NAME_U) {
+                    .Some(v) => if v.len() >= 16u64 { v } else { hex_random_token(16u64) catch { e => { std.sys.Stdio.eprintln("[heme_uptime] rng failed: ${e}"); return heme_core.HemeRuntime.finalize(start, heme_core.problem(500u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/rng", title: "RNG Error", detail: "CSRF generation failed", instance: "/" })) } } }
+                    .None => hex_random_token(16u64) catch { e => { std.sys.Stdio.eprintln("[heme_uptime] rng failed: ${e}"); return heme_core.HemeRuntime.finalize(start, heme_core.problem(500u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/rng", title: "RNG Error", detail: "CSRF generation failed", instance: "/" })) } }
+                }
+                // Local operator demo on 127.0.0.1:18101; enable `Secure` behind HTTPS and put behind reverse-proxy auth.
+                http.Response.text(200u16, move doc)
+                    .with_content_type("text/html; charset=utf-8")
+                    .with_added_header("Set-Cookie", "${CSRF_COOKIE_NAME_U}=${csrf_tok}; SameSite=Lax; Path=/")
+            }
+            ROUTE_EVENTS => {
+                let mons = list_monitors() catch { e => { std.sys.Stdio.eprintln("[heme_uptime] sse list_monitors failed: ${e}"); Vec.new<MonitorRow>() } }
+                let sse = "retry: 3000\n"
+                for m in mons {
+                    let patch = heme_live.render_live_status_badge("mon-${m.id}", m.status, m.status == "up") catch { e => { std.sys.Stdio.eprintln("[heme_uptime] badge render failed: ${e}"); heme_live.render_live_toast("ok") } }
+                    let seq = if m.state_seq > 0 { m.state_seq.to_u64() } else { 1u64 }
+                    try {
+                        let frame = heme_live.encode_patch_sse(seq, patch)?
+                        if frame.len() > 0u64 { sse.push(frame) }
+                    } catch {
+                        e => { std.sys.Stdio.eprintln("[heme_uptime] sse encode failed: ${e}") }
+                    }
+                }
+                http.Response.text(200u16, move sse).with_content_type("text/event-stream; charset=utf-8").with_header("Cache-Control", "no-cache")
+            }
+            ROUTE_MONITORS_JSON => {
+                let mons = list_monitors() catch { e => { std.sys.Stdio.eprintln("[heme_uptime] json list_monitors failed: ${e}"); Vec.new<MonitorRow>() } }
+                heme_core.json_ok(render_monitors_json(mons))
+            }
+            ROUTE_MONITORS_CREATE => {
+                if !is_json_content_type_u(req) {
+                    return heme_core.HemeRuntime.finalize(start, heme_core.problem(415u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/unsupported-media-type", title: "Unsupported Media Type", detail: "Content-Type must be application/json", instance: "/api/v1/monitors" }))
+                }
+                if !verify_csrf_u(req) {
+                    return heme_core.HemeRuntime.finalize(start, heme_core.problem(403u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/csrf", title: "Forbidden", detail: "Missing or invalid X-CSRF-Token", instance: "/api/v1/monitors" }))
+                }
+                let body = match parse_body_str_u(req) {
+                    .Ok(s) => s
+                    .Err(er) => return heme_core.HemeRuntime.finalize(start, move er)
+                }
+                let req_m = std.json.decode<CreateMonitorReq>(body) catch {
+                    std.json.Bad { .. } => return heme_core.HemeRuntime.finalize(start, heme_core.problem(400u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/bad-json", title: "Bad Request", detail: "Expected JSON {name, target_url, max_retries}", instance: "/api/v1/monitors" }))
+                }
+                let mid = create_monitor(req_m.name, req_m.target_url, req_m.max_retries, now) catch {
+                    UptimeError.TooManyMonitors => return heme_core.HemeRuntime.finalize(start, heme_core.problem(429u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/limit", title: "Limit Reached", detail: "Maximum 100 monitors per tenant", instance: "/api/v1/monitors" }))
+                    err => { let _ = err; return heme_core.HemeRuntime.finalize(start, heme_core.problem(422u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/monitor", title: "Invalid Monitor", detail: "Name invalid, max_retries out of 1..=10, or target_url blocked by SSRF guard", instance: "/api/v1/monitors" })) }
+                }
+                heme_core.json_status(201u16, "{\"id\":${mid},\"name\":\"${esc_uptime_json(req_m.name)}\",\"url\":\"${esc_uptime_json(req_m.target_url)}\",\"status\":\"up\"}")
+            }
+            ROUTE_MONITOR_CHECK => {
+                if !is_json_content_type_u(req) {
+                    return heme_core.HemeRuntime.finalize(start, heme_core.problem(415u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/unsupported-media-type", title: "Unsupported Media Type", detail: "Content-Type must be application/json", instance: "/api/v1/monitors/{id}/check" }))
+                }
+                if !verify_csrf_u(req) {
+                    return heme_core.HemeRuntime.finalize(start, heme_core.problem(403u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/csrf", title: "Forbidden", detail: "Missing or invalid X-CSRF-Token", instance: "/api/v1/monitors/{id}/check" }))
+                }
+                let mid_u = match heme_core.param_u64(req, 0u64, "id", "/api/v1/monitors/{id}/check") {
+                    .Ok(v) => v
+                    .Err(er) => return heme_core.HemeRuntime.finalize(start, move er)
+                }
+                if mid_u == 0u64 || mid_u > 9_223_372_036_854_775_807u64 {
+                    return heme_core.HemeRuntime.finalize(start, heme_core.problem(400u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/bad-id", title: "Bad Request", detail: "Monitor id out of range", instance: "/api/v1/monitors/{id}/check" }))
+                }
+                let mid = mid_u.to_i64()
+                let body = match parse_body_str_u(req) {
+                    .Ok(s) => s
+                    .Err(er) => return heme_core.HemeRuntime.finalize(start, move er)
+                }
+                let chk = std.json.decode<CheckMonitorReq>(body) catch {
+                    std.json.Bad { .. } => return heme_core.HemeRuntime.finalize(start, heme_core.problem(400u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/bad-json", title: "Bad Request", detail: "Expected JSON {ok, latency_ms}", instance: "/api/v1/monitors/{id}/check" }))
+                }
+                let st = record_probe(mid, chk.ok, chk.latency_ms, now, wh_url, wh_sec) catch {
+                    UptimeError.MonitorNotFound => return heme_core.HemeRuntime.finalize(start, heme_core.problem(404u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/not-found", title: "Not Found", detail: "Monitor missing", instance: "/api/v1/monitors/${mid}/check" }))
+                    err => { std.sys.Stdio.eprintln("[heme_uptime] record_probe failed: ${err}"); return heme_core.HemeRuntime.finalize(start, heme_core.problem(409u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/conflict", title: "Probe Failed", detail: "Concurrent update or invalid probe", instance: "/api/v1/monitors/${mid}/check" })) }
+                }
+                heme_core.json_ok("{\"id\":${mid},\"status\":\"${esc_uptime_json(st)}\"}")
+            }
+            ROUTE_ALERTS_STATS => {
+                let qst = heme_ops.queue_stats("alerts") catch { e => { std.sys.Stdio.eprintln("[heme_uptime] alerts stats failed: ${e}"); heme_ops.QueueStats { pending: 0, leased: 0, done: 0, dlq: 0 } } }
+                heme_core.json_ok("{\"pending\":${qst.pending},\"leased\":${qst.leased},\"done\":${qst.done},\"dlq\":${qst.dlq}}")
+            }
+            ROUTE_QUEUES_UI => {
+                let qst = heme_ops.queue_stats("alerts") catch { e => { std.sys.Stdio.eprintln("[heme_uptime] queues stats failed: ${e}"); heme_ops.QueueStats { pending: 0, leased: 0, done: 0, dlq: 0 } } }
+                let jobs = heme_ops.list_jobs("alerts", .None, 50u64) catch { e => { std.sys.Stdio.eprintln("[heme_uptime] list_jobs failed: ${e}"); Vec.new<heme_ops.JobRecord>() } }
+                let dels = heme_ops.list_webhook_deliveries(50u64) catch { e => { std.sys.Stdio.eprintln("[heme_uptime] list_webhook_deliveries failed: ${e}"); Vec.new<heme_ops.WebhookDelivery>() } }
+                let doc = heme_ops.render_queues_html(qst, jobs, dels, nonce) catch {
+                    e => { std.sys.Stdio.eprintln("[heme_uptime] render_queues_html failed: ${e}"); return heme_core.HemeRuntime.finalize(start, heme_core.problem(500u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/queues", title: "Render Error", detail: "Queue monitor failed", instance: "/admin/queues" })) }
+                }
+                http.Response.text(200u16, move doc).with_content_type("text/html; charset=utf-8")
+            }
+            _ => heme_core.problem(404u16, heme_core.ProblemArgs { problem_type: "https://heme.dev/errors/not-found", title: "Not Found", detail: "Route missing", instance: "" })
         }
         heme_core.HemeRuntime.finalize(start, move r)
     }
 }
 
-pub fn main() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError, http.RouteConflict, sql.Error, heme_core.CoreError, heme_data.DataError, heme_auth.AuthError, heme_ops.OpsError, heme_live.LiveError, UptimeError } {
-    let csp_nonce = hex_random_token(16u64)?
-    let wh_sec = std.sys.Random.bytes(32u64)?
-    let dash = ""
-    let sse = "retry: 30000\n"
-    let mjson = ""
-    let qhtml = ""
-    let now: i64 = 1750000000
-    provide { sql.sqlite.Memory } {
-        let migs = uptime_migrations()?
-        let _ = heme_data.migrate_up(migs)?
-        let org_id = heme_auth.create_org("ops-demo", "Ops Demo", now)?
-        provide { heme_data.FixedTenant(org_id) } {
-            let m1 = create_monitor("Primary API", "https://api.example.com/healthz", 2, now)?
-            let m2 = create_monitor("Docs Site", "https://docs.example.com/", 2, now)?
-            let _ = record_probe(m1, true, 18, now + 10, .None, wh_sec)?
-            let _ = record_probe(m2, false, 0, now + 20, .Some("https://hooks.example.com/alerts"), wh_sec)?
-            let _ = record_probe(m2, false, 0, now + 30, .Some("https://hooks.example.com/alerts"), wh_sec)?
-            let mons = list_monitors()?
-            let qst = heme_ops.queue_stats("alerts")?
-            let jobs = heme_ops.list_jobs("alerts", .None, 20u64)?
-            let dels = heme_ops.list_webhook_deliveries(20u64)?
-            dash = render_dashboard_html(mons, qst.pending, csp_nonce)?
-            mjson = render_monitors_json(mons)
-            qhtml = heme_ops.render_queues_html(qst, jobs, dels, csp_nonce)?
-            let hub = heme_live.RealtimeHub.new(16u64)?
-            for m in mons {
-                let _ = hub.publish("public.status", heme_live.render_live_status_badge("mon-${m.id}", m.status, m.status == "up")?)?
-            }
-            for ev in hub.events_for_authorized(0u64, 0u64, true, "public.status", 0u64)? {
-                sse.push(ev.sse_frame)
-            }
-        }
-    }
+fn serve_uptime(port: u16, csp_nonce: str, wh_sec: Vec<u8>, wh_url: Option<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, sql.Db } fails { std.sys.IoError, http.RouteConflict, sql.Error, heme_core.CoreError, heme_data.DataError, heme_auth.AuthError, UptimeError } {
+    let now = now_unix_secs()
+    let org_id = bootstrap_uptime_db(now, wh_sec, wh_url)?
 
-    let cfg = heme_core.HemeConfig.default("heme Uptime Monitor", "1.9.0")
-    cfg.port = 18101u16
-    cfg.server_url = "http://127.0.0.1:18101"
-    cfg.csp_nonce = csp_nonce
-    cfg.rate_per_sec = 50000u64
-    cfg.rate_burst = 50000u64
+    let cfg = heme_core.HemeConfig.default("heme Uptime Monitor", "2.1.0")
+    cfg.port = port
+    cfg.server_url = "http://127.0.0.1:${port}"
+    cfg.csp_nonce = csp_nonce.clone()
+    cfg.rate_per_sec = 20u64
+    cfg.rate_burst = 60u64
     let app = heme_core.HemeApp.new(move cfg)?
-    app.route(http.Method.Get, "/", ROUTE_DASHBOARD, "uptime.dashboard", "Uptime Monitor Snapshot Dashboard", "ui", false)
-    app.route(http.Method.Get, "/events", ROUTE_EVENTS, "uptime.events", "SSE Patch Snapshot", "realtime", false)
-    app.route(http.Method.Get, "/api/v1/monitors", ROUTE_MONITORS_JSON, "uptime.monitors", "List Monitors JSON Snapshot", "monitors", false)
-    app.route(http.Method.Get, "/admin/queues", ROUTE_QUEUES_UI, "ops.queues", "Alert Queue Monitor Snapshot", "ops", false)
+    app.route(http.Method.Get, "/", ROUTE_DASHBOARD, "uptime.dashboard", "Live Uptime Dashboard", "ui", false)
+    app.route(http.Method.Get, "/events", ROUTE_EVENTS, "uptime.events", "Live SSE Patch Stream", "realtime", false)
+    app.route(http.Method.Get, "/api/v1/monitors", ROUTE_MONITORS_JSON, "uptime.monitors", "List Monitors JSON", "monitors", false)
+    app.route(http.Method.Post, "/api/v1/monitors", ROUTE_MONITORS_CREATE, "uptime.monitors.create", "Create Monitor (SSRF-guarded)", "monitors", false)
+    app.route(http.Method.Post, "/api/v1/monitors/{id}/check", ROUTE_MONITOR_CHECK, "uptime.monitors.check", "Record Probe Result", "monitors", false)
+    app.route(http.Method.Get, "/api/v1/alerts/stats", ROUTE_ALERTS_STATS, "uptime.alerts.stats", "Alert Queue Stats", "ops", false)
+    app.route(http.Method.Get, "/admin/queues", ROUTE_QUEUES_UI, "ops.queues", "Alert Queue Monitor", "ops", false)
+    app.route(http.Method.Get, "/favicon.ico", ROUTE_FAVICON, "ui.favicon", "Favicon", "ui", false)
     let _ = app.boot_check() catch {
         err => {
             heme_core.close_heme_app(move app)
@@ -384,12 +600,36 @@ pub fn main() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, 
         }
     }
 
-    std.sys.Stdio.eprintln("heme_uptime listening on http://127.0.0.1:18101")
+    std.sys.Stdio.eprintln("heme_uptime v2.1.0 listening on http://127.0.0.1:${port}")
     provide {
         heme_core.LiveHemeRuntime(move app),
-        DemoUptimeSnapshots(dash, sse, mjson, qhtml),
+        heme_data.FixedTenant(org_id),
+        LiveUptimeCtx(csp_nonce, wh_sec, wh_url),
         UptimeHttp,
     } {
-        http.serve(18101u16)?
+        http.serve(port)?
+    }
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError, http.RouteConflict, sql.Error, heme_core.CoreError, heme_data.DataError, heme_auth.AuthError, UptimeError } {
+    let csp_nonce = hex_random_token(16u64)?
+    let wh_sec = std.sys.Random.bytes(32u64)?
+    let wh_url: Option<str> = match std.sys.Env.var("UPTIME_WEBHOOK_URL") {
+        .Some(u) => if u.len() > 0u64 { .Some(u) } else { .None }
+        .None => .Some("https://hooks.example.com/alerts")
+    }
+    let db_path = match std.sys.Env.var("UPTIME_DB") {
+        .Some(p) => if p.len() > 0u64 { p } else { "./heme_uptime.db" }
+        .None => "./heme_uptime.db"
+    }
+    let port: u16 = 18101u16
+    if db_path == ":memory:" {
+        provide { sql.sqlite.Memory } {
+            serve_uptime(port, csp_nonce, wh_sec, wh_url)?
+        }
+    } else {
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            serve_uptime(port, csp_nonce, wh_sec, wh_url)?
+        }
     }
 }

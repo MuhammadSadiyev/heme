@@ -1,0 +1,147 @@
+name: Live Services Integration (PostgreSQL / Redis / RustFS S3)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "integration/services/**"
+      - "v2/data/**"
+      - "v2/auth/**"
+      - "v2/ops/**"
+      - ".github/workflows/services-ci.yml"
+
+jobs:
+  services:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: heme
+          POSTGRES_PASSWORD: heme_ci_password
+          POSTGRES_DB: heme_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U heme -d heme_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      s3:
+        image: rustfs/rustfs:latest
+        env:
+          RUSTFS_ACCESS_KEY: hemeaccess
+          RUSTFS_SECRET_KEY: hemesecretpassword
+        ports:
+          - 9000:9000
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.30
+        run: |
+          mkdir -p "$HOME/.local/blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
+          echo "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab  /tmp/blood.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.local/blood"
+          BLOOD_BIN="$(find "$HOME/.local/blood" -maxdepth 4 -type f -name blood | head -n 1)"
+          chmod +x "$BLOOD_BIN"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
+          "$BLOOD_BIN" --version
+
+      - name: Wait for RustFS S3 and create bucket
+        env:
+          AWS_ACCESS_KEY_ID: hemeaccess
+          AWS_SECRET_ACCESS_KEY: hemesecretpassword
+          AWS_DEFAULT_REGION: us-east-1
+        run: |
+          set -euo pipefail
+          READY=0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:9000/minio/health/ready > /dev/null 2>&1; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "error: RustFS S3 did not become ready within 30s" >&2
+            exit 1
+          fi
+          if ! command -v aws > /dev/null 2>&1; then
+            python3 -m pip install --quiet awscli
+          fi
+          aws --endpoint-url http://127.0.0.1:9000 s3 mb s3://heme-ci || aws --endpoint-url http://127.0.0.1:9000 s3 ls s3://heme-ci
+
+      - name: Assemble isolated services workspace (keeps root heme zero-FFI)
+        run: |
+          rm -rf /tmp/heme-services-ci
+          mkdir -p /tmp/heme-services-ci/v2 /tmp/heme-services-ci/packages /tmp/heme-services-ci/services_ci
+          cp integration/services/package.blood integration/services/main.blood /tmp/heme-services-ci/services_ci/
+          cp -r v2/data v2/auth v2/ops /tmp/heme-services-ci/v2/
+          for p in paginate kdf password totp oauth session queue webhook template; do
+            cp -r "packages/$p" "/tmp/heme-services-ci/packages/$p"
+          done
+          cat > /tmp/heme-services-ci/workspace.blood <<'EOF'
+          Workspace {
+              toolchain: "0.0.30"
+              members: [
+                  "services_ci",
+                  "v2/data",
+                  "v2/auth",
+                  "v2/ops",
+                  "packages/*",
+              ]
+              grants: [
+                  Grant { via: ["pg", "tls"], source: .Blood, caps: [.Fs] },
+                  Grant { via: ["pg", "tls.io"], source: .Blood, caps: [.Fs, .Net] },
+                  Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] },
+              ]
+          }
+          EOF
+
+      - name: Lock, check, and build services_ci binary
+        working-directory: /tmp/heme-services-ci
+        run: |
+          mkdir -p target
+          blood pkg lock
+          blood check services_ci
+          blood build --release services_ci -o target/services_ci
+
+      - name: Run live PostgreSQL 16 + Redis 7 + S3 SigV4 presign tests
+        env:
+          PG_HOST: 127.0.0.1
+          PG_USER: heme
+          PG_PASSWORD: heme_ci_password
+          PG_DB: heme_test
+          REDIS_URL: redis://127.0.0.1:6379/0
+          S3_ENDPOINT: http://127.0.0.1:9000
+          S3_BUCKET: heme-ci
+          S3_ACCESS_KEY: hemeaccess
+          S3_SECRET_KEY: hemesecretpassword
+        run: |
+          set -euo pipefail
+          OUT="$(/tmp/heme-services-ci/target/services_ci)"
+          echo "$OUT" | grep -v '^S3_.*_URL='
+          PUT_URL="$(echo "$OUT" | grep '^S3_PUT_URL=' | cut -d= -f2-)"
+          GET_URL="$(echo "$OUT" | grep '^S3_GET_URL=' | cut -d= -f2-)"
+          if [ -z "$PUT_URL" ] || [ -z "$GET_URL" ]; then
+            echo "error: missing presigned S3 URLs" >&2
+            exit 1
+          fi
+          echo "heme-s3-sigv4-roundtrip" > /tmp/s3_payload.txt
+          curl -fsS -X PUT --data-binary @/tmp/s3_payload.txt "$PUT_URL"
+          GOT="$(curl -fsS "$GET_URL")"
+          echo "S3 GET body: $GOT"
+          test "$GOT" = "heme-s3-sigv4-roundtrip"
+          echo "PASS: Live PostgreSQL 16, Redis 7, and RustFS S3 SigV4 round-trip succeeded."

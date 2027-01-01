@@ -1,0 +1,55 @@
+name: Browser Smoke (Playwright)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "examples/heme_saas/**"
+      - "examples/heme_uptime/**"
+      - "packages/**"
+      - "v2/core/**"
+      - "v2/data/**"
+      - "v2/auth/**"
+      - "v2/live/**"
+      - "v2/admin/**"
+      - "v2/ops/**"
+      - "tests/e2e/**"
+      - ".github/workflows/browser-smoke.yml"
+
+jobs:
+  playwright-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood 0.0.30
+        run: |
+          mkdir -p "$HOME/.local/blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
+          echo "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab  /tmp/blood.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.local/blood"
+          BLOOD_BIN="$(find "$HOME/.local/blood" -maxdepth 4 -type f -name blood | head -n 1)"
+          chmod +x "$BLOOD_BIN"
+          echo "$(dirname "$BLOOD_BIN")" >> "$GITHUB_PATH"
+          "$BLOOD_BIN" --version
+      - name: Build showcase release binaries
+        run: |
+          mkdir -p target
+          blood build --release examples/heme_saas -o target/heme_saas
+          blood build --release examples/heme_uptime -o target/heme_uptime
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Playwright Chromium
+        working-directory: tests/e2e
+        run: |
+          npm install --no-audit --no-fund
+          npx playwright-core install chromium --with-deps
+      - name: Run Playwright browser smoke tests
+        working-directory: tests/e2e
+        run: npm run smoke
+      - name: Upload showcase screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: showcase-screenshots
+          path: assets/screenshots/*.png

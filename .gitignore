@@ -5,3 +5,8 @@
 *.pdb
 *.obj
 *.o
+*.db
+*.db-wal
+*.db-shm
+target/
+tests/e2e/node_modules/
