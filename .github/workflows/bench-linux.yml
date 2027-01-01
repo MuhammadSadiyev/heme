@@ -272,7 +272,7 @@ jobs:
                       wait_ready(t["url"])
                       # Warmup
                       subprocess.run(["oha", "-z", "2s", "-c", "64", "--no-tui", t["url"]], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                      raw = subprocess.check_output(["oha", "-z", "10s", "-c", "64", "--no-tui", "--output-format", "json", t["url"]], text=True)
+                      raw = subprocess.check_output(["oha", "-z", "10s", "-c", "64", "--no-tui", "--json", t["url"]], text=True)
                       data = json.loads(raw)
                       rss_mib = round(rss_kib(proc.pid) / 1024, 2)
                       summary = data.get("summary", {})
@@ -321,7 +321,7 @@ jobs:
               "## Linux `oha` Cross-Framework `/healthz` Shootout",
               "",
               f"- Runner: `{env_info['uname']}` (`{env_info['cpus']}` vCPUs)",
-              "- Load: `oha -z 10s -c 64 --no-tui --output-format json` (after 2s warmup)",
+              "- Load: `oha -z 10s -c 64 --no-tui --json` (after 2s warmup)",
               "- Endpoint: `GET /healthz` returning `{\"status\":\"ok\",\"service\":\"heme v1.1 Live API\",\"version\":\"1.1.0\"}`",
               "- Note: `heme` includes `HemeRuntime.finalize` security headers + request duration metrics; Axum/Fastify/FastAPI/Django are minimal baseline apps.",
               "",

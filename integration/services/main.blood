@@ -13,8 +13,12 @@ fn env_or(key: str, fallback: str) -> str needs { std.sys.Env } {
     }
 }
 
+fn println_ci(msg: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out("${msg}\n") catch { e => { std.sys.Stdio.eprintln("stdout write failed: ${e}") } }
+}
+
 fn run_pg_checks(now: i64) needs { sql.Db, std.sys.Random, std.sys.Stdio } fails { sql.Error, heme_data.DataError, heme_auth.AuthError, heme_ops.OpsError, TotpError, std.os.Errno } {
-    std.sys.Stdio.println("[pg] running heme_data / heme_auth / heme_ops against PostgreSQL 16...")
+    println_ci("[pg] running heme_data / heme_auth / heme_ops against PostgreSQL 16...")
     let migs: Vec<heme_data.ReversibleMigration> = Vec.new()
     for m in heme_auth.auth_migrations(.Postgres)? { migs.push(m.clone()) }
     for m in heme_ops.ops_migrations(.Postgres)? { migs.push(m.clone()) }
@@ -145,12 +149,12 @@ fn run_pg_checks(now: i64) needs { sql.Db, std.sys.Random, std.sys.Stdio } fails
     // Rollback custom migration cleanly
     let rolled = heme_data.rollback_last(migs)?
     assert(rolled is .Some(5001))
-    std.sys.Stdio.println("[pg] PASS")
+    println_ci("[pg] PASS")
 }
 
 fn run_redis_checks() needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Stdio } fails { redis.Error } {
     let url = env_or("REDIS_URL", "redis://127.0.0.1:6379/0")
-    std.sys.Stdio.println("[redis] connecting to Redis 7...")
+    println_ci("[redis] connecting to Redis 7...")
     let client = redis.Client.connect_url(url)?
     let pong = client.ping()?
     assert(pong == "PONG")
@@ -162,7 +166,7 @@ fn run_redis_checks() needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Pol
     let after = client.get_str("heme:ci:key")?
     assert(after is .None)
     client.close()
-    std.sys.Stdio.println("[redis] PASS")
+    println_ci("[redis] PASS")
 }
 
 fn run_s3_presign(ts: std.time.Timestamp) needs { std.sys.Env, crypto.Crypto, std.sys.Stdio } fails { s3.sigv4.Error } {
@@ -196,11 +200,11 @@ fn run_s3_presign(ts: std.time.Timestamp) needs { std.sys.Env, crypto.Crypto, st
         payload: .Unsigned,
         timestamp: ts,
     }, std.time.seconds(300))?
-    std.sys.Stdio.println("S3_PUT_URL=${put_url}")
-    std.sys.Stdio.println("S3_GET_URL=${get_url}")
+    println_ci("S3_PUT_URL=${put_url}")
+    println_ci("S3_GET_URL=${get_url}")
 }
 
-pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.awslc.Sys, tls.awslc.Sys } fails { sql.Error, heme_data.DataError, heme_auth.AuthError, heme_ops.OpsError, TotpError, redis.Error, s3.sigv4.Error, std.os.Errno } {
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } fails { sql.Error, heme_data.DataError, heme_auth.AuthError, heme_ops.OpsError, TotpError, redis.Error, s3.sigv4.Error, std.os.Errno } {
     let ts = std.sys.Clock.wall()
     let now = if ts.ns <= 0 { 0 } else { ts.ns / 1_000_000_000 }
     let pg_host = env_or("PG_HOST", "127.0.0.1")
@@ -215,11 +219,13 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys
         database: pg_db,
         sslmode: .Disable,
     })
-    provide { crypto.awslc.Live, tls.awslc.Live } {
-        provide { sql.pg.Open(pg_cfg) } {
-            run_pg_checks(now)?
+    provide { crypto.awslc.Sys, tls.awslc.Sys } {
+        provide { crypto.awslc.Live, tls.awslc.Live } {
+            provide { sql.pg.Open(pg_cfg) } {
+                run_pg_checks(now)?
+            }
+            run_redis_checks()?
+            run_s3_presign(ts)?
         }
-        run_redis_checks()?
-        run_s3_presign(ts)?
     }
 }
