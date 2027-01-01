@@ -1,0 +1,14 @@
+Package {
+    name: "heme_cli"
+    version: "1.6.0"
+    entry: "heme_cli.main"
+    caps: [Clock, Env, Fs, Process, Random, Stdio]
+    deps: [
+        Dep { name: "sql", source: .Blood, caps: [Clock] },
+        Dep { name: "sql.sqlite", source: .Blood, caps: [Clock, Fs, Random, Stdio] },
+        Dep { name: "heme_data", caps: [Clock] },
+        Dep { name: "heme_auth", caps: [Clock, Random] },
+        Dep { name: "heme_ops", caps: [Clock] },
+        Dep { name: "openapi" },
+    ]
+}

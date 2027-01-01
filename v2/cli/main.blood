@@ -1,0 +1,70 @@
+// Entry point for the `heme` CLI binary (`v1.6.0`).
+namespace heme_cli
+
+fn format_cli_error(e: CliError) -> str {
+    match e {
+        .Usage { msg } => "error: ${msg}\n"
+        .InvalidName { name } => "error: invalid identifier '${name}' (use [a-z][a-z0-9_], no '__', no trailing '_', no reserved names)\n"
+        .InvalidPath { path } => "error: invalid path '${path}' (no control bytes, '..', or reserved device names)\n"
+        .InvalidUrl { url } => "error: invalid URL '${url}' (expected http:// or https://)\n"
+        .FileExists { path } => "error: file already exists: ${path} (pass --force to overwrite)\n"
+        .Io(io) => "error: io failed (${io.path}): ${io.kind.message()}\n"
+        .Data(de) => "error: data error: ${de}\n"
+        .Auth(ae) => "error: auth error: ${ae}\n"
+        .Ops(oe) => "error: ops error: ${oe}\n"
+        .Sql(se) => "error: sql error: ${se}\n"
+        .UnsupportedDialect => "error: unsupported SQL dialect (heme_cli migrate supports sqlite)\n"
+        .DoctorFailed => "error: one or more required toolchain checks failed\n"
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cmd = parse_args(args) catch {
+            e => {
+                std.sys.Stdio.eprintln(format_cli_error(e))
+                std.sys.Process.exit(2u8)
+                return
+            }
+        }
+        if cmd is .Doctor { root_dir } {
+            let rep = run_doctor(root_dir) catch {
+                e => {
+                    std.sys.Stdio.eprintln(format_cli_error(e))
+                    std.sys.Process.exit(1u8)
+                    return
+                }
+            }
+            let text = format_doctor_report(rep)
+            let _ = std.sys.Stdio.write_out(text) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: failed to write doctor report (${e.kind.message()})\n")
+                    std.sys.Process.exit(1u8)
+                    return
+                }
+            }
+            if !rep.ok {
+                std.sys.Process.exit(1u8)
+            }
+            return
+        }
+        let now_ns = std.sys.Clock.wall().ns
+        let now_secs: i64 = if now_ns <= 0 { 0 } else { now_ns / 1000000000 }
+        let out = dispatch(cmd, now_secs) catch {
+            e => {
+                std.sys.Stdio.eprintln(format_cli_error(e))
+                std.sys.Process.exit(1u8)
+                return
+            }
+        }
+        if out.len() > 0u64 {
+            let _ = std.sys.Stdio.write_out(out) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: failed to write stdout (${e.kind.message()})\n")
+                    std.sys.Process.exit(1u8)
+                }
+            }
+        }
+    }
+}

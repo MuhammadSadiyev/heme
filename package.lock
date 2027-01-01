@@ -7,7 +7,6 @@ Lock {
       commit: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
       hash: "blake3:e77b922ac52e53bd28e6757b9e252a8897d21b73c1ee7c4af5631bd16b32795e"
       path: "pkg/bsqlite"
-      test_only: true
       caps: [.Clock, .Fs, .Random, .Stdio]
     }
     LockedDep {
@@ -95,7 +94,6 @@ Lock {
       hash: "blake3:c38f02760c3ba8746ab103397fe1a08399c5e6bb9c44cf82e549071ae398ed7b"
       path: "pkg/sql/sqlite"
       deps: ["bsqlite", "sql"]
-      test_only: true
       caps: [.Clock, .Fs, .Random, .Stdio]
     }
     LockedDep {

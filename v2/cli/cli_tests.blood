@@ -1,0 +1,196 @@
+// Integration & security regression tests for heme v1.6.0 `heme_cli`.
+namespace heme_cli
+
+test "heme_cli parses commands strictly and rejects traversal, reserved names, SQL keywords, and bad flags" {
+    assert(parse_args([])? == .Help)
+    assert(parse_args(["--help"])? == .Help)
+    assert(parse_args(["--version"])? == .Version)
+    match parse_args(["new", "acme_saas", "--template", "saas", "--dir", "apps"])? {
+        .New(a) => {
+            assert(a.name == "acme_saas" && a.template == .Saas && a.parent_dir == "apps" && !a.force)
+        }
+        _ => { assert(false) }
+    }
+    match parse_args(["g", "resource", "invoice", "--force"])? {
+        .Generate(a) => {
+            assert(a.kind == .Resource && a.name == "invoice" && a.force)
+        }
+        _ => { assert(false) }
+    }
+    match parse_args(["openapi", "export", "--out", "out/spec.json", "--title", "Acme API"])? {
+        .OpenApiExport(a) => {
+            assert(a.title == "Acme API" && a.out_path == .Some("out/spec.json"))
+        }
+        _ => { assert(false) }
+    }
+
+    // Invalid names & traversal & duplicate flags
+    let bad_calls: Vec<Vec<str>> = Vec.new()
+    bad_calls.push(["new", "../evil"])
+    bad_calls.push(["new", "CON"])
+    bad_calls.push(["new", "COM0"])
+    bad_calls.push(["new", "foo__bar"])
+    bad_calls.push(["new", "BadName"])
+    bad_calls.push(["new", "ok", "--dir", "../escape"])
+    bad_calls.push(["new", "ok", "--dir", "a/CON.txt"])
+    bad_calls.push(["new", "ok", "--dir", "a/CONOUT$"])
+    bad_calls.push(["new", "ok", "--dir", "a/CONOUT$.txt"])
+    bad_calls.push(["new", "ok", "--dir", "CON/out"])
+    bad_calls.push(["new", "ok", "--dir", "a/CON .txt"])
+    bad_calls.push(["new", "ok", "--dir", "C:rel"])
+    bad_calls.push(["new", "ok", "--dir", "\\\\server\\share"])
+    bad_calls.push(["new", "ok", "--dir", "//server/share"])
+    bad_calls.push(["new", "ok", "--dir", "foo./bar"])
+    bad_calls.push(["new", "ok", "--dir", "--force"])
+    bad_calls.push(["new", "fn"])
+    bad_calls.push(["new", "ok", "--template", "api", "--api"])
+    bad_calls.push(["new", "ok", "--bogus"])
+    bad_calls.push(["generate", "model", "select"])
+    bad_calls.push(["generate", "model", "unique"])
+    bad_calls.push(["generate", "migration", "select"])
+    bad_calls.push(["generate", "migration", "asc"])
+    bad_calls.push(["generate", "resource", "user"])
+    bad_calls.push(["generate", "resource", "as"])
+    bad_calls.push(["generate", "job", "nul"])
+    bad_calls.push(["migrate", "drop"])
+    bad_calls.push(["migrate", "up", "--db", "../x.db"])
+    bad_calls.push(["migrate", "up", "--db", "."])
+    bad_calls.push(["migrate", "up", "--db", "heme.db:stream"])
+    bad_calls.push(["migrate", "up", "--db", "dir/"])
+    bad_calls.push(["openapi", "--out", "x.json"])
+    bad_calls.push(["openapi", "export", "--out", "dir/."])
+    bad_calls.push(["openapi", "export", "--out", "spec.json:ads"])
+    bad_calls.push(["openapi", "export", "--out", "out/"])
+    bad_calls.push(["openapi", "export", "--out", "spec.json "])
+    bad_calls.push(["openapi", "export", "--out", "--force"])
+    bad_calls.push(["openapi", "export", "--server", "javascript:alert(1)"])
+    bad_calls.push(["openapi", "export", "--server", "https://user:pass@api.example.com"])
+    bad_calls.push(["openapi", "export", "--server", "https://api.example.com#frag"])
+    bad_calls.push(["openapi", "export", "--server", "https://api.example.com?a=1"])
+    bad_calls.push(["openapi", "export", "--server", "https://api.example.com:99999"])
+    bad_calls.push(["openapi", "export", "--server", "https://a-.example.com"])
+    bad_calls.push(["openapi", "export", "--server", "http://[:::]"])
+    bad_calls.push(["openapi", "export", "--server", "http://[...]"])
+    bad_calls.push(["openapi", "export", "--server", "https:////"])
+    bad_calls.push(["help", "extra"])
+    for bc in bad_calls {
+        let rejected = false
+        let _ = parse_args(bc) catch {
+            CliError.Usage { .. } => { rejected = true; .Help }
+            CliError.InvalidName { .. } => { rejected = true; .Help }
+            CliError.InvalidPath { .. } => { rejected = true; .Help }
+            CliError.InvalidUrl { .. } => { rejected = true; .Help }
+            e => { fail e }
+        }
+        assert(rejected)
+    }
+}
+
+fn run_cli_workspace_checks(root: str) needs { std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } fails { CliError, std.sys.IoError, std.Malformed } {
+    // 1. Scaffold new SaaS app + verify upfront conflict protection (no partial overwrite)
+    let created = run_new(NewArgs { name: "demo_app", template: .Saas, parent_dir: root.clone(), force: false })?
+    assert(created.len() == 8u64)
+    let app_dir = join_path(root, "demo_app")
+    let main_txt = std.sys.Fs.read_text(join_path(app_dir, "main.blood"))?
+    assert(main_txt.contains("with_content_type(\"application/json\")") && !main_txt.contains("Response.json"))
+    assert(main_txt.contains("http.unmatched_response"))
+    let ws_txt = std.sys.Fs.read_text(join_path(app_dir, "workspace.blood"))?
+    assert(ws_txt.contains("tls.io") && ws_txt.contains("\"schedule\""))
+    assert(parent_dir_of("C:\\spec.json") == "")
+    assert(parent_dir_of("C:/spec.json") == "")
+    assert(std.sys.Fs.exists(join_path(app_dir, "package.blood"))?)
+    assert(std.sys.Fs.exists(join_path(app_dir, "migrations/0001_init.up.sql"))?)
+    let conflict = false
+    let _ = run_new(NewArgs { name: "demo_app", template: .Api, parent_dir: root.clone(), force: false }) catch {
+        CliError.FileExists { path: _ } => { conflict = true; Vec.new<str>() }
+        e => { fail e }
+    }
+    assert(conflict)
+
+    // 2. Generate resource (picks 0002) and migration (picks 0003) + model + job
+    let g1 = run_generate(GenerateArgs { kind: .Resource, name: "invoice", root_dir: app_dir.clone(), force: false })?
+    assert(g1.len() == 4u64)
+    assert(std.sys.Fs.exists(join_path(app_dir, "migrations/0002_invoice.up.sql"))?)
+    assert(std.sys.Fs.exists(join_path(app_dir, "migrations/0002_invoice.down.sql"))?)
+    assert(std.sys.Fs.exists(join_path(app_dir, "src/models/invoice.blood"))?)
+    assert(std.sys.Fs.exists(join_path(app_dir, "src/handlers/invoice.blood"))?)
+
+    let g2 = run_generate(GenerateArgs { kind: .Migration, name: "add_notes", root_dir: app_dir.clone(), force: false })?
+    assert(g2.len() == 2u64)
+    assert(std.sys.Fs.exists(join_path(app_dir, "migrations/0003_add_notes.up.sql"))?)
+
+    let g3 = run_generate(GenerateArgs { kind: .Job, name: "send_digest", root_dir: app_dir.clone(), force: false })?
+    assert(g3.len() == 1u64)
+    assert(std.sys.Fs.exists(join_path(app_dir, "src/jobs/send_digest.blood"))?)
+
+    // 3. Doctor finds workspace.blood in app_dir and rejects a directory passed in BLOOD_CC
+    let rep = run_doctor(app_dir.clone())?
+    let doc_txt = format_doctor_report(rep)
+    assert(doc_txt.contains("workspace.blood: "))
+    assert(doc_txt.contains("[ok] workspace.blood"))
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BLOOD_CC", app_dir.clone())
+        let bad_doc = run_doctor(app_dir.clone())?
+        assert(!bad_doc.ok)
+        assert(format_doctor_report(bad_doc).contains("is not a regular file"))
+    }
+
+    // 4. Routes (90001..=90005) & OpenAPI 3.1.0 export to file
+    assert(format_routes(.Table).contains("90001") && format_routes(.Table).contains("90005"))
+    assert(format_routes(.Json).contains("\"id\":90001") && format_routes(.Json).contains("\"/openapi.json\""))
+    let spec_path = join_path(app_dir, "openapi.json")
+    let _ = dispatch(.OpenApiExport(OpenApiExportArgs {
+        out_path: .Some(spec_path.clone()),
+        title: "Demo API",
+        api_version: "1.0.0",
+        server_url: "https://api.example.com",
+        force: false,
+    }), 1750000000)?
+    let spec_txt = std.sys.Fs.read_text(spec_path)?
+    assert(spec_txt.contains("\"openapi\":\"3.1.0\"") && spec_txt.contains("\"Demo API\"") && spec_txt.contains("\"/healthz\"") && spec_txt.contains("\"/docs\"") && spec_txt.contains("ReadyStatus") && spec_txt.contains("\"status\""))
+
+    // 5. Real file-backed SQLite migration lifecycle: missing DB not created on status/down/seed
+    let db_path = join_path(app_dir, "cli_test.db")
+    let st_miss = run_migrate_sqlite_file(db_path.clone(), .Status, 1750000000)?
+    assert(st_miss.contains("database not found") && !std.sys.Fs.exists(db_path)?)
+    let dn_miss = run_migrate_sqlite_file(db_path.clone(), .Down, 1750000000)?
+    assert(dn_miss.contains("database not found") && !std.sys.Fs.exists(db_path)?)
+    let sd_miss = run_migrate_sqlite_file(db_path.clone(), .Seed, 1750000000)?
+    assert(sd_miss.contains("database not found") && !std.sys.Fs.exists(db_path)?)
+    let up_msg = run_migrate_sqlite_file(db_path.clone(), .Up, 1750000000)?
+    assert(up_msg.contains("applied 5 migration(s)"))
+    let s1 = run_migrate_sqlite_file(db_path.clone(), .Seed, 1750000000)?
+    assert(s1.contains("applied 1 seed(s)"))
+    let s2 = run_migrate_sqlite_file(db_path.clone(), .Seed, 1750000005)?
+    assert(s2.contains("applied 0 seed(s)"))
+    let st1 = run_migrate_sqlite_file(db_path.clone(), .Status, 1750000005)?
+    assert(st1.contains("APPLIED") && !st1.contains("PENDING"))
+    let down_msg = run_migrate_sqlite_file(db_path.clone(), .Down, 1750000005)?
+    assert(down_msg.contains("rolled back migration 2002"))
+}
+
+test "heme_cli scaffolds, generates sequential migrations, checks doctor, exports OpenAPI, and runs real SQLite migrations" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("heme_cli_")?
+        let root = tmp.path().clone()
+        let run_err: Option<str> = .None
+        run_cli_workspace_checks(root) catch {
+            CliError.Usage { msg } => { run_err = .Some(msg) }
+            CliError.InvalidName { name } => { run_err = .Some(name) }
+            CliError.InvalidPath { path } => { run_err = .Some(path) }
+            CliError.InvalidUrl { url } => { run_err = .Some(url) }
+            CliError.FileExists { path } => { run_err = .Some(path) }
+            CliError.Io(io) => { run_err = .Some(io.kind.message()) }
+            CliError.Data(d) => { run_err = .Some("${d}") }
+            CliError.Auth(a) => { run_err = .Some("${a}") }
+            CliError.Ops(o) => { run_err = .Some("${o}") }
+            CliError.Sql(s) => { run_err = .Some("${s}") }
+            CliError.UnsupportedDialect => { run_err = .Some("unsupported dialect") }
+            CliError.DoctorFailed => { run_err = .Some("doctor failed") }
+            std.sys.IoError { kind, .. } => { run_err = .Some(kind.message()) }
+            std.Malformed { .. } => { run_err = .Some("malformed utf8") }
+        }
+        tmp.close()?
+        assert(run_err is .None)
+    }
+}

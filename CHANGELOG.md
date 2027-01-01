@@ -2,6 +2,24 @@
 
 All notable changes to `heme` are documented here.
 
+## `v1.6.0` — 2027-01-01
+
+Sixth milestone on the flagship full-stack path (`v1.1` → `v2.0`): adds **`v2/cli` (`heme_cli`)** — a real runnable pure-Blood CLI binary (`entry: "heme_cli.main"`, zero C/C++/Rust FFI) for project scaffolding, code generation, live file-backed SQLite migrations & seeds, toolchain diagnostics, canonical route listing, and OpenAPI `3.1.0` export.
+
+### Added
+- **`v2/cli` (`heme_cli`):**
+  - **Project scaffolding (`heme new <name> [--template api|saas|admin] [--dir <parent>] [--force]`):** generates 8 files (`package.blood`, `workspace.blood` with Blood `0.0.30` `http` transitive grants `schedule`/`tls`/`tls.io`, `.env.example`, `.gitignore`, reversible `migrations/0001_init.{up,down}.sql`, `main.blood` with `http.unmatched_response` + proper `with_content_type("application/json")`, and honest `README.md`). Uses `OpenHow.CreateNew` exclusive writes and error-preserving best-effort rollback when `!force`.
+  - **Code generators (`heme generate|g <model|migration|resource|job> <name> [--dir <root>] [--force]`):** sequential zero-padded migration numbering (`0002_...`, `0003_...`), tenant-scoped model structs, reversible SQL migrations, REST handler skeletons, and `heme_ops` job stubs.
+  - **Live SQLite migrations (`heme migrate <status|up|down|seed> [--db <path>]`):** runs real `heme_auth` (`1001..=1003`) + `heme_ops` (`2001..=2002`) reversible migrations and deterministic `0001_default_org` seed over Blood `sql.sqlite.Open`. Refuses non-SQLite dialects, non-regular-file DB targets, and avoids creating empty DB files on missing DB for `status`/`down`/`seed`.
+  - **Toolchain diagnostics (`heme doctor [--dir <root>]`):** verifies `blood`, `clang` / `BLOOD_CC` (via `Fs.stat` checking `kind == .File`), `wasm-ld` / `BLOOD_WASM_LD`, `git`, `workspace.blood`, and `package.lock` using `std.sys.which(..., .BinaryOnly)`.
+  - **Routes & OpenAPI (`heme routes [--format table|json]`, `heme openapi export`):** matches `heme_core`'s canonical `SYS_*` IDs (`90001..=90005`), `HealthStatus` (`status`/`service`/`version`), `ReadyStatus` (`ready`), `/metrics`, `/openapi.json`, and `/docs`.
+  - **Hardened CLI validation:** strict arg parser (rejects unknown/duplicate flags and `--`-prefixed flag values), Blood + SQL/SQLite reserved keyword checks across `model`/`migration`/`resource`, Windows path validation blocking UNC/device prefixes, NTFS ADS / drive-relative `:`, `..`, trailing `.`/` `/separator, and all DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM0–COM9`, `LPT0–LPT9`), plus full RFC 4291 IPv6 and RFC 1123 DNS validation for `--server`.
+  - Removed unused `cli` dep from `v2/cli/package.blood`.
+
+### Verification
+- **3 independent Devil's Advocate rounds**, final verdict: **`yaxshi`** (0 genuine bugs or regressions remaining).
+- Local (`blood 0.0.30`, LLVM 23): `blood pkg lock` (`13 verified dependencies`), `blood check v2/cli` (`ok: check`), `blood lint v2/cli` (`0 lint findings`), `blood test v2/cli` (`2/2 passed`).
+
 ## `v1.5.0` — 2027-01-01
 
 Fifth milestone on the flagship full-stack path (`v1.1` → `v2.0`): adds **`v2/ops` (`heme_ops`)** — persistent SQL job queue, Blood `schedule` 5-field cron, safe storage key validator, transactional dev mailbox, and signed outbound/inbound webhooks (`caps: [Clock]`, `sql.sqlite` isolated to `test_deps`, zero C/C++/Rust FFI).
